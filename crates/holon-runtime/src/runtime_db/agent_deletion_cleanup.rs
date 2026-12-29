@@ -696,6 +696,24 @@ pub(super) const SEALED_DERIVED_PRIVATE_TABLES: [&str; 5] = [
 pub(super) const SEALED_DERIVED_DEPENDENT_TABLES: [&str; 2] =
     ["provider_recovery_requests", "provider_recovery_episodes"];
 
+fn purge_sealed_lifecycle_audits_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<(u64, u64)> {
+    if !table_exists(tx, "audit_events")? {
+        return Ok((0, 0));
+    }
+    let deleted_quiesce = tx.execute(
+        "DELETE FROM audit_events WHERE agent_id = ?1 AND kind = 'deletion_quiesce'",
+        [agent_id],
+    )?;
+    let deleted_recreated = tx.execute(
+        "DELETE FROM audit_events WHERE agent_id = ?1 AND kind = 'agent_recreated'",
+        [agent_id],
+    )?;
+    Ok((
+        u64::try_from(deleted_quiesce).context("deleted deletion_quiesce count overflow")?,
+        u64::try_from(deleted_recreated).context("deleted agent_recreated count overflow")?,
+    ))
+}
+
 fn assert_sealed_projection_ownership_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
     if table_exists(tx, "operator_notifications")? {
         let invalid: bool = tx.query_row(
@@ -769,7 +787,11 @@ pub(super) fn check_sealed_projections_tx(
     assert_payload_ownership_tx(tx, agent_id)?;
     assert_sealed_projection_ownership_tx(tx, agent_id)?;
     assert_private_history_cleared_after_proof_with_audit_exclusions_tx(
-        tx, agent_id, None, None, true,
+        tx,
+        agent_id,
+        None,
+        None,
+        SealedInspectionMode::FinishDeletedCleanup,
     )
 }
 
@@ -777,9 +799,17 @@ pub(super) fn purge_sealed_projections_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
     incarnation: u64,
+    expected_deletion_quiesce_audits: u64,
+    expected_agent_recreated_audits: u64,
     now: DateTime<Utc>,
 ) -> Result<()> {
     check_sealed_projections_tx(tx, agent_id, incarnation)?;
+    let (deleted_quiesce, deleted_recreated) = purge_sealed_lifecycle_audits_tx(tx, agent_id)?;
+    ensure!(
+        deleted_quiesce == expected_deletion_quiesce_audits
+            && deleted_recreated == expected_agent_recreated_audits,
+        "sealed lifecycle audit set drifted before purge"
+    );
     sweep_sealed_derived_tables_tx(tx, agent_id)?;
     assert_private_history_cleared_after_proof_tx(tx, agent_id, None)?;
     finish_purge_tx(tx, agent_id, incarnation, now)
@@ -893,7 +923,11 @@ pub(crate) fn reconcile_and_verify_finalize_cleanup_tx(
         && assert_payload_ownership_tx(tx, agent_id).is_ok()
         && assert_sealed_projection_ownership_tx(tx, agent_id).is_ok()
         && assert_private_history_cleared_after_proof_with_audit_exclusions_tx(
-            tx, agent_id, None, None, true,
+            tx,
+            agent_id,
+            None,
+            None,
+            SealedInspectionMode::FinalizeDerivedStragglers,
         )
         .is_ok()
     {
@@ -1491,6 +1525,25 @@ pub(crate) fn assert_private_history_cleared_tx(
     assert_private_history_cleared_after_proof_tx(tx, agent_id, None)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SealedInspectionMode {
+    /// Full private-history verification with zero derived-table or lifecycle-audit exclusions.
+    None,
+    /// Ordinary `Finalize` derived-table straggler check (`SEALED_DERIVED_*` and
+    /// `PURGE_ONLY_TABLES` only; never `audit_events`).
+    FinalizeDerivedStragglers,
+    /// Explicit `finish_deleted_cleanup` preflight (#6047): allows derived
+    /// projections plus target-scoped `deletion_quiesce` and `agent_recreated`
+    /// rows in `audit_events`.
+    FinishDeletedCleanup,
+}
+
+impl SealedInspectionMode {
+    fn skips_derived_projections(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 /// Read-only inspection helper for deletion repair: checks every private table,
 /// dependent table, ownership rule, and search schema while excluding ONLY the
 /// exact proven legacy `agent_deletion_repair` audit IDs that `apply` will
@@ -1506,7 +1559,7 @@ pub(crate) fn assert_private_history_cleared_except_proven_repair_audits_tx(
         agent_id,
         None,
         Some(proven_legacy_repair_audit_ids),
-        false,
+        SealedInspectionMode::None,
     )
 }
 
@@ -1520,7 +1573,7 @@ pub(crate) fn assert_private_history_cleared_after_proof_tx(
         agent_id,
         precomputed_auto_mismatches,
         None,
-        false,
+        SealedInspectionMode::None,
     )
 }
 
@@ -1529,18 +1582,33 @@ fn assert_private_history_cleared_after_proof_with_audit_exclusions_tx(
     agent_id: &str,
     precomputed_auto_mismatches: Option<&std::collections::BTreeSet<String>>,
     proven_legacy_repair_audit_ids: Option<&std::collections::BTreeSet<String>>,
-    inspecting_sealed_projections: bool,
+    sealed_mode: SealedInspectionMode,
 ) -> Result<()> {
     assert_safe_ownership_with_auto_cache_tx(tx, agent_id, precomputed_auto_mismatches)?;
     assert_search_schema_tx(tx)?;
     for (table, owner) in PRIVATE_TABLES {
-        if inspecting_sealed_projections && SEALED_DERIVED_PRIVATE_TABLES.contains(table) {
+        if sealed_mode.skips_derived_projections() && SEALED_DERIVED_PRIVATE_TABLES.contains(table)
+        {
             continue;
         }
         if !table_exists(tx, table)? {
             continue;
         }
         if *table == "audit_events" {
+            if sealed_mode == SealedInspectionMode::FinishDeletedCleanup {
+                if exists(
+                    tx,
+                    "SELECT EXISTS(
+                        SELECT 1 FROM audit_events
+                        WHERE agent_id = ?1
+                          AND (kind IS NULL OR kind NOT IN ('deletion_quiesce', 'agent_recreated'))
+                    )",
+                    agent_id,
+                )? {
+                    bail!("private history remains in audit_events");
+                }
+                continue;
+            }
             if let Some(allowed) = proven_legacy_repair_audit_ids {
                 let mut statement =
                     tx.prepare("SELECT audit_event_id FROM audit_events WHERE agent_id = ?1")?;
@@ -1567,7 +1635,7 @@ fn assert_private_history_cleared_after_proof_with_audit_exclusions_tx(
         .chain(COMMAND_DEPENDENT_TABLES)
         .chain(PURGE_ONLY_TABLES)
     {
-        if inspecting_sealed_projections
+        if sealed_mode.skips_derived_projections()
             && (SEALED_DERIVED_DEPENDENT_TABLES.contains(&table)
                 || PURGE_ONLY_TABLES.iter().any(|(name, _)| *name == table))
         {

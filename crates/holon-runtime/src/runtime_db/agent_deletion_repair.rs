@@ -1632,7 +1632,7 @@ pub(crate) fn apply_deletion_repair_with_live_executions(
     live_executions: &[WorkspaceExecutionObservation],
     request: &AgentDeletionRepairRequest,
 ) -> Result<AgentDeletionRepairResponse> {
-    db.transaction(|tx| {
+    let response = db.transaction(|tx| {
         let Some(current_identity) = identity_tx(tx, agent_id)? else {
             return Err(DeletionRepairError::NotFound {
                 agent_id: agent_id.to_owned(),
@@ -1826,5 +1826,9 @@ pub(crate) fn apply_deletion_repair_with_live_executions(
         audit.after = after.clone();
         write_audit_tx(tx, &audit)?;
         Ok(response)
-    })
+    })?;
+    if response.applied && !response.idempotent && response.diagnostic.sealed_id_cleanup.is_some() {
+        db.evidence_cache().evict_agent(agent_id);
+    }
+    Ok(response)
 }

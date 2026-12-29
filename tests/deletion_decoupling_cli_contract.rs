@@ -817,3 +817,210 @@ async fn cli_batch_deletion_repair_all_stopped_and_force_takeover_converge_to_ze
 
     Ok(())
 }
+
+#[tokio::test]
+async fn cli_deleted_cleanup_repair_previews_and_applies_lifecycle_audit_cleanup() -> Result<()> {
+    let f = CliFixture::new(true).await?;
+    let db = f.host.runtime_db();
+    let name = "cli-sealed-ops-6047";
+
+    let _id = f.host.create_named_agent(name, None).await?;
+    let (_, _, _) = f
+        .host
+        .begin_public_agent_deletion(name, false, "operator")
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Ok((_, Some(j))) = f.host.operator_agent_deletion_status(name) {
+                if j.status == AgentDeletionStatus::Completed {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+
+    let now = Utc::now();
+    let mut tombstone = f
+        .host
+        .agent_identity_record(name)?
+        .expect("deleted tombstone");
+    tombstone.incarnation = 2;
+    tombstone.revision = 5;
+    let mut parked_job = db
+        .agent_deletions()
+        .latest_for_agent(name)?
+        .expect("completed deletion job");
+    parked_job.deletion_id = "agentdel_cli_6047".into();
+    parked_job.mode = holon::types::AgentDeletionMode::CleanupRepair;
+    parked_job.expected_identity_revision = 5;
+    parked_job.status = AgentDeletionStatus::NeedsAttention;
+    parked_job.phase = AgentDeletionPhase::Finalize;
+    parked_job.completed_at = Some(now - chrono::Duration::days(3));
+    parked_job.required_input = Some(holon::types::AgentDeletionRequiredInput::RepairReconcile);
+    parked_job.last_error = Some("private history cleanup proof is missing".into());
+
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE agent_identities SET payload_json = ?2 WHERE agent_id = ?1",
+            rusqlite::params![name, serde_json::to_string(&tombstone)?],
+        )?;
+        tx.execute("DELETE FROM agent_deletion_jobs WHERE agent_id = ?1", [name])?;
+        tx.execute(
+            "INSERT INTO agent_deletion_jobs
+               (deletion_id, agent_id, status, phase, created_at, updated_at, completed_at, payload_json)
+             VALUES (?1, ?2, 'needs_attention', 'finalize', ?3, ?3, ?4, ?5)",
+            rusqlite::params![
+                &parked_job.deletion_id,
+                name,
+                parked_job.created_at.to_rfc3339(),
+                parked_job.completed_at.unwrap().to_rfc3339(),
+                serde_json::to_string(&parked_job)?,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM runtime_metadata WHERE key = ?1",
+            [format!("agent_deletion_cleanup:{name}")],
+        )?;
+        tx.execute(
+            "INSERT INTO agent_brief_read_cursors
+               (principal_id, visibility_scope_id, agent_id, event_log_epoch,
+                read_through_event_seq, revision, updated_at)
+             VALUES ('operator', 'private', ?1, 'epoch-cli', 5, 1, '2026-10-22T04:07:00Z')",
+            [name],
+        )?;
+        tx.execute(
+            "INSERT INTO audit_events
+               (audit_event_id, event_seq, agent_id, kind, created_at, data_json, identity_incarnation)
+             VALUES
+               ('cli_evt_q1', 1, ?1, 'deletion_quiesce', '2026-10-22T04:07:03.538Z',
+                '{\"secret\":\"CLI_QUIESCE_SECRET_1\"}', NULL),
+               ('cli_evt_rec', 2, ?1, 'agent_recreated', '2026-10-22T04:07:08.793Z',
+                '{\"incarnation\":2,\"secret\":\"CLI_RECREATED_SECRET\"}', 2),
+               ('cli_evt_q2', 3, ?1, 'deletion_quiesce', '2026-10-24T01:55:34.727Z',
+                '{\"secret\":\"CLI_QUIESCE_SECRET_2\"}', NULL)",
+            [name],
+        )?;
+        Ok(())
+    })?;
+
+    // 1. CLI read-only preview (`holon agent deletion-repair <id> --json`)
+    let preview_out = f
+        .cli(&["agent", "deletion-repair", name, "--json"])
+        .output()
+        .await?;
+    assert!(
+        preview_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview_out.stderr)
+    );
+    let preview_stdout = String::from_utf8_lossy(&preview_out.stdout);
+    assert!(!preview_stdout.contains("CLI_QUIESCE_SECRET_1"));
+    assert!(!preview_stdout.contains("CLI_RECREATED_SECRET"));
+    assert!(!preview_stdout.contains("CLI_QUIESCE_SECRET_2"));
+    let preview: Value = serde_json::from_slice(&preview_out.stdout)?;
+    assert_eq!(preview["dry_run"], true, "{preview}");
+    assert_eq!(preview["applied"], false, "{preview}");
+    assert_eq!(preview["diagnostic"]["safe_to_repair"], true, "{preview}");
+    assert_eq!(
+        preview["diagnostic"]["next_action"], "finish_deleted_cleanup",
+        "{preview}"
+    );
+    assert_eq!(
+        preview["diagnostic"]["sealed_id_cleanup"]["deletion_quiesce_audits"], 2,
+        "{preview}"
+    );
+    assert_eq!(
+        preview["diagnostic"]["sealed_id_cleanup"]["agent_recreated_audits"], 1,
+        "{preview}"
+    );
+    assert_eq!(
+        preview["diagnostic"]["sealed_id_cleanup"]["irreversible_audit_erasure"], true,
+        "{preview}"
+    );
+    assert!(
+        preview["diagnostic"]["sealed_id_cleanup"]["audit_erasure_notice"]
+            .as_str()
+            .is_some_and(|s| s.contains("permanently deleted")),
+        "{preview}"
+    );
+
+    let target_rows_after_preview: i64 = db.connection()?.query_row(
+        "SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1",
+        [name],
+        |r| r.get(0),
+    )?;
+    assert_eq!(target_rows_after_preview, 3);
+
+    // 2. CLI confirmed `--apply`
+    let diag = &preview["diagnostic"];
+    let inc_s = diag["expected_incarnation"].as_u64().unwrap().to_string();
+    let del_id = diag["deletion_id"].as_str().unwrap();
+    let phase = diag["observed_phase"].as_str().unwrap();
+    let id_rev_s = diag["identity_revision"].as_u64().unwrap().to_string();
+    let job_rev_s = diag["job_revision"].as_u64().unwrap().to_string();
+    let ev_rev_s = diag["evidence_revision"].as_u64().unwrap().to_string();
+    let ev_hash = diag["evidence_hash"].as_str().unwrap();
+    let tok = diag["confirmation_token"].as_str().unwrap();
+
+    let apply_out = f
+        .cli(&[
+            "agent",
+            "deletion-repair",
+            name,
+            "--apply",
+            "--expected-incarnation",
+            &inc_s,
+            "--deletion-id",
+            del_id,
+            "--observed-phase",
+            phase,
+            "--identity-revision",
+            &id_rev_s,
+            "--job-revision",
+            &job_rev_s,
+            "--evidence-revision",
+            &ev_rev_s,
+            "--evidence-hash",
+            ev_hash,
+            "--confirmation-token",
+            tok,
+            "--json",
+        ])
+        .output()
+        .await?;
+    assert!(
+        apply_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let apply_val: Value = serde_json::from_slice(&apply_out.stdout)?;
+    assert_eq!(apply_val["applied"], true, "{apply_val}");
+    assert_eq!(
+        apply_val["after"]["deletion_status"], "completed",
+        "{apply_val}"
+    );
+
+    let target_rows_after_apply: i64 = db.connection()?.query_row(
+        "SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1",
+        [name],
+        |r| r.get(0),
+    )?;
+    assert_eq!(target_rows_after_apply, 0);
+
+    // 3. Subsequent independent `holon agent create <id>` succeeds at incarnation 3.
+    let create_out = f.cli(&["agent", "create", name, "--json"]).output().await?;
+    assert!(
+        create_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&create_out.stderr)
+    );
+    let recreated = f
+        .host
+        .agent_identity_record(name)?
+        .expect("recreated identity");
+    assert_eq!(recreated.incarnation, 3);
+
+    Ok(())
+}

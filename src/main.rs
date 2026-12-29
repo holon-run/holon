@@ -8736,14 +8736,20 @@ async fn handle_batch_agent_deletion_repair(
                 let action_key = serialized_enum_label(inspect.diagnostic.next_action)
                     .unwrap_or_else(|| format!("{:?}", inspect.diagnostic.next_action));
                 *by_next_action.entry(action_key).or_insert(0) += 1;
-                serde_json::json!({
+                let mut item = serde_json::json!({
                     "agent_id": agent_id,
                     "deletion_id": job.deletion_id,
                     "expected_incarnation": inspect.diagnostic.expected_incarnation,
                     "observed_phase": inspect.diagnostic.observed_phase,
                     "next_action": inspect.diagnostic.next_action,
                     "evidence_hash": inspect.diagnostic.evidence_hash,
-                })
+                });
+                if let Some(sealed_cleanup) = &inspect.diagnostic.sealed_id_cleanup {
+                    if let Ok(value) = serde_json::to_value(sealed_cleanup) {
+                        item["sealed_id_cleanup"] = value;
+                    }
+                }
+                item
             })
             .collect();
         return print_json(&serde_json::json!({

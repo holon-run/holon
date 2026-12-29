@@ -5767,12 +5767,37 @@ export interface components {
                 safe_to_repair: boolean;
                 /** @description All local projections cleared for the sealed ID, across observers and incarnations. */
                 sealed_id_cleanup?: {
+                    /**
+                     * Format: uint64
+                     * @description Target-scoped (`audit_events.agent_id = <agent_id>`) `agent_recreated`
+                     *      rows across incarnations queued for permanent deletion (#6047).
+                     * @default 0
+                     */
+                    agent_recreated_audits: number;
+                    /**
+                     * @description Explicit warning when target-scoped lifecycle `audit_events` rows will
+                     *      be permanently erased; only the sanitized host-scoped summary survives commit.
+                     */
+                    audit_erasure_notice?: string | null;
+                    /**
+                     * Format: uint64
+                     * @description Target-scoped (`audit_events.agent_id = <agent_id>`) `deletion_quiesce`
+                     *      rows across incarnations queued for permanent deletion (#6047).
+                     * @default 0
+                     */
+                    deletion_quiesce_audits: number;
                     /** Format: uint64 */
                     inbox_causes: number;
                     /** Format: uint64 */
                     inbox_records: number;
                     /** Format: uint64 */
                     index_cursors: number;
+                    /**
+                     * @description True when one or more target-scoped lifecycle `audit_events` rows will
+                     *      be permanently deleted without payload archival.
+                     * @default false
+                     */
+                    irreversible_audit_erasure: boolean;
                     /** Format: uint64 */
                     notifications: number;
                     /** Format: uint64 */
@@ -7300,12 +7325,37 @@ export interface components {
                 safe_to_repair: boolean;
                 /** @description All local projections cleared for the sealed ID, across observers and incarnations. */
                 sealed_id_cleanup?: {
+                    /**
+                     * Format: uint64
+                     * @description Target-scoped (`audit_events.agent_id = <agent_id>`) `agent_recreated`
+                     *      rows across incarnations queued for permanent deletion (#6047).
+                     * @default 0
+                     */
+                    agent_recreated_audits: number;
+                    /**
+                     * @description Explicit warning when target-scoped lifecycle `audit_events` rows will
+                     *      be permanently erased; only the sanitized host-scoped summary survives commit.
+                     */
+                    audit_erasure_notice?: string | null;
+                    /**
+                     * Format: uint64
+                     * @description Target-scoped (`audit_events.agent_id = <agent_id>`) `deletion_quiesce`
+                     *      rows across incarnations queued for permanent deletion (#6047).
+                     * @default 0
+                     */
+                    deletion_quiesce_audits: number;
                     /** Format: uint64 */
                     inbox_causes: number;
                     /** Format: uint64 */
                     inbox_records: number;
                     /** Format: uint64 */
                     index_cursors: number;
+                    /**
+                     * @description True when one or more target-scoped lifecycle `audit_events` rows will
+                     *      be permanently deleted without payload archival.
+                     * @default false
+                     */
+                    irreversible_audit_erasure: boolean;
                     /** Format: uint64 */
                     notifications: number;
                     /** Format: uint64 */
@@ -15393,12 +15443,37 @@ export interface components {
                     safe_to_repair: boolean;
                     /** @description All local projections cleared for the sealed ID, across observers and incarnations. */
                     sealed_id_cleanup?: {
+                        /**
+                         * Format: uint64
+                         * @description Target-scoped (`audit_events.agent_id = <agent_id>`) `agent_recreated`
+                         *      rows across incarnations queued for permanent deletion (#6047).
+                         * @default 0
+                         */
+                        agent_recreated_audits: number;
+                        /**
+                         * @description Explicit warning when target-scoped lifecycle `audit_events` rows will
+                         *      be permanently erased; only the sanitized host-scoped summary survives commit.
+                         */
+                        audit_erasure_notice?: string | null;
+                        /**
+                         * Format: uint64
+                         * @description Target-scoped (`audit_events.agent_id = <agent_id>`) `deletion_quiesce`
+                         *      rows across incarnations queued for permanent deletion (#6047).
+                         * @default 0
+                         */
+                        deletion_quiesce_audits: number;
                         /** Format: uint64 */
                         inbox_causes: number;
                         /** Format: uint64 */
                         inbox_records: number;
                         /** Format: uint64 */
                         index_cursors: number;
+                        /**
+                         * @description True when one or more target-scoped lifecycle `audit_events` rows will
+                         *      be permanently deleted without payload archival.
+                         * @default false
+                         */
+                        irreversible_audit_erasure: boolean;
                         /** Format: uint64 */
                         notifications: number;
                         /** Format: uint64 */

@@ -3407,7 +3407,14 @@ async fn deleted_cleanup_repair_scopes_projection_snapshot_and_cascades() {
     assert_eq!(
         wire["sealed_id_cleanup"],
         serde_json::json!({
-            "read_cursors":2,"index_cursors":1,"notifications":1,"inbox_records":1,"inbox_causes":1
+            "read_cursors": 2,
+            "index_cursors": 1,
+            "notifications": 1,
+            "inbox_records": 1,
+            "inbox_causes": 1,
+            "deletion_quiesce_audits": 0,
+            "agent_recreated_audits": 0,
+            "irreversible_audit_erasure": false,
         })
     );
     assert!(!wire.to_string().contains("private-text"));
@@ -4008,4 +4015,783 @@ async fn deletion_repair_index_preflight_blocks_unresolved_ownership_until_clear
     assert_eq!(final_id.status, AgentRegistryStatus::Deleted);
     assert_eq!(final_job.unwrap().status, AgentDeletionStatus::Completed);
     host.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// #6047: Sealed-ID `finish_deleted_cleanup` purges target-scoped
+// `deletion_quiesce` and `agent_recreated` rows across incarnations under
+// full set-bound confirmation, same-transaction verification, and sanitized
+// host summary retention.
+// ---------------------------------------------------------------------------
+
+struct IsomorphicSealedAuditFixture {
+    identity: AgentIdentityRecord,
+    job: AgentDeletionJob,
+}
+
+fn seed_isomorphic_sealed_lifecycle_audit_fixture(
+    host: &RuntimeHost,
+    agent_id: &str,
+    deletion_id: &str,
+) -> IsomorphicSealedAuditFixture {
+    let now = Utc::now();
+    let mut identity = AgentIdentityRecord::new(
+        agent_id,
+        AgentKind::Default,
+        AgentVisibility::Public,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    );
+    identity.incarnation = 2;
+    identity.revision = 5;
+    identity.status = AgentRegistryStatus::Deleted;
+    identity.deleted_at = Some(now - chrono::Duration::days(5));
+    host.append_agent_identity(&identity).unwrap();
+
+    let mut job = seed_stalled_deleted_cleanup_repair(host, agent_id, deletion_id, &identity);
+    job.completed_at = Some(now - chrono::Duration::days(3));
+    job.required_input = Some(crate::types::AgentDeletionRequiredInput::RepairReconcile);
+
+    host.runtime_db()
+        .transaction(|tx| {
+            tx.execute(
+                "DELETE FROM agent_episode_continuity WHERE agent_id = ?1",
+                [agent_id],
+            )?;
+            tx.execute(
+                "DELETE FROM episode_continuity_seeds WHERE agent_id = ?1",
+                [agent_id],
+            )?;
+            tx.execute(
+                "UPDATE agent_identity_reservations
+                 SET reservation_state = 'retired', retired_at = ?2
+                 WHERE agent_id = ?1",
+                rusqlite::params![agent_id, (now - chrono::Duration::days(5)).to_rfc3339()],
+            )?;
+            tx.execute(
+                "UPDATE agent_deletion_jobs
+                 SET completed_at = ?1, payload_json = ?2
+                 WHERE deletion_id = ?3 AND agent_id = ?4",
+                rusqlite::params![
+                    job.completed_at.unwrap().to_rfc3339(),
+                    serde_json::to_string(&job)?,
+                    deletion_id,
+                    agent_id,
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM runtime_metadata WHERE key = ?1",
+                [format!("agent_deletion_cleanup:{agent_id}")],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_brief_read_cursors
+                   (principal_id, visibility_scope_id, agent_id, event_log_epoch,
+                    read_through_event_seq, revision, updated_at)
+                 VALUES ('operator', 'private', ?1, 'epoch-inc1', 7, 1, ?2)",
+                rusqlite::params![agent_id, "2026-10-22T04:07:00.000Z"],
+            )?;
+            // Three cross-incarnation target-scoped audit rows matching #6047:
+            // two legacy `deletion_quiesce` rows lacking incarnation/deletion_id
+            // and one `agent_recreated` boundary row between incarnation 1 and 2.
+            tx.execute(
+                "INSERT INTO audit_events
+                   (audit_event_id, event_seq, agent_id, kind, created_at, data_json, identity_incarnation)
+                 VALUES
+                   ('event_quiesce_inc1', 1, ?1, 'deletion_quiesce', '2026-10-22T04:07:03.538Z',
+                    json_object('agent_id', ?1, 'reason', 'agent_deleted', 'private_note', 'SECRET_QUIESCE_PAYLOAD_1'), NULL),
+                   ('event_recreated_inc2', 2, ?1, 'agent_recreated', '2026-10-22T04:07:08.793Z',
+                    json_object('agent_id', ?1, 'incarnation', 2, 'previous_deleted_at', '2026-10-22T04:07:04.000Z',
+                                'deletion_id', 'agentdel_prev_inc1', 'requested_by', 'SECRET_RECREATED_PAYLOAD'), 2),
+                   ('event_quiesce_inc2', 3, ?1, 'deletion_quiesce', '2026-10-24T01:55:34.727Z',
+                    json_object('agent_id', ?1, 'reason', 'agent_deleted', 'private_note', 'SECRET_QUIESCE_PAYLOAD_2'), NULL)",
+                [agent_id],
+            )?;
+            // Host-scoped and foreign-agent audit rows that must remain untouched.
+            tx.execute(
+                "INSERT INTO audit_events
+                   (audit_event_id, event_seq, agent_id, kind, created_at, data_json)
+                 VALUES
+                   ('event_host_keep_1', 9001, NULL, 'agent_deletion_admitted', '2026-10-24T01:55:30.000Z',
+                    json_object('target_agent_id', ?1, 'note', 'host_audit_referencing_target')),
+                   ('event_host_keep_2', 9002, NULL, 'deletion_quiesce', '2026-10-24T01:55:31.000Z',
+                    json_object('host_scope', 1)),
+                   ('event_other_keep_1', 1, 'other-agent-6047', 'deletion_quiesce', '2026-10-22T04:07:03.538Z',
+                    json_object('agent_id', 'other-agent-6047')),
+                   ('event_other_keep_2', 2, 'other-agent-6047', 'agent_recreated', '2026-10-22T04:07:08.793Z',
+                    json_object('agent_id', 'other-agent-6047', 'incarnation', 2)),
+                   ('event_other_keep_3', 3, 'other-agent-6047', 'turn_completed', '2026-10-25T00:00:00.000Z',
+                    json_object('agent_id', 'other-agent-6047'))",
+                [agent_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    IsomorphicSealedAuditFixture { identity, job }
+}
+
+fn assert_no_purged_audit_secrets(serialized: &str) {
+    for forbidden in [
+        "SECRET_QUIESCE_PAYLOAD_1",
+        "SECRET_RECREATED_PAYLOAD",
+        "SECRET_QUIESCE_PAYLOAD_2",
+        "event_quiesce_inc1",
+        "event_recreated_inc2",
+        "event_quiesce_inc2",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "leaked forbidden audit token `{forbidden}` in: {serialized}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn deleted_cleanup_repair_purges_cross_incarnation_lifecycle_audits_and_allows_recreate() {
+    let (_home, host) = test_host();
+    let agent = "sealed-ops-6047";
+    let fx = seed_isomorphic_sealed_lifecycle_audit_fixture(&host, agent, "agentdel_6047_iso");
+    assert_eq!(fx.identity.incarnation, 2);
+    assert_eq!(fx.identity.revision, 5);
+
+    let total_audits_before: i64 = host
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM audit_events", [], |r| r.get(0))
+        .unwrap();
+
+    // 1. Read-only GET inspect preview and POST(apply=false) preview perform zero writes,
+    //    explain both audit counts and irreversibility, and leak zero raw audit bodies.
+    let inspect = host
+        .inspect_deletion_repair(agent)
+        .await
+        .expect("isomorphic #6047 fixture must produce diagnostic");
+    assert!(inspect.dry_run && !inspect.applied && inspect.audit_id.is_none());
+    assert!(
+        inspect.diagnostic.safe_to_repair,
+        "blockers={:?}",
+        inspect.diagnostic.blockers
+    );
+    assert!(!inspect.diagnostic.safe_to_delete);
+    assert_eq!(
+        inspect.diagnostic.next_action,
+        AgentDeletionRepairNextAction::FinishDeletedCleanup
+    );
+    assert_eq!(
+        inspect.diagnostic.legacy_job_metadata,
+        vec!["completed_at".to_owned(), "required_input".to_owned()]
+    );
+    let sealed_counts = inspect
+        .diagnostic
+        .sealed_id_cleanup
+        .as_ref()
+        .expect("sealed_id_cleanup counts");
+    assert_eq!(sealed_counts.read_cursors, 1);
+    assert_eq!(sealed_counts.deletion_quiesce_audits, 2);
+    assert_eq!(sealed_counts.agent_recreated_audits, 1);
+    assert!(sealed_counts.irreversible_audit_erasure);
+    let notice = sealed_counts
+        .audit_erasure_notice
+        .as_deref()
+        .expect("irreversibility notice must be present when lifecycle audits will be deleted");
+    assert!(notice.contains("permanently deleted") && notice.contains("cannot be recovered"));
+
+    let inspect_json = serde_json::to_string(&inspect).unwrap();
+    assert_no_purged_audit_secrets(&inspect_json);
+
+    let dry_post_req = repair_request_from(&inspect, false);
+    let dry_post = host
+        .apply_deletion_repair(agent, "operator", &dry_post_req)
+        .await
+        .expect("dry-run POST must succeed without writes");
+    assert!(dry_post.dry_run && !dry_post.applied && dry_post.audit_id.is_none());
+    assert_no_purged_audit_secrets(&serde_json::to_string(&dry_post).unwrap());
+
+    let (total_audits_after_preview, target_audits_after_preview, proof_after_preview): (
+        i64,
+        i64,
+        i64,
+    ) = host
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM audit_events),
+                (SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1),
+                (SELECT COUNT(*) FROM runtime_metadata WHERE key = ?2)",
+            rusqlite::params![agent, format!("agent_deletion_cleanup:{agent}")],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(total_audits_after_preview, total_audits_before);
+    assert_eq!(target_audits_after_preview, 3);
+    assert_eq!(proof_after_preview, 0);
+
+    // 2. Apply without explicit confirmation token or with wrong token must fail closed.
+    let mut missing_tok = repair_request_from(&inspect, true);
+    missing_tok.confirmation_token = None;
+    assert!(host
+        .apply_deletion_repair(agent, "operator", &missing_tok)
+        .await
+        .is_err());
+    let mut wrong_tok = repair_request_from(&inspect, true);
+    wrong_tok.confirmation_token = Some(format!("deleted_cleanup_repair:{}", "f".repeat(64)));
+    assert!(host
+        .apply_deletion_repair(agent, "operator", &wrong_tok)
+        .await
+        .is_err());
+    let still_three: i64 = host
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1",
+            [agent],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(still_three, 3);
+
+    // 3. Confirmed apply purges target's two lifecycle audit kinds and cursor,
+    //    verifies empty private store, writes CleanupProof, completes original job,
+    //    and records only a sanitized host-scoped summary.
+    let apply_req = repair_request_from(&inspect, true);
+    let applied = host
+        .apply_deletion_repair(agent, "operator", &apply_req)
+        .await
+        .expect("confirmed apply must finish sealed cleanup");
+    assert!(applied.applied && !applied.dry_run && !applied.idempotent);
+    let applied_audit_id = applied.audit_id.clone().expect("host summary audit_id");
+    assert_no_purged_audit_secrets(&serde_json::to_string(&applied).unwrap());
+
+    crate::runtime_db::agent_deletion_cleanup::assert_private_history_cleared(
+        host.runtime_db(),
+        agent,
+    )
+    .expect("full unmodified private-history clearance check must pass");
+
+    let conn = host.runtime_db().connection().unwrap();
+    let (target_audits, target_cursors, proof_raw): (i64, i64, String) = conn
+        .query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1),
+                (SELECT COUNT(*) FROM agent_brief_read_cursors WHERE agent_id = ?1),
+                (SELECT value FROM runtime_metadata WHERE key = ?2)",
+            rusqlite::params![agent, format!("agent_deletion_cleanup:{agent}")],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(target_audits, 0);
+    assert_eq!(target_cursors, 0);
+    let proof_val: serde_json::Value = serde_json::from_str(&proof_raw).unwrap();
+    assert_eq!(
+        proof_val,
+        serde_json::json!({
+            "incarnation": 2,
+            "settled": true,
+            "purged": true,
+        })
+    );
+
+    // Pre-existing host audits and other-agent audits remain verbatim.
+    let preserved_ids: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT audit_event_id FROM audit_events
+                 WHERE audit_event_id IN (
+                    'event_host_keep_1', 'event_host_keep_2',
+                    'event_other_keep_1', 'event_other_keep_2', 'event_other_keep_3'
+                 )
+                 ORDER BY audit_event_id",
+            )
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    assert_eq!(
+        preserved_ids,
+        vec![
+            "event_host_keep_1",
+            "event_host_keep_2",
+            "event_other_keep_1",
+            "event_other_keep_2",
+            "event_other_keep_3",
+        ]
+    );
+
+    // Host summary audit (`agent_id IS NULL`) captures counts, digest, and result without secrets or token.
+    let (summary_agent_id, summary_json): (Option<String>, String) = conn
+        .query_row(
+            "SELECT agent_id, data_json FROM audit_events WHERE audit_event_id = ?1",
+            [&applied_audit_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(summary_agent_id.is_none(), "summary must be host-scoped");
+    assert_no_purged_audit_secrets(&summary_json);
+    assert!(!summary_json.contains("deleted_cleanup_repair:"));
+    let summary_val: serde_json::Value = serde_json::from_str(&summary_json).unwrap();
+    let audit_body = summary_val.get("data").unwrap_or(&summary_val);
+    assert_eq!(
+        audit_body["scope"],
+        "finish_deleted_cleanup:agentdel_6047_iso"
+    );
+    assert_eq!(audit_body["result"], "applied");
+    assert_eq!(
+        audit_body["evidence_hash"],
+        inspect.diagnostic.evidence_hash
+    );
+    assert_eq!(
+        audit_body["repair_response"]["diagnostic"]["sealed_id_cleanup"]["deletion_quiesce_audits"],
+        2
+    );
+    assert_eq!(
+        audit_body["repair_response"]["diagnostic"]["sealed_id_cleanup"]["agent_recreated_audits"],
+        1
+    );
+
+    // Identity stays Deleted (no automatic recreation); original job is Completed.
+    let post_identity = host.agent_identity_record(agent).unwrap().unwrap();
+    assert_eq!(post_identity.status, AgentRegistryStatus::Deleted);
+    assert_eq!(post_identity.incarnation, 2);
+    let completed_job = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(agent)
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed_job.deletion_id, fx.job.deletion_id);
+    assert_eq!(completed_job.status, AgentDeletionStatus::Completed);
+    assert_eq!(completed_job.required_input, None);
+    assert!(completed_job
+        .completed_at
+        .is_some_and(|ts| ts > fx.job.completed_at.unwrap()));
+
+    // 4. Idempotent retry returns the completed response without adding another audit row.
+    let repair_audits_before_replay = repair_audit_count(&host, agent);
+    let replay = host
+        .apply_deletion_repair(agent, "operator", &apply_req)
+        .await
+        .expect("identical replay must be idempotent");
+    assert!(replay.applied && replay.idempotent);
+    assert_eq!(replay.audit_id.as_deref(), Some(applied_audit_id.as_str()));
+    assert_eq!(
+        repair_audit_count(&host, agent),
+        repair_audits_before_replay
+    );
+
+    // 5. Subsequent independent same-name create succeeds at incarnation 3,
+    //    and old confirmation tokens cannot act on the new incarnation.
+    let recreated = host
+        .create_public_named_agent(agent, None, None, None)
+        .await
+        .expect("same-name create must succeed once sealed cleanup completes");
+    assert_eq!(recreated.identity.agent_id, agent);
+    assert_eq!(recreated.identity.incarnation, 3);
+    assert_eq!(recreated.identity.status, AgentRegistryStatus::Active);
+
+    assert!(
+        host.apply_deletion_repair(agent, "operator", &apply_req)
+            .await
+            .is_err(),
+        "stale token from incarnation 2 must not apply after reincarnation"
+    );
+    let mut forged_inc3 = apply_req.clone();
+    forged_inc3.expected_incarnation = 3;
+    assert!(
+        host.apply_deletion_repair(agent, "operator", &forged_inc3)
+            .await
+            .is_err(),
+        "old token with bumped incarnation must be rejected on active incarnation 3"
+    );
+    let new_inc_recreated_audits: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1 AND kind = 'agent_recreated'",
+            [agent],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        new_inc_recreated_audits, 1,
+        "new incarnation's own agent_recreated boundary must survive rejected stale requests"
+    );
+    drop(conn);
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn deleted_cleanup_repair_rejects_disallowed_history_revival_mismatch_and_conflicts() {
+    // 1. Disallowed target-scoped audit kind (even alongside valid deletion_quiesce/agent_recreated)
+    {
+        let (_home, host) = test_host();
+        let agent = "sealed-disallowed-audit";
+        seed_isomorphic_sealed_lifecycle_audit_fixture(&host, agent, "del-disallowed-audit");
+        host.runtime_db()
+            .connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO audit_events
+                   (audit_event_id, event_seq, agent_id, kind, created_at, data_json)
+                 VALUES ('event_disallowed_turn', 4, ?1, 'turn_completed', '2026-10-24T02:00:00Z',
+                         json_object('secret', 'DISALLOWED_TURN_BODY'))",
+                [agent],
+            )
+            .unwrap();
+
+        let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+        assert!(!inspect.diagnostic.safe_to_repair);
+        assert!(inspect.diagnostic.confirmation_token.is_none());
+        assert!(
+            inspect
+                .diagnostic
+                .blockers
+                .iter()
+                .any(|b| b == "private_history_residue:audit_events"),
+            "blockers={:?}",
+            inspect.diagnostic.blockers
+        );
+        let serialized = serde_json::to_string(&inspect).unwrap();
+        assert!(!serialized.contains("DISALLOWED_TURN_BODY"));
+        assert_no_purged_audit_secrets(&serialized);
+
+        let mut forced = repair_request_from(&inspect, true);
+        forced.confirmation_token = Some(format!("deleted_cleanup_repair:{}", "a".repeat(64)));
+        assert!(host
+            .apply_deletion_repair(agent, "operator", &forced)
+            .await
+            .is_err());
+        let remaining_target_audits: i64 = host
+            .runtime_db()
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1",
+                [agent],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_target_audits, 4, "zero partial cleanup allowed");
+    }
+
+    // 2. Disallowed private table residue (`messages`) alongside valid lifecycle audits
+    {
+        let (_home, host) = test_host();
+        let agent = "sealed-disallowed-messages";
+        seed_isomorphic_sealed_lifecycle_audit_fixture(&host, agent, "del-disallowed-msg");
+        host.runtime_db()
+            .connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO messages
+                   (evidence_id, agent_id, created_at, kind, preview, payload_json)
+                 VALUES ('msg-1', ?1, '2026-10-24T01:00:00Z', 'user_input',
+                         'SECRET_USER_MSG', json_object('agent_id', ?1))",
+                [agent],
+            )
+            .unwrap();
+
+        let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+        assert!(!inspect.diagnostic.safe_to_repair);
+        assert!(inspect.diagnostic.confirmation_token.is_none());
+        assert!(
+            inspect
+                .diagnostic
+                .blockers
+                .iter()
+                .any(|b| b == "private_history_residue:messages"),
+            "blockers={:?}",
+            inspect.diagnostic.blockers
+        );
+        assert!(!serde_json::to_string(&inspect)
+            .unwrap()
+            .contains("SECRET_USER_MSG"));
+    }
+
+    // 3. Post-preview injection of disallowed audit row AND post-preview target revival
+    for post_preview_mutation in ["inject_disallowed_audit", "revive_identity"] {
+        let (_home, host) = test_host();
+        let agent = "sealed-post-preview-block";
+        seed_isomorphic_sealed_lifecycle_audit_fixture(&host, agent, "del-post-preview");
+        let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+        assert!(inspect.diagnostic.safe_to_repair);
+        let req = repair_request_from(&inspect, true);
+
+        let conn = host.runtime_db().connection().unwrap();
+        if post_preview_mutation == "inject_disallowed_audit" {
+            conn.execute(
+                "INSERT INTO audit_events
+                   (audit_event_id, event_seq, agent_id, kind, created_at, data_json)
+                 VALUES ('event_late_disallowed', 99, ?1, 'tool_called', '2026-10-25T00:00:00Z', '{}')",
+                [agent],
+            )
+            .unwrap();
+        } else {
+            conn.execute(
+                "UPDATE agent_identities
+                 SET status = 'active',
+                     payload_json = json_set(json_remove(payload_json, '$.deleted_at'), '$.status', 'active')
+                 WHERE agent_id = ?1",
+                [agent],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE agent_identity_reservations
+                 SET reservation_state = 'active', retired_at = NULL
+                 WHERE agent_id = ?1",
+                [agent],
+            )
+            .unwrap();
+        }
+
+        assert!(
+            host.apply_deletion_repair(agent, "operator", &req)
+                .await
+                .is_err(),
+            "mutation `{post_preview_mutation}` after preview must abort apply"
+        );
+        let quiesce_still_there: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1 AND kind IN ('deletion_quiesce', 'agent_recreated')",
+                [agent],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            quiesce_still_there, 3,
+            "zero partial deletion on `{post_preview_mutation}`"
+        );
+    }
+
+    // 4. Job mismatch, live resource, ownership conflict, and DELETE trigger on audit_events
+    for (case_label, setup_sql, expected_blocker) in [
+        (
+            "job_revision_mismatch",
+            "UPDATE agent_deletion_jobs
+             SET payload_json = json_set(payload_json, '$.expected_identity_revision', 999)
+             WHERE agent_id = 'sealed-gate-matrix'",
+            "deleted_cleanup_job_mismatch",
+        ),
+        (
+            "open_supervision_resource",
+            "INSERT INTO agent_supervisions
+               (supervision_id, supervisor_agent_id, child_agent_id, state,
+                revision, created_at, updated_at, payload_json)
+             VALUES ('sup-open', 'parent-x', 'sealed-gate-matrix', 'active',
+                     1, '2026-10-22T00:00:00Z', '2026-10-22T00:00:00Z', '{}')",
+            "deleted_cleanup_unsettled",
+        ),
+        (
+            "live_timer_resource",
+            "INSERT INTO timers
+               (timer_id, agent_id, status, created_at, duration_ms, next_fire_at,
+                updated_at, payload_json)
+             VALUES ('tmr-live', 'sealed-gate-matrix', 'active',
+                     '2026-10-22T00:00:00Z', 60000, '2026-12-30T00:00:00Z',
+                     '2026-10-22T00:00:00Z', json_object('agent_id', 'sealed-gate-matrix'))",
+            "private_history_not_cleared",
+        ),
+        (
+            "notification_ownership_conflict",
+            "INSERT INTO operator_notifications VALUES
+               ('notif-bad', 'sealed-gate-matrix', '2026-10-22T00:00:00Z',
+                json_object('agent_id', 'other-owner', 'notification_id', 'notif-bad'))",
+            "deleted_cleanup_ownership_conflict",
+        ),
+        (
+            "unexpected_audit_delete_trigger",
+            "CREATE TRIGGER unexpected_audit_delete AFTER DELETE ON audit_events
+             BEGIN SELECT 1; END",
+            "deleted_cleanup_unknown_cascade",
+        ),
+    ] {
+        let (_home, host) = test_host();
+        seed_history_limbo_identity(&host, "parent-x", 1);
+        let agent = "sealed-gate-matrix";
+        seed_isomorphic_sealed_lifecycle_audit_fixture(&host, agent, "del-gate-matrix");
+        host.runtime_db()
+            .connection()
+            .unwrap()
+            .execute_batch(setup_sql)
+            .unwrap();
+
+        let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+        assert!(
+            !inspect.diagnostic.safe_to_repair,
+            "case `{case_label}` must block safe_to_repair"
+        );
+        assert!(inspect.diagnostic.confirmation_token.is_none());
+        assert!(
+            inspect
+                .diagnostic
+                .blockers
+                .iter()
+                .any(|b| b == expected_blocker),
+            "case `{case_label}` expected `{expected_blocker}`, got {:?}",
+            inspect.diagnostic.blockers
+        );
+    }
+}
+
+#[tokio::test]
+async fn deleted_cleanup_repair_rejects_same_count_audit_row_swap_and_rolls_back_mid_tx_failure() {
+    // Part A: Same-count row replacement after preview ("预览后同数换行") must invalidate token
+    // with zero partial cleanup.
+    {
+        let (_home, host) = test_host();
+        let agent = "sealed-same-count-swap";
+        seed_isomorphic_sealed_lifecycle_audit_fixture(&host, agent, "del-same-count-swap");
+
+        let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+        assert!(inspect.diagnostic.safe_to_repair);
+        assert_eq!(
+            inspect
+                .diagnostic
+                .sealed_id_cleanup
+                .as_ref()
+                .unwrap()
+                .deletion_quiesce_audits,
+            2
+        );
+        let stale_req = repair_request_from(&inspect, true);
+
+        // Replace one `deletion_quiesce` row with a different `deletion_quiesce` row,
+        // keeping `deletion_quiesce_audits == 2` and `agent_recreated_audits == 1`.
+        host.runtime_db()
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM audit_events WHERE audit_event_id = 'event_quiesce_inc2';
+                 INSERT INTO audit_events
+                   (audit_event_id, event_seq, agent_id, kind, created_at, data_json)
+                 VALUES
+                   ('event_quiesce_swapped', 4, 'sealed-same-count-swap', 'deletion_quiesce',
+                    '2026-10-24T01:55:34.727Z', '{\"swapped\":true}');",
+            )
+            .unwrap();
+
+        let err = host
+            .apply_deletion_repair(agent, "operator", &stale_req)
+            .await
+            .expect_err("same-count audit row replacement must be rejected");
+        assert!(
+            matches!(err, PublicAgentError::StaleRepairEvidence { .. }),
+            "expected StaleRepairEvidence, got {err:?}"
+        );
+
+        let (remaining_target, remaining_cursors): (i64, i64) = host
+            .runtime_db()
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1),
+                    (SELECT COUNT(*) FROM agent_brief_read_cursors WHERE agent_id = ?1)",
+                [agent],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(remaining_target, 3);
+        assert_eq!(remaining_cursors, 1);
+        assert_eq!(repair_audit_count(&host, agent), 0);
+
+        // Even deleting and re-inserting identical columns at a new SQLite rowid
+        // invalidates the preview token.
+        let fresh = host.inspect_deletion_repair(agent).await.unwrap();
+        let stale_rowid_req = repair_request_from(&fresh, true);
+        host.runtime_db()
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "DELETE FROM audit_events WHERE audit_event_id = 'event_recreated_inc2';
+                 INSERT INTO audit_events
+                   (audit_event_id, event_seq, agent_id, kind, created_at, data_json, identity_incarnation)
+                 VALUES
+                   ('event_recreated_inc2', 2, 'sealed-same-count-swap', 'agent_recreated',
+                    '2026-10-22T04:07:08.793Z',
+                    json_object('agent_id', 'sealed-same-count-swap', 'incarnation', 2,
+                                'previous_deleted_at', '2026-10-22T04:07:04.000Z',
+                                'deletion_id', 'agentdel_prev_inc1',
+                                'requested_by', 'SECRET_RECREATED_PAYLOAD'), 2);",
+            )
+            .unwrap();
+        assert!(host
+            .apply_deletion_repair(agent, "operator", &stale_rowid_req)
+            .await
+            .is_err());
+        let still_three: i64 = host
+            .runtime_db()
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1",
+                [agent],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(still_three, 3);
+    }
+
+    // Part B: Mid-transaction failure AFTER lifecycle audits & projections were deleted
+    // rolls back all deleted audit rows, projections, proof, job state, and host summary.
+    for trigger in [
+        "CREATE TRIGGER fail_after_job_finalize AFTER UPDATE OF status ON agent_deletion_jobs
+         BEGIN INSERT INTO agent_brief_read_cursors
+            (principal_id, visibility_scope_id, agent_id, event_log_epoch,
+             read_through_event_seq, revision, updated_at)
+            VALUES ('rogue', 'private', 'sealed-rollback-6047', 'epoch', 1, 1, 't'); END",
+        "CREATE TRIGGER fail_host_summary_write BEFORE INSERT ON audit_events
+         WHEN NEW.kind = 'agent_deletion_repair'
+         BEGIN SELECT RAISE(ABORT, 'simulated host audit failure'); END",
+    ] {
+        let (_home, host) = test_host();
+        let agent = "sealed-rollback-6047";
+        seed_isomorphic_sealed_lifecycle_audit_fixture(&host, agent, "del-rollback-6047");
+        host.runtime_db()
+            .connection()
+            .unwrap()
+            .execute_batch(trigger)
+            .unwrap();
+
+        let inspect = host.inspect_deletion_repair(agent).await.unwrap();
+        assert!(inspect.diagnostic.safe_to_repair);
+        let req = repair_request_from(&inspect, true);
+        assert!(host
+            .apply_deletion_repair(agent, "operator", &req)
+            .await
+            .is_err());
+
+        let conn = host.runtime_db().connection().unwrap();
+        let (restored_audits, restored_cursors, proof_count): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1),
+                    (SELECT COUNT(*) FROM agent_brief_read_cursors WHERE agent_id = ?1),
+                    (SELECT COUNT(*) FROM runtime_metadata WHERE key = ?2)",
+                rusqlite::params![agent, format!("agent_deletion_cleanup:{agent}")],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            restored_audits, 3,
+            "all 3 target lifecycle audits must roll back intact"
+        );
+        assert_eq!(restored_cursors, 1, "read cursor must roll back intact");
+        assert_eq!(proof_count, 0, "cleanup proof must roll back");
+        assert_eq!(repair_audit_count(&host, agent), 0);
+        assert_eq!(
+            host.runtime_db()
+                .agent_deletions()
+                .latest_for_agent(agent)
+                .unwrap()
+                .unwrap()
+                .status,
+            AgentDeletionStatus::NeedsAttention
+        );
+    }
 }
