@@ -1158,6 +1158,293 @@ fn replay_reference_diagnostics_redact_malformed_reference_ids() {
     }
 }
 
+fn interrupted_terminal_summary(turn: &TurnRecord) -> crate::types::TurnTerminalSummary {
+    crate::types::TurnTerminalSummary::from_terminal(&crate::types::TurnTerminalRecord {
+        turn_id: turn.turn_id.clone(),
+        turn_index: turn.turn_index,
+        kind: crate::types::TurnTerminalKind::Interrupted,
+        reason: Some("input_evidence_not_prepared".into()),
+        last_assistant_message: None,
+        no_brief_reason: None,
+        checkpoint: None,
+        completed_at: chrono::Utc::now(),
+        duration_ms: 0,
+    })
+}
+
+fn set_canonical_message_assignment(
+    storage: &AppStorage,
+    agent_id: &str,
+    message_id: &str,
+    turn_id: Option<&str>,
+) {
+    let db = storage.runtime_db().unwrap().unwrap();
+    let conn = db.connection().unwrap();
+    conn.execute(
+        "DELETE FROM conversation_input_assignments WHERE message_id = ?1",
+        rusqlite::params![message_id],
+    )
+    .unwrap();
+    if let Some(turn_id) = turn_id {
+        conn.execute(
+            "INSERT INTO conversation_input_assignments
+             (message_id, agent_id, turn_id, revision, assigned_at)
+             VALUES (?1, ?2, ?3, 1, ?4)",
+            rusqlite::params![
+                message_id,
+                agent_id,
+                turn_id,
+                chrono::Utc::now().to_rfc3339()
+            ],
+        )
+        .unwrap();
+    }
+}
+
+fn capture_hydrate_diagnostics(
+    storage: &impl ContextInputs,
+    turns: &[TurnRecord],
+) -> (Vec<ContextHistoryMessage>, String) {
+    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer_output = output.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || ReplayDiagnosticWriter(writer_output.clone()))
+        .finish();
+    let mut messages = Vec::new();
+    tracing::subscriber::with_default(subscriber, || {
+        hydrate_recent_turn_references(
+            storage,
+            turns,
+            &mut messages,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+    });
+    let bytes = output.lock().unwrap().clone();
+    (messages, String::from_utf8(bytes).unwrap())
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[test]
+fn interrupted_superseded_message_reference_skips_hydration_without_warn() {
+    if isolate_replay_diagnostic_test() {
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let storage = AppStorage::new_for_agent_for_test(dir.path(), "default").unwrap();
+    storage
+        .write_agent_for_fixture(&AgentState::new("default"))
+        .unwrap();
+    let mut message = MessageEnvelope::new(
+        "default",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: Some("operator:test".into()),
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "retryable interrupted input".into(),
+        },
+    );
+    message.id = "msg_interrupted_a".into();
+    message.turn_id = Some("turn-retry-2".into());
+    storage.append_message(&message).unwrap();
+
+    let mut turn_1 = TurnRecord::new("default", "turn-interrupted-1", 1);
+    turn_1.input_message_ids = vec![message.id.clone()];
+    turn_1.trigger = Some(crate::types::TurnTriggerSummary::from_message(&message));
+    turn_1.terminal = Some(interrupted_terminal_summary(&turn_1));
+    storage.append_turn(&turn_1).unwrap();
+
+    let mut turn_2 = TurnRecord::new("default", "turn-retry-2", 2);
+    turn_2.input_message_ids = vec![message.id.clone()];
+    turn_2.trigger = Some(crate::types::TurnTriggerSummary::from_message(&message));
+    storage.append_turn(&turn_2).unwrap();
+    set_canonical_message_assignment(&storage, "default", &message.id, Some(&turn_2.turn_id));
+
+    assert_eq!(
+        classify_message_reference(&storage, &turn_1, &message).unwrap(),
+        MessageReferenceClass::InterruptedSupersededReference,
+    );
+    assert_eq!(
+        classify_message_reference(&storage, &turn_2, &message).unwrap(),
+        MessageReferenceClass::OwnedByTurn,
+    );
+
+    // Non-owning interrupted turn must never hydrate the superseded message and must not WARN.
+    let (hydrated_for_turn_1, diag_turn_1) =
+        capture_hydrate_diagnostics(&storage, std::slice::from_ref(&turn_1));
+    assert!(hydrated_for_turn_1.is_empty());
+    assert!(
+        !diag_turn_1.contains("WARN"),
+        "unexpected WARN: {diag_turn_1}"
+    );
+    assert!(
+        diag_turn_1.contains("interrupted_superseded_reference"),
+        "expected DEBUG classification: {diag_turn_1}"
+    );
+    assert!(
+        diag_turn_1.contains("recent_turns ignored superseded interrupted-turn message reference"),
+        "expected superseded debug log: {diag_turn_1}"
+    );
+
+    // Hydrating both turns hydrates the message only once (for turn_2) with zero WARN.
+    let (hydrated_both, diag_both) =
+        capture_hydrate_diagnostics(&storage, &[turn_1.clone(), turn_2.clone()]);
+    assert_eq!(hydrated_both.len(), 1);
+    assert_eq!(hydrated_both[0].id, message.id);
+    assert!(!diag_both.contains("WARN"), "unexpected WARN: {diag_both}");
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[test]
+fn interrupted_superseded_classification_fails_closed_for_unverifiable_cases() {
+    use crate::types::TurnTerminalKind;
+
+    for case in [
+        "terminal_none",
+        "terminal_completed",
+        "terminal_aborted",
+        "has_replay",
+        "cross_agent_message",
+        "cross_agent_owner_turn",
+        "unassigned_message",
+        "owner_turn_not_subsequent",
+        "owner_turn_does_not_reference_message",
+        "owner_turn_missing",
+    ] {
+        let dir = tempdir().unwrap();
+        let storage = AppStorage::new_for_agent_for_test(dir.path(), "default").unwrap();
+        storage
+            .write_agent_for_fixture(&AgentState::new("default"))
+            .unwrap();
+        let mut message = MessageEnvelope::new(
+            "default",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: Some("operator:test".into()),
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "message body".into(),
+            },
+        );
+        message.id = "msg_case_a".into();
+        message.turn_id = Some("turn-2".into());
+        storage.append_message(&message).unwrap();
+
+        let mut turn_1 = TurnRecord::new("default", "turn-1", 2);
+        turn_1.input_message_ids = vec![message.id.clone()];
+        turn_1.trigger = Some(crate::types::TurnTriggerSummary::from_message(&message));
+        turn_1.terminal = Some(interrupted_terminal_summary(&turn_1));
+
+        let mut turn_2 = TurnRecord::new("default", "turn-2", 3);
+        turn_2.input_message_ids = vec![message.id.clone()];
+        turn_2.trigger = Some(crate::types::TurnTriggerSummary::from_message(&message));
+
+        match case {
+            "terminal_none" => turn_1.terminal = None,
+            "terminal_completed" => {
+                turn_1.terminal.as_mut().unwrap().kind = TurnTerminalKind::Completed;
+            }
+            "terminal_aborted" => {
+                turn_1.terminal.as_mut().unwrap().kind = TurnTerminalKind::Aborted;
+            }
+            "has_replay" => {
+                turn_1.replay = Some(crate::types::TurnReplayProvenance {
+                    source_message_id: message.id.clone(),
+                    source_turn_id: "turn-0".into(),
+                    reason: "interrupted_queue_claim_reentry".into(),
+                    prior_terminal: None,
+                });
+            }
+            "cross_agent_message"
+            | "cross_agent_owner_turn"
+            | "unassigned_message"
+            | "owner_turn_missing" => {}
+            "owner_turn_not_subsequent" => {
+                turn_2.turn_index = turn_1.turn_index;
+            }
+            "owner_turn_does_not_reference_message" => {
+                turn_2.input_message_ids.clear();
+                turn_2.trigger = None;
+            }
+            _ => unreachable!(),
+        }
+
+        storage.append_turn(&turn_1).unwrap();
+        if case != "owner_turn_missing" {
+            storage.append_turn(&turn_2).unwrap();
+        }
+        if case == "cross_agent_message" {
+            message.agent_id = "other-agent".into();
+        }
+        if case == "cross_agent_owner_turn" {
+            turn_2.agent_id = "other-agent".into();
+            storage
+                .runtime_db()
+                .unwrap()
+                .unwrap()
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE turn_records SET payload_json = ?2 WHERE turn_id = ?1",
+                    rusqlite::params![turn_2.turn_id, serde_json::to_string(&turn_2).unwrap()],
+                )
+                .unwrap();
+        }
+        let assigned = if case == "unassigned_message" {
+            None
+        } else {
+            Some(turn_2.turn_id.as_str())
+        };
+        set_canonical_message_assignment(&storage, "default", &message.id, assigned);
+
+        assert_eq!(
+            classify_message_reference(&storage, &turn_1, &message).unwrap(),
+            MessageReferenceClass::ForeignOrUnverifiableReference,
+            "case={case}"
+        );
+    }
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[test]
+fn recent_turn_reference_warning_deduper_is_bounded_and_isolated_by_agent() {
+    let deduper = RecentTurnReferenceWarningDeduper::with_capacity(2);
+    assert!(deduper.should_emit("agent-a", "turn-1", "msg-1"));
+    assert!(!deduper.should_emit("agent-a", "turn-1", "msg-1"));
+    assert_eq!(deduper.len(), 1);
+
+    // Different agent_id with identical (turn_id, message_id) is isolated.
+    assert!(deduper.should_emit("agent-b", "turn-1", "msg-1"));
+    assert!(!deduper.should_emit("agent-b", "turn-1", "msg-1"));
+    assert_eq!(deduper.len(), 2);
+
+    // Reaching capacity evicts the oldest key (FIFO) while retaining newer keys.
+    assert!(deduper.should_emit("agent-a", "turn-2", "msg-2"));
+    assert_eq!(deduper.len(), 2);
+    assert!(!deduper.should_emit("agent-b", "turn-1", "msg-1"));
+    assert!(!deduper.should_emit("agent-a", "turn-2", "msg-2"));
+
+    // Evicted oldest key can emit again while staying bounded at capacity.
+    assert!(deduper.should_emit("agent-a", "turn-1", "msg-1"));
+    assert_eq!(deduper.len(), 2);
+
+    let zero = RecentTurnReferenceWarningDeduper::with_capacity(0);
+    assert!(zero.should_emit("agent-a", "turn-1", "msg-1"));
+    assert!(zero.should_emit("agent-a", "turn-1", "msg-1"));
+    assert_eq!(zero.len(), 0);
+}
+
 #[cfg(holon_lib_test_shard = "d")]
 #[test]
 fn recent_turns_marks_replay_provenance_without_treating_source_as_continuation() {
