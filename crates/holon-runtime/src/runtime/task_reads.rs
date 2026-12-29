@@ -314,51 +314,6 @@ impl RuntimeMutation {
     }
 }
 
-impl super::resident_state::AgentSnapshot {
-    /// One final token for every domain used by loaded context acquisition.
-    pub(in crate::runtime) fn capture_context_with_inputs_and_work_and_tasks(
-        &self,
-        runtime_db: &crate::runtime_db::RuntimeDb,
-        episode_limit: usize,
-        input_request: &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest,
-        work_request: &super::resident_work::WorkCaptureRequest,
-        task_request: &TaskCaptureRequest,
-        scheduling_plan: super::scheduling_reads::ContextSchedulingPlan,
-    ) -> Result<super::resident_state::CapturedAgentContext> {
-        let root = self;
-        let inputs = root.input_evidence.as_ref().ok_or_else(|| {
-            let scope = super::resident_input_evidence::InputEvidenceScope {
-                agent_id: root.state.id.clone(),
-                identity_incarnation: root.token.identity_incarnation,
-            };
-            runtime_db.unprepared_input_domain_error(&scope, "resident input domain")
-        })?;
-        let work = root
-            .work
-            .as_ref()
-            .ok_or(super::resident_work::WorkReadError::IncompleteLive)?;
-        let tasks = root.tasks.as_ref().ok_or(TaskReadError::IncompleteActive)?;
-        anyhow::ensure!(
-            inputs.scope() == work.scope() && work.scope() == tasks.scope(),
-            "context domain scope differs"
-        );
-        let mut captured = root.capture_context(episode_limit)?;
-        captured.input_evidence = Some(inputs.capture_for_request(input_request)?);
-        captured.work = Some(work.capture(work_request)?);
-        let scheduling = root
-            .scheduling
-            .as_ref()
-            .ok_or(super::resident_scheduling::SchedulingReadError::IncompleteLive)?;
-        anyhow::ensure!(
-            scheduling.scope() == inputs.scope(),
-            "context Scheduling scope differs"
-        );
-        captured.scheduling = Some(scheduling_plan.into_current_capture(&root.state, scheduling)?);
-        captured.tasks = Some(tasks.capture(task_request)?);
-        Ok(captured)
-    }
-}
-
 /// Ordinary current-task selection retains only selected Arcs.
 /// No owner, published root, domain maps or durable reader survives capture.
 pub(in crate::runtime) struct CurrentTaskRecordRead {
@@ -576,40 +531,32 @@ mod publication_read_tests;
 impl super::resident_state::AgentSnapshot {
     pub(in crate::runtime) fn capture_scheduler_task_domains(
         &self,
-        runtime_db: &crate::runtime_db::RuntimeDb,
         scope: &super::resident_input_evidence::InputEvidenceScope,
         request: &super::resident_work::WorkCaptureRequest,
-        input_request: Option<
-            &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest,
-        >,
         task_request: &TaskCaptureRequest,
     ) -> Result<(
         Arc<AgentState>,
         super::resident_work::CapturedWork,
-        super::resident_input_evidence::CapturedInputEvidence,
+        Arc<super::resident_state::SchedulerObserverFacts>,
         CapturedTasks,
     )> {
         let work = self
             .work
             .as_ref()
             .ok_or(super::resident_work::WorkReadError::IncompleteLive)?;
-        let inputs = self.input_evidence.as_ref().ok_or_else(|| {
-            runtime_db.unprepared_input_domain_error(scope, "resident input domain")
-        })?;
+        let observer = self
+            .scheduler_observer
+            .as_ref()
+            .ok_or(super::resident_state::SchedulerObserverReadError::Unpublished)?;
         let tasks = self.tasks.as_ref().ok_or(TaskReadError::IncompleteActive)?;
         anyhow::ensure!(
-            work.scope() == scope
-                && work.scope() == inputs.scope()
-                && inputs.scope() == tasks.scope(),
+            work.scope() == scope && observer.belongs_to(scope) && tasks.scope() == scope,
             "scheduler domain scope differs"
         );
         Ok((
             self.state.clone(),
             work.capture(request)?,
-            match input_request {
-                Some(request) => inputs.capture_for_request(request)?,
-                None => inputs.capture()?,
-            },
+            Arc::clone(observer),
             tasks.capture(task_request)?,
         ))
     }

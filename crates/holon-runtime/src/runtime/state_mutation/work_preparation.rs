@@ -263,7 +263,7 @@ impl RuntimeMutation {
             vec![KnownCommit::State {
                 state: facts.state.clone(),
                 episodes: facts.episodes.clone(),
-                input_evidence: facts.input_evidence.clone(),
+                scheduler_observer: facts.scheduler_observer.clone(),
                 work: facts.work.clone(),
                 tasks: facts.tasks.clone(),
                 scheduling: facts.scheduling.clone(),

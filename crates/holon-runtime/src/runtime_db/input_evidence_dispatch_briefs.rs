@@ -64,3 +64,36 @@ pub(crate) fn qualified_dispatch_brief_material_tx(
     }
     Ok((keys.len(), bytes))
 }
+
+/// Loads the lightweight [`crate::runtime::resident_state::SchedulerObserverFacts`]
+/// (`RecentBriefs(SCHEDULER_BRIEF_LIMIT)` + canonical `WorkItemExecutionRecord`s)
+/// from one coherent SQLite transaction without hydrating a closed-world
+/// `ResidentInputEvidence` graph (`#6049`, Stage 7).
+pub(crate) fn load_scheduler_observer_facts_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+) -> Result<crate::runtime::resident_state::SchedulerObserverFacts> {
+    let briefs = qualified_dispatch_briefs_tx(
+        tx,
+        scope,
+        crate::runtime::scheduler::SCHEDULER_BRIEF_LIMIT,
+        MAX_METADATA_BYTES,
+    )?
+    .into_iter()
+    .map(Arc::new)
+    .collect();
+    let execution_work_items =
+        if holon_storage::execution::partition_exists_on(tx, &scope.agent_id)? {
+            Some(
+                holon_storage::execution::read_closure_rows_tx(tx, &scope.agent_id)?
+                    .into_work_items(&scope.agent_id)?,
+            )
+        } else {
+            None
+        };
+    Ok(crate::runtime::resident_state::SchedulerObserverFacts::new(
+        scope.clone(),
+        briefs,
+        execution_work_items,
+    ))
+}

@@ -109,7 +109,6 @@ impl InputPreparationFailure {
                 source.downcast_ref::<InputEvidenceSnapshotError>(),
                 Some(
                     InputEvidenceSnapshotError::RetiredScope
-                        | InputEvidenceSnapshotError::NotPreparedYet { .. }
                         | InputEvidenceSnapshotError::PreparationFailed { .. }
                 )
             )

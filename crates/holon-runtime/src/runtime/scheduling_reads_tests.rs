@@ -166,7 +166,7 @@ async fn scheduling_missing_domain_requires_named_owner_preparation_and_unknown_
     reservation.committed_prepared_with_scheduling_domains(
         root.state.clone(),
         root.episodes.clone(),
-        root.input_evidence.clone(),
+        root.scheduler_observer.clone(),
         root.work.clone(),
         root.tasks.clone(),
         None,
@@ -190,9 +190,7 @@ async fn scheduling_missing_domain_requires_named_owner_preparation_and_unknown_
     owner
         .prepare_owner_scheduling_request(&SchedulingCaptureRequest::current())
         .await?;
-    owner
-        .prepare_owner_inputs(Default::default(), Default::default())
-        .await?;
+    owner.prepare_owner_scheduler_observer().await?;
     assert_eq!(first.token, owner.capture_published_root()?.token);
     let selected = owner.capture_scheduling_read(&SchedulingCaptureRequest::current())?;
     assert!(selected
@@ -253,7 +251,7 @@ async fn preparation_miss_preserves_original_deletion_cleanup() -> Result<()> {
     assert_eq!(prepared.state, deleting.state);
     assert_eq!(prepared.identity, deleting.identity);
     assert!(prepared.scheduling.is_some());
-    assert!(prepared.input_evidence.is_some());
+    assert!(prepared.scheduler_observer.is_some());
     Ok(())
 }
 
@@ -944,7 +942,7 @@ async fn short_window_publication_stays_typed_and_retryable_at_read_boundaries()
     reservation.committed_prepared_with_scheduling_domains(
         root.state.clone(),
         root.episodes.clone(),
-        root.input_evidence.clone(),
+        root.scheduler_observer.clone(),
         root.work.clone(),
         root.tasks.clone(),
         Some(short),

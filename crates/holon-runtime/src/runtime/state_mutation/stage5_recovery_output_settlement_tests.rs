@@ -10,7 +10,7 @@ use crate::{
         provider_recovery,
         resident_input_evidence::{
             InputEvidenceFamily as Family, InputEvidenceKey as Key, InputQueryRead,
-            InputWindowSelector, RecoveryBranchStop,
+            RecoveryBranchStop,
         },
         resident_work::WorkCaptureRequest,
         scheduler_executor::{RunLoopPoll, SchedulerDecisionExecutor},
@@ -21,7 +21,7 @@ use crate::{
         evidence::append_message_tx,
         input_evidence_snapshot::{
             register_committed_input_evidence_tx, CanonicalInputEvidence,
-            ConstructorQuarantineSource, InputEvidenceLoadRequest, InputWindowRequest,
+            ConstructorQuarantineSource, InputEvidenceLoadRequest,
         },
         input_preparation::turn_inputs::TurnInputSelector,
         repositories::upsert_turn_record_tx,
@@ -70,24 +70,7 @@ async fn seed_six_context_turns(runtime: &RuntimeHandle, prefix: &str) -> Result
         Ok(())
     })?;
     let mut mutation = runtime.begin_mutation().await?;
-    mutation.unprepare_input_evidence_fixture().await?;
-    let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
-    let mut ctx_request = InputEvidenceLoadRequest {
-        query: None,
-        windows: vec![InputWindowRequest {
-            selector: InputWindowSelector::GlobalTurns,
-            limit: 6,
-        }],
-        mandatory_roots: Default::default(),
-        interrupted_sources: Default::default(),
-        selected_completion_brief_ids: Default::default(),
-        record_limit,
-        byte_limit,
-    };
-    crate::runtime::scheduler::include_scheduler_brief_window(&mut ctx_request.windows);
-    mutation
-        .prepare_owner_input_request(&ctx_request, 2)
-        .await?;
+    mutation.prepare_owner_scheduler_observer().await?;
     mutation
         .prepare_owner_work_request(&WorkCaptureRequest::current())
         .await?;
@@ -95,7 +78,15 @@ async fn seed_six_context_turns(runtime: &RuntimeHandle, prefix: &str) -> Result
         .prepare_owner_task_request(&crate::runtime::task_reads::active_task_request())
         .await?;
     let turn6 = Key::new(Family::Turn, format!("{prefix}-ctx-turn-6"));
-    assert!(mutation.capture_input_evidence()?.lookup(&turn6)?.is_some());
+    let scoped = mutation.capture_scoped_input_roots_read(
+        "stage5.seed_six_context_turns",
+        BTreeSet::from([turn6.clone()]),
+        Default::default(),
+        false,
+        None,
+        None,
+    )?;
+    assert!(scoped.lookup(&turn6)?.is_some());
     Ok(turn6)
 }
 
@@ -141,30 +132,6 @@ async fn turn_barrier_and_terminal_inputs_preserve_context_publication_on_prepar
         .await?;
 
     let turn6_key = Key::new(Family::Turn, "stage5-barrier-ctx-turn-6");
-    {
-        let mut mutation = runtime.begin_mutation().await?;
-        let (roots, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
-        let mut ctx_request = InputEvidenceLoadRequest {
-            query: None,
-            windows: vec![InputWindowRequest {
-                selector: InputWindowSelector::GlobalTurns,
-                limit: 7,
-            }],
-            mandatory_roots: roots,
-            interrupted_sources: Default::default(),
-            selected_completion_brief_ids: Default::default(),
-            record_limit,
-            byte_limit,
-        };
-        crate::runtime::scheduler::include_scheduler_brief_window(&mut ctx_request.windows);
-        mutation
-            .prepare_owner_input_request(&ctx_request, 2)
-            .await?;
-        assert!(mutation
-            .capture_input_evidence()?
-            .lookup(&turn6_key)?
-            .is_some());
-    }
 
     // Exercise set_current_turn_external_side_effect_possible(true) -> tool_result_barrier
     // -> set_current_turn_external_side_effect_possible(false) -> prepare_terminal_inputs
@@ -178,13 +145,17 @@ async fn turn_barrier_and_terminal_inputs_preserve_context_publication_on_prepar
                 Some((&turn_id, "call-stage5-1")),
             )
             .await?;
-        assert!(
-            mutation
-                .capture_input_evidence()?
-                .lookup(&turn6_key)?
-                .is_some(),
-            "set_current_turn_external_side_effect_possible(true) must not wipe out 6-turn context window"
-        );
+        assert!(mutation
+            .capture_scoped_input_roots_read(
+                "stage5.check_turn6",
+                BTreeSet::from([turn6_key.clone()]),
+                Default::default(),
+                false,
+                None,
+                None,
+            )?
+            .lookup(&turn6_key)?
+            .is_some());
 
         let tool_record = ToolExecutionRecord {
             id: "tool-stage5-barrier".into(),
@@ -228,13 +199,10 @@ async fn turn_barrier_and_terminal_inputs_preserve_context_publication_on_prepar
             )
             .await?;
         assert!(mutation.tool_result_barrier(&tool_record).await?.is_none());
-        assert!(
-            mutation
-                .capture_input_evidence()?
-                .lookup(&turn6_key)?
-                .is_some(),
-            "turn_barrier lifecycle must preserve all 6 context turns on AgentSnapshot.input_evidence"
-        );
+        assert!(mutation
+            .capture_published_root()?
+            .scheduler_observer
+            .is_some());
 
         let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
         let terminal_request = InputEvidenceLoadRequest {
@@ -267,13 +235,17 @@ async fn turn_barrier_and_terminal_inputs_preserve_context_publication_on_prepar
         assert!(inputs_warm
             .lookup(&Key::new(Family::Turn, &turn_id))?
             .is_some());
-        assert!(
-            mutation
-                .capture_input_evidence()?
-                .lookup(&turn6_key)?
-                .is_some(),
-            "prepare_terminal_inputs on preparation_readers must preserve published context windows"
-        );
+        assert!(mutation
+            .capture_scoped_input_roots_read(
+                "stage5.check_turn6_after_terminal",
+                BTreeSet::from([turn6_key.clone()]),
+                Default::default(),
+                false,
+                None,
+                None,
+            )?
+            .lookup(&turn6_key)?
+            .is_some());
     }
     Ok(())
 }
@@ -322,13 +294,17 @@ async fn task_birth_session_run_once_and_tool_bodies_work_without_resident_input
     );
     {
         let mutation = runtime.begin_mutation().await?;
-        assert!(
-            mutation
-                .capture_input_evidence()?
-                .lookup(&turn6_key)?
-                .is_some(),
-            "begin_task_birth_session must preserve all 6 context turns on AgentSnapshot.input_evidence"
-        );
+        assert!(mutation
+            .capture_scoped_input_roots_read(
+                "stage5.check_turn6_after_birth_session",
+                BTreeSet::from([turn6_key.clone()]),
+                Default::default(),
+                false,
+                None,
+                None,
+            )?
+            .lookup(&turn6_key)?
+            .is_some());
     }
 
     // Emit born Message, born large ExecCommand ToolExecution, and born Task + status Message.
@@ -415,7 +391,10 @@ async fn task_birth_session_run_once_and_tool_bodies_work_without_resident_input
     {
         let mut mutation = runtime.begin_mutation().await?;
         mutation.unprepare_input_evidence_fixture().await?;
-        assert!(mutation.capture_published_root()?.input_evidence.is_none());
+        assert!(mutation
+            .capture_published_root()?
+            .scheduler_observer
+            .is_none());
     }
     runtime.inner.runtime_db.transaction(|tx| {
         tx.execute(
@@ -509,16 +488,23 @@ async fn task_result_recovery_and_cross_domain_revision_fences_decouple_from_res
         .await?
         .context("expected outstanding task_result_recovery message")?;
         assert_eq!(found.id(), recovery_msg.id);
-        assert!(
-            mutation
-                .capture_input_evidence()?
-                .lookup(&turn6_key)?
-                .is_some(),
-            "prepare_outstanding_recovery_message_id must preserve 6-turn context window"
-        );
+        assert!(mutation
+            .capture_scoped_input_roots_read(
+                "stage5.check_turn6_recovery",
+                BTreeSet::from([turn6_key.clone()]),
+                Default::default(),
+                false,
+                None,
+                None,
+            )?
+            .lookup(&turn6_key)?
+            .is_some());
 
         mutation.unprepare_input_evidence_fixture().await?;
-        assert!(mutation.capture_published_root()?.input_evidence.is_none());
+        assert!(mutation
+            .capture_published_root()?
+            .scheduler_observer
+            .is_none());
         runtime.inner.runtime_db.evidence_cache().clear_all();
         let found_without_resident =
             crate::runtime::task_result_recovery::prepare_outstanding_recovery_message_id(
@@ -666,7 +652,10 @@ async fn provider_recovery_scoped_absence_and_4976_constructor_eager_isolation_h
 
     {
         let mutation = runtime.begin_mutation().await?;
-        assert!(mutation.capture_published_root()?.input_evidence.is_none());
+        assert!(mutation
+            .capture_published_root()?
+            .scheduler_observer
+            .is_none());
         runtime.inner.runtime_db.evidence_cache().clear_all();
         let cold = mutation.capture_scoped_input_roots_read(
             "stage5.recovery_branch_stop",

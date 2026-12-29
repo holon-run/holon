@@ -282,19 +282,9 @@ fn frozen_stop_result_delivers_without_physical_join_and_owns_work_wait_input_ac
             &f.db, &f.scope, &l,
         )?;
     let old_input = input_owner.capture_for_request(&query_request)?;
-    let query_source = input_owner
-        .original_query_source()?
-        .context("Stop source")?;
     let InputMutationExecution::Committed { value, receipt } =
         f.db.transitions_in_scope(&f.scope)
-            .commit_prepared_transition_with_input_query(
-                &p,
-                &work(),
-                &l,
-                &request(),
-                Some(&query_source),
-                None,
-            )?
+            .commit_prepared_transition_with_input_query(&p, &work(), &l, &request(), None)?
     else {
         unreachable!()
     };
@@ -310,11 +300,6 @@ fn frozen_stop_result_delivers_without_physical_join_and_owns_work_wait_input_ac
     assert_eq!(message_id, "frozen-stop-feedback");
     assert!(*message_seq > 0 && !id.is_empty());
     let input = &value.effects.input_evidence_delta;
-    input
-        .query_advance
-        .as_ref()
-        .context("Stop delivery omitted its original Native Input advance")?
-        .validate_delta(&f.scope, &input.records)?;
     let current = value
         .effects
         .current_read_writes
@@ -334,14 +319,16 @@ fn frozen_stop_result_delivers_without_physical_join_and_owns_work_wait_input_ac
     )?;
     assert_eq!(birth, 1);
     assert_eq!(revision, 1);
-    let next_input = input_owner
-        .with_committed(input, Default::default())?
-        .context("Stop Input publication")?;
-    let input_capture = next_input.capture_for_request(&query_request)?;
     let input_key = crate::runtime::resident_input_evidence::InputEvidenceKey::new(
         crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
         message_id,
     );
+    assert!(input.revisions.contains(&(input_key.clone(), 1)));
+    let (next_input, _) =
+        crate::runtime_db::input_evidence_snapshot::prepare_complete_query_for_fixture(
+            &f.db, &f.scope, &l,
+        )?;
+    let input_capture = next_input.capture_for_request(&query_request)?;
     assert_eq!(input_capture.query.as_ref().unwrap().birth_cursor, birth);
     assert_eq!(
         input_capture.query.as_ref().unwrap().born,

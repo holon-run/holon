@@ -25,7 +25,8 @@ mod prepared_evidence;
 #[path = "state_mutation/work_planning.rs"]
 pub(crate) mod work_planning;
 pub(crate) use work_planning::{
-    derive_scheduler_read, ColdSchedulerFacts, PreparedSchedulerRead, SchedulerReadDomains,
+    derive_scheduler_read, ColdSchedulerFacts, ObserverSchedulerRead, PreparedSchedulerRead,
+    SchedulerReadDomains,
 };
 
 #[path = "state_mutation/work_preparation.rs"]
@@ -246,7 +247,8 @@ pub(crate) struct RuntimeMutationFacts {
     owner_epoch: u64,
     pub(crate) state: Arc<AgentState>,
     episodes: Option<Arc<super::resident_state::ResidentEpisodes>>,
-    input_evidence: Option<Arc<super::resident_input_evidence::ResidentInputEvidence>>,
+    pub(in crate::runtime) scheduler_observer:
+        Option<Arc<super::resident_state::SchedulerObserverFacts>>,
     work: Option<Arc<super::resident_work::ResidentWorkDomain>>,
     tasks: Option<Arc<super::resident_task::ResidentTaskDomain>>,
     scheduling: Option<Arc<super::resident_scheduling::ResidentSchedulingDomain>>,
@@ -292,7 +294,7 @@ impl RuntimeMutationFacts {
         KnownCommit::State {
             state: self.state.clone(),
             episodes: self.episodes.clone(),
-            input_evidence: self.input_evidence.clone(),
+            scheduler_observer: self.scheduler_observer.clone(),
             work: self.work.clone(),
             tasks: self.tasks.clone(),
             scheduling: self.scheduling.clone(),
@@ -304,13 +306,13 @@ impl RuntimeMutationFacts {
         owner_epoch: u64,
         state: Arc<AgentState>,
         episodes: Option<Arc<super::resident_state::ResidentEpisodes>>,
-        input_evidence: Option<Arc<super::resident_input_evidence::ResidentInputEvidence>>,
+        scheduler_observer: Option<Arc<super::resident_state::SchedulerObserverFacts>>,
     ) -> Self {
         Self {
             owner_epoch,
             state,
             episodes,
-            input_evidence,
+            scheduler_observer,
             work: None,
             tasks: None,
             scheduling: None,
@@ -329,15 +331,15 @@ impl RuntimeMutationFacts {
 
     pub(crate) fn with_external_input_commit(
         mut self,
-        input_evidence: Option<Arc<super::resident_input_evidence::ResidentInputEvidence>>,
+        scheduler_observer: Option<Arc<super::resident_state::SchedulerObserverFacts>>,
         work: Option<Arc<super::resident_work::ResidentWorkDomain>>,
         tasks: Option<Arc<super::resident_task::ResidentTaskDomain>>,
         scheduling: Option<Arc<super::resident_scheduling::ResidentSchedulingDomain>>,
         effects: crate::runtime_db::transitions::PostCommitEffects,
     ) -> Result<Self> {
-        if let Some(inputs) = &input_evidence {
+        if let Some(observer) = &scheduler_observer {
             anyhow::ensure!(
-                inputs.scope().agent_id == self.state.id,
+                observer.scope.agent_id == self.state.id,
                 "external input commit changed its agent scope"
             );
         }
@@ -349,9 +351,9 @@ impl RuntimeMutationFacts {
         anyhow::ensure!(
             tasks.as_ref().is_none_or(|tasks| {
                 tasks.scope().agent_id == self.state.id
-                    && input_evidence
+                    && scheduler_observer
                         .as_ref()
-                        .is_none_or(|inputs| inputs.scope() == tasks.scope())
+                        .is_none_or(|observer| observer.belongs_to(tasks.scope()))
                     && work
                         .as_ref()
                         .is_none_or(|work| work.scope() == tasks.scope())
@@ -362,9 +364,9 @@ impl RuntimeMutationFacts {
             scheduling
                 .as_ref()
                 .is_none_or(|domain| domain.scope().agent_id == self.state.id
-                    && input_evidence
+                    && scheduler_observer
                         .as_ref()
-                        .is_none_or(|inputs| inputs.scope() == domain.scope())
+                        .is_none_or(|observer| observer.belongs_to(domain.scope()))
                     && work
                         .as_ref()
                         .is_none_or(|work| work.scope() == domain.scope())
@@ -374,7 +376,7 @@ impl RuntimeMutationFacts {
             "external Scheduling commit scope differs"
         );
         self.scheduling = scheduling;
-        self.input_evidence = input_evidence;
+        self.scheduler_observer = scheduler_observer;
         self.work = work;
         self.tasks = tasks;
         // Cold/external installation does not attest the old Current body cut.
@@ -404,7 +406,7 @@ impl RuntimeMutationFacts {
         owner_epoch: u64,
         state: Arc<AgentState>,
         episodes: Arc<super::resident_state::ResidentEpisodes>,
-        inputs: Arc<super::resident_input_evidence::ResidentInputEvidence>,
+        scheduler_observer: Arc<super::resident_state::SchedulerObserverFacts>,
         work: Arc<super::resident_work::ResidentWorkDomain>,
         tasks: Option<Arc<super::resident_task::ResidentTaskDomain>>,
         scheduling: Arc<super::resident_scheduling::ResidentSchedulingDomain>,
@@ -420,7 +422,7 @@ impl RuntimeMutationFacts {
     ) -> Result<Self> {
         anyhow::ensure!(
             outcome.scope.agent_id == state.id
-                && inputs.belongs_to(&outcome.scope)
+                && scheduler_observer.belongs_to(&outcome.scope)
                 && work.scope() == &outcome.scope
                 && tasks
                     .as_ref()
@@ -440,16 +442,11 @@ impl RuntimeMutationFacts {
             .filter(|original| original.owner_epoch == owner_epoch)
             .and_then(|original| original.current_run_abort.clone())
             .filter(|handle| state.current_run_id.as_ref() == Some(&handle.run_id));
-        let inputs = if inputs.prepared_owner_epoch() == Some(owner_epoch) {
-            inputs
-        } else {
-            Arc::new((*inputs).clone().with_owner_epoch(owner_epoch))
-        };
         Ok(Self {
             owner_epoch,
             state,
             episodes: Some(episodes),
-            input_evidence: Some(inputs),
+            scheduler_observer: Some(scheduler_observer),
             work: Some(work),
             tasks,
             scheduling: Some(scheduling),
@@ -491,7 +488,7 @@ impl RuntimeMutationFacts {
         KnownCommit::State {
             state: self.state.clone(),
             episodes: self.episodes.clone(),
-            input_evidence: self.input_evidence.clone(),
+            scheduler_observer: self.scheduler_observer.clone(),
             work: self.work.clone(),
             tasks: None,
             scheduling: self.scheduling.clone(),
@@ -538,7 +535,7 @@ impl RuntimeMutationFacts {
     ) -> Result<Self> {
         anyhow::ensure!(
             domains.work.scope().agent_id == state.id
-                && domains.inputs.belongs_to(domains.work.scope())
+                && domains.scheduler_observer.belongs_to(domains.work.scope())
                 && domains.tasks.scope() == domains.work.scope()
                 && domains.scheduling.scope() == domains.work.scope()
                 && episodes.belongs_to(&state.id, domains.work.scope().identity_incarnation),
@@ -560,16 +557,11 @@ impl RuntimeMutationFacts {
             original_run.filter(|handle| state.current_run_id.as_ref() == Some(&handle.run_id));
         let mut effects = *facts.transition.effects;
         strip_input_evidence_payloads(&mut effects);
-        let inputs = if domains.inputs.prepared_owner_epoch() == Some(owner_epoch) {
-            domains.inputs
-        } else {
-            Arc::new((*domains.inputs).clone().with_owner_epoch(owner_epoch))
-        };
         Ok(Self {
             owner_epoch,
             state,
             episodes: Some(episodes),
-            input_evidence: Some(inputs),
+            scheduler_observer: Some(domains.scheduler_observer),
             work: Some(domains.work),
             tasks: Some(domains.tasks),
             scheduling: Some(domains.scheduling),
@@ -596,7 +588,8 @@ pub(super) struct RuntimeMutation {
     metadata: Vec<Option<Arc<IdentityMutationFacts>>>,
     task_stop_readonly: Vec<Arc<InitialTaskStopReadonlyMember>>,
     episodes: Option<Arc<super::resident_state::ResidentEpisodes>>,
-    input_evidence: Option<Arc<super::resident_input_evidence::ResidentInputEvidence>>,
+    pub(in crate::runtime) scheduler_observer:
+        Option<Arc<super::resident_state::SchedulerObserverFacts>>,
     work: Option<Arc<super::resident_work::ResidentWorkDomain>>,
     tasks: Option<Arc<super::resident_task::ResidentTaskDomain>>,
     scheduling: Option<Arc<super::resident_scheduling::ResidentSchedulingDomain>>,
@@ -702,311 +695,128 @@ impl RuntimeMutation {
         Ok(())
     }
 
-    /// Stage 6 (#6049): Hydrate only the narrow observer/turn-start slice
-    /// (`RecentBriefs(SCHEDULER_BRIEF_LIMIT)` + live execution protocol and
-    /// active turn roots) without loading historical Transcripts, Turns, Tools,
-    /// or Messages onto `AgentSnapshot.input_evidence`. This keeps memory-only
-    /// observer projections (`operator_state`, `capture_observer_scheduler_from_root`)
-    /// coherent until Stage 7 retires `AgentSnapshot.input_evidence`.
-    pub(super) async fn prepare_narrow_observer_inputs(
+    #[cfg(test)]
+    pub(in crate::runtime) async fn prepare_owner_episodes(
         &mut self,
-        extra_mandatory_roots: std::collections::BTreeSet<
+        recent_episode_candidates: usize,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            &self.candidate.state == self.committed_state(),
+            "episode preparation cannot publish a private candidate"
+        );
+        let scope = self.input_evidence_scope();
+        if self.episodes.as_ref().is_some_and(|episodes| {
+            episodes.belongs_to(&scope.agent_id, scope.identity_incarnation)
+                && episodes.selected(recent_episode_candidates).is_ok()
+        }) {
+            return Ok(());
+        }
+        let snapshot = self
+            .runtime
+            .inner
+            .runtime_db
+            .load_episode_memory_snapshot(
+                &crate::runtime_db::episode_snapshot::EpisodeMemoryLoadScope {
+                    agent_id: scope.agent_id.clone(),
+                    identity_incarnation: scope.identity_incarnation,
+                },
+                recent_episode_candidates,
+                None,
+            )?
+            .require_current()?;
+        self.episodes = Some(Arc::new(
+            super::resident_state::ResidentEpisodes::bootstrap(
+                &scope.agent_id,
+                scope.identity_incarnation,
+                recent_episode_candidates,
+                !snapshot.has_more,
+                snapshot.episodes,
+            )?,
+        ));
+        self.install_transient().await
+    }
+
+    #[cfg(test)]
+    pub(in crate::runtime) fn capture_test_input_evidence(
+        &self,
+        mandatory_roots: std::collections::BTreeSet<
             super::resident_input_evidence::InputEvidenceKey,
         >,
-    ) -> Result<()> {
-        let version = self.runtime.inner.config_snapshot.load_full();
-        let config = if version.provider_reconfig.is_some() {
-            version.model_catalog.resolved_context_config(
-                &version.base_context_config,
-                self.candidate.state.model_override.as_ref(),
-            )
-        } else {
-            version.base_context_config.clone()
-        };
-        let (mut roots, record_limit, byte_limit) = self.context_input_evidence_policy()?;
-        roots.extend(extra_mandatory_roots);
-        let mut windows = Vec::new();
-        super::scheduler::include_scheduler_brief_window(&mut windows);
+    ) -> Result<super::resident_input_evidence::CapturedInputEvidence> {
+        let (_, record_limit, byte_limit) = self.context_input_evidence_policy()?;
+        let scope = self.input_evidence_scope();
         let request = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
             query: None,
-            windows,
-            mandatory_roots: roots,
+            windows: Vec::new(),
+            mandatory_roots,
             interrupted_sources: Default::default(),
             selected_completion_brief_ids: Default::default(),
             record_limit,
             byte_limit,
         };
-        self.prepare_owner_input_request(&request, config.recent_episode_candidates)
-            .await
-    }
-
-    /// Non-context planners derive their default policy once at this explicit
-    /// boundary. Loaded context supplies its already frozen request directly.
-    pub(super) async fn prepare_owner_inputs(
-        &mut self,
-        extra_mandatory_roots: std::collections::BTreeSet<
-            super::resident_input_evidence::InputEvidenceKey,
-        >,
-        interrupted_sources: std::collections::BTreeSet<String>,
-    ) -> Result<()> {
-        let version = self.runtime.inner.config_snapshot.load_full();
-        let config = if version.provider_reconfig.is_some() {
-            version.model_catalog.resolved_context_config(
-                &version.base_context_config,
-                self.candidate.state.model_override.as_ref(),
-            )
-        } else {
-            version.base_context_config.clone()
-        };
-        let model = version
-            .model_catalog
-            .effective_model(self.candidate.state.model_override.as_ref());
-        let history = super::turn::context_history_preparation(&self.candidate.state.id, &model);
-        let (mut roots, record_limit, byte_limit) = self.context_input_evidence_policy()?;
-        roots.extend(extra_mandatory_roots);
-        let mut request = super::context_capture::context_input_evidence_request(
-            &self.candidate.state,
-            None,
-            &config,
-            history,
-            roots,
-            record_limit,
-            byte_limit,
-        )?;
-        request.interrupted_sources = interrupted_sources;
-        self.prepare_owner_input_request(&request, config.recent_episode_candidates)
-            .await
-    }
-
-    /// Same-reservation preparation preserves the caller's policy and the
-    /// runtime's fixed scheduler dependency. It never reselects a model.
-    #[inline(never)]
-    pub(super) fn prepare_owner_input_request<'a>(
-        &'a mut self,
-        request: &'a crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest,
-        recent_episode_limit: usize,
-    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            self.prepare_owner_input_request_inner(request, recent_episode_limit, None)
-                .await
-                .map(|_| ())
+        self.runtime.inner.runtime_db.read_for_preparation(|tx| {
+            let crate::runtime_db::input_evidence_snapshot::InputEvidenceBootstrapSnapshot::Current(
+                snapshot,
+            ) = crate::runtime_db::input_evidence_snapshot::load_input_evidence_snapshot_tx(
+                tx, &scope, &request,
+            )?
+            else {
+                anyhow::bail!("test input evidence scope retired");
+            };
+            snapshot.resident.capture_for_request(&request)
         })
     }
 
-    async fn prepare_owner_input_request_inner(
-        &mut self,
-        request: &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest,
-        recent_episode_limit: usize,
-        scheduling_capture: Option<&super::resident_scheduling::SchedulingCaptureRequest>,
-    ) -> Result<()> {
-        use super::input_preparation::{
-            prepare_reserved_input_domains_with_scheduling, InputPreparation, InputPreparationCause,
-        };
-        use super::resident_input_evidence::InputEvidenceFamily as Family;
+    /// Acquires lightweight [`super::resident_state::SchedulerObserverFacts`]
+    /// (`RecentBriefs(17)` + canonical `WorkItemExecutionRecord`s) under the
+    /// held owner reservation without hydrating `ResidentInputEvidence` (#6049 Stage 7).
+    pub(super) async fn prepare_owner_scheduler_observer(&mut self) -> Result<()> {
         let root = self
             .runtime
             .inner
             .mutation_owner
             .capture()?
-            .context("input preparation requires a published owner root")?;
+            .context("scheduler observer preparation requires a published owner root")?;
         anyhow::ensure!(
             root.state.as_ref() == &self.candidate.state,
-            "input preparation cannot publish a private candidate"
+            "scheduler observer preparation cannot publish a private candidate"
         );
-        let (_, _record_limit, _byte_limit) = self.context_input_evidence_policy()?;
-
-        let input_roles = self.owner_input_query_roles()?;
-        if let Some(query) = &request.query {
-            anyhow::ensure!(
-                query
-                    .ledger
-                    .same_ledger(&self.runtime.inner.input_evidence_budget),
-                "Input query preparation changed owner ledger"
-            );
-        }
-        // Owner expansion is a selector union, not a new owning read. Reuse a
-        // request already covering the owner; only actual growth needs a clone.
-        let query_covered = request.query.as_ref().map_or_else(
-            || {
-                input_roles.selection
-                    == super::resident_input_evidence::InputQuerySelection::default()
-            },
-            |query| {
-                input_roles
-                    .selection
-                    .required_keys
-                    .is_subset(&query.selection.required_keys)
-                    && input_roles.selection.birth_after.is_none_or(|after| {
-                        query.selection.birth_after.is_some_and(|old| old <= after)
-                    })
-            },
-        );
-        let state = &self.candidate.state;
-        let owner_covered =
-            query_covered
-                && request.windows.iter().any(|window| {
-                    window.selector
-                        == super::resident_input_evidence::InputWindowSelector::RecentBriefs
-                        && window.limit >= super::scheduler::SCHEDULER_BRIEF_LIMIT
-                })
-                && self.input_evidence.as_ref().is_none_or(|inputs| {
-                    inputs.mandatory_roots().is_subset(&request.mandatory_roots)
-                })
-                && state
-                    .current_turn_id
-                    .as_ref()
-                    .is_none_or(|turn| request.contains_root(Family::Turn, turn))
-                && state
-                    .current_execution_binding
-                    .as_ref()
-                    .is_none_or(|binding| {
-                        request.contains_root(Family::Message, &binding.source_message_id)
-                            && request.contains_root(Family::Turn, &binding.turn_id)
-                            && binding.activation_id.as_ref().is_none_or(|attempt| {
-                                request.contains_root(Family::Attempt, attempt)
-                            })
-                            && binding.work_item_id.as_ref().is_none_or(|work| {
-                                request.contains_root(Family::WorkExecution, work)
-                            })
-                    });
-        let request = if owner_covered {
-            std::borrow::Cow::Borrowed(request)
-        } else {
-            let mut request = request.clone();
-            // Replacing Input must not invalidate the scheduler on this root.
-            if !request.windows.iter().any(|window| {
-                window.selector == super::resident_input_evidence::InputWindowSelector::RecentBriefs
-            }) {
-                crate::runtime_db::repositories::reserve_source_vec_slot(&mut request.windows)?;
-            }
-            super::scheduler::include_scheduler_brief_window(&mut request.windows);
-            if request.query.is_some()
-                || input_roles.selection
-                    != super::resident_input_evidence::InputQuerySelection::default()
-            {
-                let query = request.query.get_or_insert_with(|| {
-                    super::resident_input_evidence::InputQueryRead {
-                        selection: Default::default(),
-                        ledger: self.runtime.inner.input_evidence_budget.clone(),
-                    }
-                });
-                anyhow::ensure!(
-                    query
-                        .ledger
-                        .same_ledger(&self.runtime.inner.input_evidence_budget),
-                    "Input query preparation changed owner ledger"
-                );
-                for key in &input_roles.selection.required_keys {
-                    if !query.selection.required_keys.contains(key) {
-                        query.selection.required_keys.insert(key.clone());
-                    }
-                }
-                if let Some(after) = input_roles.selection.birth_after {
-                    query.selection.birth_after = Some(
-                        query
-                            .selection
-                            .birth_after
-                            .map_or(after, |old| old.min(after)),
-                    );
-                }
-            }
-            if let Some(inputs) = &self.input_evidence {
-                request.extend_admitted_roots(|| {
-                    inputs
-                        .mandatory_roots()
-                        .iter()
-                        .map(|key| (key.family, key.id.as_str()))
-                })?;
-            }
-            if let Some(turn) = &self.candidate.state.current_turn_id {
-                request.insert_admitted_root(Family::Turn, turn)?;
-            }
-            if let Some(binding) = &self.candidate.state.current_execution_binding {
-                request.insert_admitted_root(Family::Message, &binding.source_message_id)?;
-                request.insert_admitted_root(Family::Turn, &binding.turn_id)?;
-                if let Some(attempt) = &binding.activation_id {
-                    request.insert_admitted_root(Family::Attempt, attempt)?;
-                }
-                if let Some(work) = &binding.work_item_id {
-                    request.insert_admitted_root(Family::WorkExecution, work)?;
-                }
-            }
-            std::borrow::Cow::Owned(request)
-        };
         let scope = self.input_evidence_scope();
-        let current_owner_epoch = self.reservations[self.primary_index].owner_epoch();
-        let resolve_cause = || {
-            let deleting = self
-                .runtime
-                .inner
-                .runtime_db
-                .agent_identities()
-                .latest_for_mutation(&scope.agent_id)?
-                .is_some_and(|identity| {
-                    identity.incarnation == scope.identity_incarnation
-                        && identity.status == crate::types::AgentRegistryStatus::Deleting
-                });
-            Ok(if deleting {
-                InputPreparationCause::ExistingAdmissionCleanup
-            } else {
-                match self.input_evidence.as_deref() {
-                    None => InputPreparationCause::ValidatedRecovery,
-                    Some(inputs) if inputs.prepared_owner_epoch() == Some(current_owner_epoch) => {
-                        InputPreparationCause::CoverageMiss
-                    }
-                    Some(_) => InputPreparationCause::OwnerChange,
-                }
-            })
-        };
-        let default_scheduling = super::resident_scheduling::SchedulingCaptureRequest::current();
-        // A published query is a cache, not a live consumer. Keep its latest
-        // frontier; only registered roles may retain older Events or Queue IDs.
-        let current_frontier = self
-            .current
+        if root
+            .scheduler_observer
             .as_ref()
-            .and_then(|writes| writes.query.as_ref())
-            .map(|query| crate::runtime_db::current_query::CurrentSelection {
-                events_after: Some(query.event_cursor),
-                ..Default::default()
-            });
-        let current_roles = self.runtime.inner.current_queries.snapshot(
-            &scope,
-            self.reservations[self.primary_index].owner_epoch(),
-            current_frontier.as_ref(),
-            &self.runtime.inner.input_evidence_budget,
-        )?;
-        let prepare_current = current_roles.has_live_roles()
-            || self
-                .current
-                .as_ref()
-                .is_some_and(|writes| writes.query.is_some());
-        let prepared = prepare_reserved_input_domains_with_scheduling(
-            &self.runtime.inner.runtime_db,
-            &self.reservations[self.primary_index],
-            &root,
-            resolve_cause,
-            &request,
-            recent_episode_limit,
-            &self.runtime.inner.input_evidence_budget,
-            scheduling_capture.unwrap_or(&default_scheduling),
-            prepare_current.then_some(&current_roles),
-        )?;
-        let InputPreparation::Prepared(prepared) = prepared else {
+            .is_some_and(|observer| observer.belongs_to(&scope))
+        {
+            self.scheduler_observer = root.scheduler_observer.clone();
             return Ok(());
-        };
+        }
+        let observer = self
+            .runtime
+            .inner
+            .runtime_db
+            .read_for_preparation_labelled("scheduler.prepare_observer_facts", |tx| {
+                let durable =
+                    crate::runtime_db::context_inputs::ContextDurableRead::new(tx, &scope.agent_id)
+                        .scope_facts()?;
+                anyhow::ensure!(
+                    durable.state.as_deref() == Some(root.state.as_ref())
+                        && durable.control_revision.is_some(),
+                    "scheduler observer preparation canonical State differs from published root"
+                );
+                crate::runtime_db::input_evidence_snapshot::load_scheduler_observer_facts_tx(
+                    tx, &scope,
+                )
+            })?;
+        let current = self.reservations[self.primary_index]
+            .capture_ready_snapshot()?
+            .context("scheduler observer preparation lost its published root")?;
         anyhow::ensure!(
-            prepared.original_token == root.token
-                && prepared.facts.state.as_deref() == Some(prepared.state.as_ref()),
-            "prepared input installation changed State"
+            current.token == root.token
+                && current.state == root.state
+                && current.token.owner_epoch == self.reservations[self.primary_index].owner_epoch(),
+            "scheduler observer preparation reservation/publication generation differs"
         );
-        self.episodes = Some(prepared.episodes);
-        self.input_evidence = Some(prepared.inputs);
-        self.current = prepared.current;
-        self.queue_posture = Some(prepared.queue_posture);
-        self.scheduling = Some(prepared.scheduling);
-        let mut queue = prepared.queue;
-        queue.retain_resident_envelopes(&self.candidate.queue);
-        self.candidate.queue = queue;
+        self.scheduler_observer = Some(Arc::new(observer));
         let facts = Arc::new(self.facts(Default::default()));
         let reservation = &mut self.reservations[self.primary_index];
         reservation.begin(crate::ids::audit_event_id())?;
@@ -1015,62 +825,25 @@ impl RuntimeMutation {
             vec![KnownCommit::State {
                 state: facts.state.clone(),
                 episodes: facts.episodes.clone(),
-                input_evidence: facts.input_evidence.clone(),
+                scheduler_observer: facts.scheduler_observer.clone(),
                 work: facts.work.clone(),
                 tasks: facts.tasks.clone(),
                 scheduling: facts.scheduling.clone(),
                 runtime: Some(facts.clone()),
             }],
         )?;
-        // Save exact installation facts synchronously before the first await.
         self.runtime.install_mutation_facts(&facts).await?;
-        let observations = MutationReservation::publish_all_known(std::slice::from_mut(
+        for observation in MutationReservation::publish_all_known(std::slice::from_mut(
             &mut self.reservations[self.primary_index],
-        ))?;
-        for observation in observations.into_iter().flatten() {
+        ))?
+        .into_iter()
+        .flatten()
+        {
             trace_publication(observation.token);
         }
         self.runtime.inner.resources.notify();
         self.refresh_baseline()?;
         Ok(())
-    }
-
-    pub(super) fn capture_input_evidence(
-        &self,
-    ) -> Result<super::resident_input_evidence::CapturedInputEvidence> {
-        self.input_evidence
-            .as_ref()
-            .ok_or_else(|| {
-                let scope = self.input_evidence_scope();
-                self.runtime
-                    .inner
-                    .runtime_db
-                    .unprepared_input_domain_error(&scope, "resident input domain")
-            })?
-            .capture()
-    }
-
-    fn owner_input_query_roles(&self) -> Result<super::input_query_roles::InputQueryRoles> {
-        self.runtime.inner.input_queries.snapshot(
-            &self.input_evidence_scope(),
-            self.reservations[self.primary_index].owner_epoch(),
-            &self.runtime.inner.input_evidence_budget,
-        )
-    }
-
-    fn owner_input_query_source(
-        &self,
-    ) -> Result<Option<super::resident_input_evidence::OriginalInputQuerySource>> {
-        let roles = self.owner_input_query_roles()?;
-        if let Some(inputs) = &self.input_evidence {
-            if inputs.original_query_source()?.is_some() {
-                return inputs.original_query_source_for_roles(roles);
-            }
-        }
-        // Stage 5 (#6049): `TaskBirthSession` / `RunOnceRead` acquires `birth_after`
-        // directly from SQLite `BIRTH_ROWS` + `VersionedEvidenceCache` without
-        // installing or requiring `ResidentInputEvidence.query`.
-        Ok(None)
     }
 
     fn owner_current_query_source(
@@ -1220,7 +993,7 @@ impl RuntimeMutation {
             vec![KnownCommit::State {
                 state: facts.state.clone(),
                 episodes: facts.episodes.clone(),
-                input_evidence: facts.input_evidence.clone(),
+                scheduler_observer: facts.scheduler_observer.clone(),
                 work: facts.work.clone(),
                 tasks: facts.tasks.clone(),
                 scheduling: facts.scheduling.clone(),
@@ -1246,29 +1019,6 @@ impl RuntimeMutation {
         usize,
     )> {
         self.runtime.context_input_evidence_policy()
-    }
-
-    #[cfg(test)]
-    pub(super) fn capture_context_with_inputs(
-        &self,
-        episode_limit: usize,
-        request: &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest,
-    ) -> Result<super::resident_state::CapturedAgentContext> {
-        let root = self.capture_published_root()?;
-        let mut captured = root.capture_context(episode_limit)?;
-        captured.input_evidence = Some(
-            root.input_evidence
-                .as_ref()
-                .ok_or_else(|| {
-                    let scope = self.input_evidence_scope();
-                    self.runtime
-                        .inner
-                        .runtime_db
-                        .unprepared_input_domain_error(&scope, "resident input domain")
-                })?
-                .capture_for_request(request)?,
-        );
-        Ok(captured)
     }
 
     pub(super) fn defer_abort_current_run(&mut self, reason: impl Into<String>) {
@@ -1500,59 +1250,35 @@ impl RuntimeMutation {
                 }) {
                 message.clone()
             } else {
-                use super::{
-                    resident_input_evidence::{
-                        InputEvidenceFamily as Family, InputEvidenceKey as Key,
-                        PreparedInputEvidence,
-                    },
-                    versioned_domain::ScopeLiveness,
-                };
+                use super::versioned_domain::ScopeLiveness;
                 use crate::runtime_db::{
                     cached_scoped_evidence_reader::CachedScopedEvidenceReader,
                     context_inputs::ContextDurableRead,
                 };
-                let key = Key::new(Family::Message, &entry.message_id);
-                let resident_message = self
-                    .input_evidence
-                    .as_ref()
-                    .and_then(|inputs| inputs.capture().ok())
-                    .and_then(|captured| {
-                        captured.lookup(&key).ok().flatten().and_then(|record| {
-                            match &record.record {
-                                PreparedInputEvidence::Message(message) => Some(message.clone()),
-                                _ => None,
-                            }
-                        })
-                    });
-                match resident_message {
-                    Some(message) => message,
-                    None => {
-                        let scope = self.input_evidence_scope();
-                        let committed_state = self.committed_state();
-                        self.runtime
-                            .inner
-                            .runtime_db
-                            .read_for_preparation_labelled("queue.pending_message_body", |tx| {
-                                let scope_read =
-                                    ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
-                                anyhow::ensure!(
-                                    scope_read.facts().state.as_deref() == Some(committed_state)
-                                        && scope_read.facts().control_revision.is_some(),
-                                    "pending mutation canonical State changed during Message lookup"
-                                );
-                                let reader = CachedScopedEvidenceReader::new(
-                                    tx,
-                                    scope.clone(),
-                                    &scope_read,
-                                    ScopeLiveness::ActiveOnly,
-                                    scope_read.facts().control_revision,
-                                )?;
-                                reader
-                                    .message_by_id(&entry.message_id)?
-                                    .context("pending mutation canonical Message was pruned")
-                            })?
-                    }
-                }
+                let scope = self.input_evidence_scope();
+                let committed_state = self.committed_state();
+                self.runtime
+                    .inner
+                    .runtime_db
+                    .read_for_preparation_labelled("queue.pending_message_body", |tx| {
+                        let scope_read =
+                            ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
+                        anyhow::ensure!(
+                            scope_read.facts().state.as_deref() == Some(committed_state)
+                                && scope_read.facts().control_revision.is_some(),
+                            "pending mutation canonical State changed during Message lookup"
+                        );
+                        let reader = CachedScopedEvidenceReader::new(
+                            tx,
+                            scope.clone(),
+                            &scope_read,
+                            ScopeLiveness::ActiveOnly,
+                            scope_read.facts().control_revision,
+                        )?;
+                        reader
+                            .message_by_id(&entry.message_id)?
+                            .context("pending mutation canonical Message was pruned")
+                    })?
             };
             queue.command.message_evidence.push(message);
         }
@@ -1990,7 +1716,8 @@ impl RuntimeMutation {
                                     reservation,
                                     state,
                                     reservation.prepared_episodes_for_state_only_commit()?,
-                                    reservation.prepared_inputs_for_state_only_commit()?,
+                                    reservation
+                                        .prepared_scheduler_observer_for_state_only_commit()?,
                                 )
                                 .await?,
                         ));
@@ -2021,7 +1748,6 @@ impl RuntimeMutation {
             let work_request = self.owner_work_load_request()?;
             let (task_request, _task_request_material) = self.owner_task_load_request()?;
             let ledger = self.runtime.inner.input_evidence_budget.clone();
-            let input_query_source = self.owner_input_query_source()?;
             let current_query_source = self.owner_current_query_source()?;
             let operation_id = prepared.descriptor().command_nonce().to_owned();
             let witness = super::mutation_witness::MutationWitness::input_mutation(
@@ -2047,7 +1773,6 @@ impl RuntimeMutation {
                             &work_request,
                             &ledger,
                             &task_request,
-                            input_query_source.as_ref(),
                             current_query_source.as_ref(),
                             &supplemental_task_bases,
                         )? {
@@ -2179,8 +1904,9 @@ impl RuntimeMutation {
                     self.refresh_baseline()?;
                     let root = self.runtime.inner.mutation_owner.capture()?;
                     self.episodes = root.as_ref().and_then(|root| root.episodes.clone());
-                    self.input_evidence =
-                        root.as_ref().and_then(|root| root.input_evidence.clone());
+                    self.scheduler_observer = root
+                        .as_ref()
+                        .and_then(|root| root.scheduler_observer.clone());
                     self.work = root.as_ref().and_then(|root| root.work.clone());
                     self.scheduling = root.as_ref().and_then(|root| root.scheduling.clone());
                     self.queue_posture = root.as_ref().and_then(|root| root.queue_posture);
@@ -2588,52 +2314,43 @@ impl RuntimeMutation {
         if committed
             .effects
             .input_evidence_delta
-            .records
+            .scopes
             .iter()
-            .any(|record| record.locator.scope != primary_scope)
-            || committed
-                .effects
-                .input_evidence_delta
-                .removals
-                .iter()
-                .any(|removal| removal.scope != primary_scope)
+            .any(|scope| scope != &primary_scope)
         {
             cross_scope_detected = true;
             invariant_violated = true;
         }
-        if let Some(inputs) = self.input_evidence.as_ref() {
+        if let Some(observer) = self.scheduler_observer.as_ref() {
             let delta = &committed.effects.input_evidence_delta;
-            let foreign_input_scope = delta
-                .records
-                .iter()
-                .any(|record| record.locator.scope != primary_scope)
-                || delta
-                    .removals
+            let foreign_input_scope = delta.scopes.iter().any(|scope| scope != &primary_scope)
+                || committed
+                    .effects
+                    .briefs
                     .iter()
-                    .any(|removal| removal.scope != primary_scope)
-                || delta
-                    .output_recall_invalidation
+                    .any(|brief| brief.agent_id != primary_scope.agent_id)
+                || committed
+                    .effects
+                    .execution_protocol
                     .as_ref()
-                    .is_some_and(|invalidation| !invalidation.belongs_to(&primary_scope))
-                || delta
-                    .query_advance
-                    .as_ref()
-                    .is_some_and(|advance| advance.scope() != &primary_scope);
-            let resident_scope_mismatch = !inputs.belongs_to(&primary_scope);
-            let next = runtime_input_mandatory_roots(inputs, delta, &self.candidate.state)
-                .and_then(|mandatory| {
-                    if inputs.can_retain_after(delta, &mandatory) {
-                        Ok(Some(Arc::clone(inputs)))
-                    } else {
-                        inputs
-                            .with_committed(delta, mandatory)
-                            .map(|next| next.map(Arc::new))
-                    }
-                });
+                    .is_some_and(|protocol| protocol.agent_id != primary_scope.agent_id);
+            let resident_scope_mismatch = !observer.belongs_to(&primary_scope);
+            let next = if foreign_input_scope {
+                Err(anyhow!("committed input effects crossed agent scope"))
+            } else {
+                observer
+                    .with_committed(
+                        &primary_scope,
+                        &committed.effects.briefs,
+                        committed.effects.execution_protocol.as_ref(),
+                        &delta.pruned_keys,
+                    )
+                    .map(|next| next.map(Arc::new))
+            };
             match next {
-                Ok(next) => self.input_evidence = next,
+                Ok(next) => self.scheduler_observer = next,
                 Err(error) => {
-                    self.input_evidence = None;
+                    self.scheduler_observer = None;
                     let safety = if foreign_input_scope {
                         committed_publication::CommittedPublicationDomainSafety::Unsafe(
                             committed_publication::CommittedPublicationUnsafeReason::CrossScopeAck,
@@ -2676,7 +2393,7 @@ impl RuntimeMutation {
         if let Some(fault) = self.runtime.take_post_commit_projection_fault() {
             match fault {
                 PostCommitProjectionFault::RecoverableInputEvidence => {
-                    self.input_evidence = None;
+                    self.scheduler_observer = None;
                     let safety = committed_publication::CommittedPublicationDomainSafety::RebuildableFromAuthoritativeFacts;
                     domain_failures.push(committed_publication::CommittedDomainFailure {
                         domain: committed_publication::CommittedPublicationDomain::InputEvidence,
@@ -2693,7 +2410,7 @@ impl RuntimeMutation {
                     });
                 }
                 PostCommitProjectionFault::CrossScopeInvariant => {
-                    self.input_evidence = None;
+                    self.scheduler_observer = None;
                     let safety = committed_publication::CommittedPublicationDomainSafety::Unsafe(
                         committed_publication::CommittedPublicationUnsafeReason::CrossScopeAck,
                     );
@@ -2935,7 +2652,7 @@ impl RuntimeMutation {
                         } => {
                             commit_certainty =
                                 committed_publication::CommittedPublicationCertainty::Unknown;
-                            self.input_evidence = None;
+                            self.scheduler_observer = None;
                             let safety = committed_publication::CommittedPublicationDomainSafety::Unsafe(
                                 committed_publication::CommittedPublicationUnsafeReason::UnknownCommitOutcome,
                             );
@@ -2953,7 +2670,7 @@ impl RuntimeMutation {
                         committed_publication::PostCommitInjectedDomainFault::SharedStorageError {
                             raw_error_message: _raw_error_message,
                         } => {
-                            self.input_evidence = None;
+                            self.scheduler_observer = None;
                             let safety = committed_publication::CommittedPublicationDomainSafety::Unsafe(
                                 committed_publication::CommittedPublicationUnsafeReason::SharedStorageOrSystemError,
                             );
@@ -3145,7 +2862,7 @@ impl RuntimeMutation {
                             let rebuilt_known = KnownCommit::State {
                                 state: rebuilt_facts.state.clone(),
                                 episodes: rebuilt_facts.episodes.clone(),
-                                input_evidence: rebuilt_facts.input_evidence.clone(),
+                                scheduler_observer: rebuilt_facts.scheduler_observer.clone(),
                                 work: rebuilt_facts.work.clone(),
                                 tasks: rebuilt_facts.tasks.clone(),
                                 scheduling: rebuilt_facts.scheduling.clone(),
@@ -3524,7 +3241,7 @@ impl RuntimeMutation {
                 self.episodes = None;
             }
             committed_publication::CommittedPublicationDomain::InputEvidence => {
-                self.input_evidence = None;
+                self.scheduler_observer = None;
             }
             committed_publication::CommittedPublicationDomain::Work => {
                 self.work = None;
@@ -3601,29 +3318,6 @@ impl RuntimeMutation {
                 req_bytes,
             )?;
             super::scheduler::include_scheduler_brief_window(&mut request.windows);
-            let input_roles = self.owner_input_query_roles()?;
-            if request.query.is_some()
-                || input_roles.selection
-                    != super::resident_input_evidence::InputQuerySelection::default()
-            {
-                let query = request.query.get_or_insert_with(|| {
-                    super::resident_input_evidence::InputQueryRead {
-                        selection: Default::default(),
-                        ledger: budget.clone(),
-                    }
-                });
-                for key in &input_roles.selection.required_keys {
-                    query.selection.required_keys.insert(key.clone());
-                }
-                if let Some(after) = input_roles.selection.birth_after {
-                    query.selection.birth_after = Some(
-                        query
-                            .selection
-                            .birth_after
-                            .map_or(after, |old| old.min(after)),
-                    );
-                }
-            }
             use super::resident_input_evidence::InputEvidenceFamily as Family;
             if let Some(turn) = &self.candidate.state.current_turn_id {
                 request.insert_admitted_root(Family::Turn, turn)?;
@@ -3887,13 +3581,12 @@ impl RuntimeMutation {
         })?;
 
         if let Some(prepared) = rebuilt_input {
-            let inputs = Arc::new(prepared.inputs.with_budget(budget.clone())?);
             let mut queue = prepared
                 .queue
                 .ok_or(committed_publication::CommittedRebuildStateMismatch)?;
             queue.retain_resident_envelopes(&self.candidate.queue);
             self.episodes = Some(Arc::new(prepared.episodes));
-            self.input_evidence = Some(inputs);
+            self.scheduler_observer = Some(Arc::new(prepared.scheduler_observer));
             self.scheduling = Some(prepared.scheduling);
             self.queue_posture = Some(prepared.queue_posture);
             if sync_pending {
@@ -3918,9 +3611,9 @@ impl RuntimeMutation {
         for domain in failed_domains {
             let valid = match domain {
                 Domain::InputEvidence => self
-                    .input_evidence
+                    .scheduler_observer
                     .as_ref()
-                    .is_some_and(|inputs| inputs.belongs_to(scope)),
+                    .is_some_and(|observer| observer.belongs_to(scope)),
                 Domain::Episodes => self.episodes.as_ref().is_some_and(|episodes| {
                     episodes.belongs_to(&scope.agent_id, scope.identity_incarnation)
                 }),
@@ -4062,7 +3755,6 @@ impl RuntimeMutation {
         let work_request = self.owner_work_load_request()?;
         let (task_request, _task_request_budget) = self.owner_task_load_request()?;
         let task_ledger = self.runtime.inner.input_evidence_budget.clone();
-        let input_query_source = self.owner_input_query_source()?;
         let current_query_source = self.owner_current_query_source()?;
         let db = self.runtime.inner.runtime_db.clone();
         let mut receipt = None;
@@ -4085,7 +3777,6 @@ impl RuntimeMutation {
                     &work_request,
                     &task_request,
                     &task_ledger,
-                    input_query_source.as_ref(),
                     current_query_source.as_ref(),
                 )? {
                     ControlCommit::Applied {
@@ -4132,7 +3823,7 @@ impl RuntimeMutation {
 
     #[cfg(test)]
     pub(super) async fn unprepare_input_evidence_fixture(&mut self) -> Result<()> {
-        self.input_evidence = None;
+        self.scheduler_observer = None;
         self.install_transient().await
     }
 
@@ -4245,7 +3936,9 @@ impl RuntimeMutation {
         self.candidate = Box::new(self.runtime.inner.agent.lock().await.clone());
         let root = self.runtime.inner.mutation_owner.capture()?;
         self.episodes = root.as_ref().and_then(|root| root.episodes.clone());
-        self.input_evidence = root.as_ref().and_then(|root| root.input_evidence.clone());
+        self.scheduler_observer = root
+            .as_ref()
+            .and_then(|root| root.scheduler_observer.clone());
         self.current = root.as_ref().and_then(|root| root.current.clone());
         self.queue_posture = root.as_ref().and_then(|root| root.queue_posture);
         self.scheduler_events = root.as_ref().and_then(|root| root.scheduler_events);
@@ -4289,124 +3982,125 @@ impl RuntimeMutation {
             );
         }
         let mut read_facts = vec![None; self.reservations.len()];
-        let known =
-            self.reservations
-                .iter()
-                .enumerate()
-                .map(|(index, reservation)| {
-                    if index == self.primary_index {
-                        return Ok(KnownCommit::State {
-                            state: facts.state.clone(),
-                            episodes: facts.episodes.clone(),
-                            input_evidence: facts.input_evidence.clone(),
-                            work: facts.work.clone(),
-                            tasks: facts.tasks.clone(),
-                            scheduling: facts.scheduling.clone(),
-                            runtime: Some(facts.clone()),
-                        });
-                    }
-                    if let Some(member) = self
-                        .task_stop_readonly
-                        .iter()
-                        .find(|member| member.target().scope.agent_id == reservation.agent_id())
-                    {
-                        anyhow::ensure!(
-                            !effects
-                                .agent_identities
-                                .iter()
-                                .any(|identity| identity.agent_id == reservation.agent_id())
-                                && effects
-                                    .agent_state
-                                    .as_ref()
-                                    .is_none_or(|state| state.record.id != reservation.agent_id())
-                                && !effects
-                                    .tasks
-                                    .iter()
-                                    .any(|task| task.agent_id == reservation.agent_id())
-                                && !effects.related_task_deltas.iter().any(|delta| {
-                                    delta.scope.agent_id == reservation.agent_id()
-                                }),
-                            "initial Stop cannot mutate its readonly child"
-                        );
-                        return Ok(member.known());
-                    }
-                    let mut metadata = self.metadata[index]
-                        .as_ref()
-                        .ok_or_else(|| anyhow!("related runtime metadata snapshot is missing"))?
-                        .as_ref()
-                        .clone();
-                    if let Some(identity) = effects
-                        .agent_identities
-                        .iter()
-                        .find(|identity| identity.agent_id == reservation.agent_id())
-                    {
-                        anyhow::ensure!(
-                            identity.incarnation == reservation.identity_incarnation(),
-                            "committed related identity incarnation mismatch"
-                        );
-                        metadata.identity = Some(Arc::new(identity.clone()));
-                    }
-                    let deltas = effects
-                        .related_task_deltas
-                        .iter()
-                        .filter(|delta| delta.scope.agent_id == reservation.agent_id())
-                        .collect::<Vec<_>>();
-                    if !deltas.is_empty() {
-                        anyhow::ensure!(
-                            metadata.identity.as_ref().is_some_and(|identity| {
-                                identity.incarnation == reservation.identity_incarnation()
-                                    && identity.status == crate::types::AgentRegistryStatus::Active
-                            }),
-                            "related Task delta requires its active identity"
-                        );
-                        let prior = prior_publications
-                            .get(index)
-                            .context("related Task publication was not frozen")?
-                            .as_ref();
-                        let mut tasks = prior.and_then(|root| root.tasks.clone());
-                        for delta in deltas {
-                            if delta.prepared_base.is_none()
-                                && tasks.as_ref().is_some_and(|tasks| {
-                                    resident_behind_committed_delta(
-                                        tasks.coverage().revision,
-                                        delta.base_revision,
-                                    )
-                                })
-                            {
-                                // A concurrent committed write advanced this
-                                // related Task domain past the frozen
-                                // publication. SQL is already committed truth,
-                                // so drop the stale resident; the related owner
-                                // re-prepares from SQL instead of failing the
-                                // committed publication.
-                                tasks = None;
-                                continue;
-                            }
-                            tasks = tasks
+        let known = self
+            .reservations
+            .iter()
+            .enumerate()
+            .map(|(index, reservation)| {
+                if index == self.primary_index {
+                    return Ok(KnownCommit::State {
+                        state: facts.state.clone(),
+                        episodes: facts.episodes.clone(),
+                        scheduler_observer: facts.scheduler_observer.clone(),
+                        work: facts.work.clone(),
+                        tasks: facts.tasks.clone(),
+                        scheduling: facts.scheduling.clone(),
+                        runtime: Some(facts.clone()),
+                    });
+                }
+                if let Some(member) = self
+                    .task_stop_readonly
+                    .iter()
+                    .find(|member| member.target().scope.agent_id == reservation.agent_id())
+                {
+                    anyhow::ensure!(
+                        !effects
+                            .agent_identities
+                            .iter()
+                            .any(|identity| identity.agent_id == reservation.agent_id())
+                            && effects
+                                .agent_state
                                 .as_ref()
-                                .map(|tasks| tasks.with_committed(delta).map(Arc::new))
-                                .transpose()?;
+                                .is_none_or(|state| state.record.id != reservation.agent_id())
+                            && !effects
+                                .tasks
+                                .iter()
+                                .any(|task| task.agent_id == reservation.agent_id())
+                            && !effects
+                                .related_task_deltas
+                                .iter()
+                                .any(|delta| { delta.scope.agent_id == reservation.agent_id() }),
+                        "initial Stop cannot mutate its readonly child"
+                    );
+                    return Ok(member.known());
+                }
+                let mut metadata = self.metadata[index]
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("related runtime metadata snapshot is missing"))?
+                    .as_ref()
+                    .clone();
+                if let Some(identity) = effects
+                    .agent_identities
+                    .iter()
+                    .find(|identity| identity.agent_id == reservation.agent_id())
+                {
+                    anyhow::ensure!(
+                        identity.incarnation == reservation.identity_incarnation(),
+                        "committed related identity incarnation mismatch"
+                    );
+                    metadata.identity = Some(Arc::new(identity.clone()));
+                }
+                let deltas = effects
+                    .related_task_deltas
+                    .iter()
+                    .filter(|delta| delta.scope.agent_id == reservation.agent_id())
+                    .collect::<Vec<_>>();
+                if !deltas.is_empty() {
+                    anyhow::ensure!(
+                        metadata.identity.as_ref().is_some_and(|identity| {
+                            identity.incarnation == reservation.identity_incarnation()
+                                && identity.status == crate::types::AgentRegistryStatus::Active
+                        }),
+                        "related Task delta requires its active identity"
+                    );
+                    let prior = prior_publications
+                        .get(index)
+                        .context("related Task publication was not frozen")?
+                        .as_ref();
+                    let mut tasks = prior.and_then(|root| root.tasks.clone());
+                    for delta in deltas {
+                        if delta.prepared_base.is_none()
+                            && tasks.as_ref().is_some_and(|tasks| {
+                                resident_behind_committed_delta(
+                                    tasks.coverage().revision,
+                                    delta.base_revision,
+                                )
+                            })
+                        {
+                            // A concurrent committed write advanced this
+                            // related Task domain past the frozen
+                            // publication. SQL is already committed truth,
+                            // so drop the stale resident; the related owner
+                            // re-prepares from SQL instead of failing the
+                            // committed publication.
+                            tasks = None;
+                            continue;
                         }
-                        read_facts[index] = Some(super::mutation_owner::StateReadFacts {
-                            queue_posture: prior.and_then(|root| root.queue_posture),
-                            scheduler_events: prior.and_then(|root| root.scheduler_events),
-                        });
-                        return Ok(KnownCommit::State {
-                            state: metadata
-                                .state
-                                .clone()
-                                .context("related Task owner has no State")?,
-                            episodes: prior.and_then(|root| root.episodes.clone()),
-                            input_evidence: prior.and_then(|root| root.input_evidence.clone()),
-                            work: prior.and_then(|root| root.work.clone()),
-                            tasks,
-                            scheduling: prior.and_then(|root| root.scheduling.clone()),
-                            runtime: None,
-                        });
+                        tasks = tasks
+                            .as_ref()
+                            .map(|tasks| tasks.with_committed(delta).map(Arc::new))
+                            .transpose()?;
                     }
-                    Ok(KnownCommit::Metadata(Arc::new(metadata)))
-                })
-                .collect::<Result<Vec<_>>>()?;
+                    read_facts[index] = Some(super::mutation_owner::StateReadFacts {
+                        queue_posture: prior.and_then(|root| root.queue_posture),
+                        scheduler_events: prior.and_then(|root| root.scheduler_events),
+                    });
+                    return Ok(KnownCommit::State {
+                        state: metadata
+                            .state
+                            .clone()
+                            .context("related Task owner has no State")?,
+                        episodes: prior.and_then(|root| root.episodes.clone()),
+                        scheduler_observer: prior.and_then(|root| root.scheduler_observer.clone()),
+                        work: prior.and_then(|root| root.work.clone()),
+                        tasks,
+                        scheduling: prior.and_then(|root| root.scheduling.clone()),
+                        runtime: None,
+                    });
+                }
+                Ok(KnownCommit::Metadata(Arc::new(metadata)))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let metadata = known
             .iter()
             .enumerate()
@@ -4463,7 +4157,7 @@ impl RuntimeMutation {
                 Arc::new(self.candidate.state.clone())
             },
             episodes: self.episodes.clone(),
-            input_evidence: self.input_evidence.clone(),
+            scheduler_observer: self.scheduler_observer.clone(),
             work: self.work.clone(),
             tasks: self.tasks.clone(),
             scheduling: self.scheduling.clone(),
@@ -4490,30 +4184,6 @@ pub(super) fn resident_behind_committed_delta(
     delta_base_revision: u64,
 ) -> bool {
     delta_base_revision > resident_revision
-}
-
-fn runtime_input_mandatory_roots(
-    inputs: &super::resident_input_evidence::ResidentInputEvidence,
-    delta: &super::resident_input_evidence::CommittedInputEvidenceDelta,
-    state: &AgentState,
-) -> Result<std::collections::BTreeSet<super::resident_input_evidence::InputEvidenceKey>> {
-    use super::resident_input_evidence::{InputEvidenceFamily as Family, InputEvidenceKey as Key};
-    let mut roots = std::collections::BTreeSet::new();
-    if let Some(turn_id) = &state.current_turn_id {
-        roots.insert(Key::new(Family::Turn, turn_id));
-    }
-    if let Some(binding) = &state.current_execution_binding {
-        roots.insert(Key::new(Family::Message, &binding.source_message_id));
-        roots.insert(Key::new(Family::Turn, &binding.turn_id));
-        if let Some(id) = &binding.activation_id {
-            roots.insert(Key::new(Family::Attempt, id));
-        }
-        if let Some(id) = &binding.work_item_id {
-            roots.insert(Key::new(Family::WorkExecution, id));
-        }
-    }
-    roots.extend(inputs.nonterminal_execution_roots_after(delta)?);
-    Ok(roots)
 }
 
 fn strip_input_evidence_payloads(effects: &mut crate::runtime_db::transitions::PostCommitEffects) {
@@ -4560,7 +4230,7 @@ impl RuntimeHandle {
         reservation: &MutationReservation,
         state: Arc<AgentState>,
         episodes: Option<Arc<super::resident_state::ResidentEpisodes>>,
-        input_evidence: Option<Arc<super::resident_input_evidence::ResidentInputEvidence>>,
+        scheduler_observer: Option<Arc<super::resident_state::SchedulerObserverFacts>>,
     ) -> Result<RuntimeMutationFacts> {
         reservation.validate_owner(&self.inner.mutation_owner, "prepare_external_input_facts")?;
         anyhow::ensure!(
@@ -4577,7 +4247,7 @@ impl RuntimeHandle {
             owner_epoch: reservation.owner_epoch(),
             state,
             episodes,
-            input_evidence,
+            scheduler_observer,
             work: reservation.prepared_work_for_state_only_commit()?,
             tasks: reservation.prepared_tasks_for_state_only_commit()?,
             scheduling: reservation.prepared_scheduling_for_state_only_commit()?,
@@ -4599,10 +4269,10 @@ impl RuntimeHandle {
         reservation: &MutationReservation,
         state: Arc<AgentState>,
         episodes: Option<Arc<super::resident_state::ResidentEpisodes>>,
-        input_evidence: Option<Arc<super::resident_input_evidence::ResidentInputEvidence>>,
+        scheduler_observer: Option<Arc<super::resident_state::SchedulerObserverFacts>>,
     ) -> Result<RuntimeMutationFacts> {
         let mut facts = self
-            .prepare_external_input_facts(reservation, state, episodes, input_evidence)
+            .prepare_external_input_facts(reservation, state, episodes, scheduler_observer)
             .await?;
         // The binding writer changes only its original Task. Its sparse
         // recovery preserves this held Current publication, never a readback.
@@ -5413,9 +5083,9 @@ impl RuntimeHandle {
             metadata,
             task_stop_readonly,
             episodes: observation.as_ref().and_then(|root| root.episodes.clone()),
-            input_evidence: observation
+            scheduler_observer: observation
                 .as_ref()
-                .and_then(|root| root.input_evidence.clone()),
+                .and_then(|root| root.scheduler_observer.clone()),
             work: observation.as_ref().and_then(|root| root.work.clone()),
             tasks: observation.as_ref().and_then(|root| root.tasks.clone()),
             current: observation.as_ref().and_then(|root| root.current.clone()),

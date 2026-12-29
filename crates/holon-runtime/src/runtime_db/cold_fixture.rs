@@ -260,7 +260,7 @@ impl<'db> ColdFixtureWriter<'db> {
             if let Some(queue) = queue {
                 repositories::upsert_queue_entry_tx(tx, queue)?;
             }
-            let mut input_delta = if bulk {
+            let input_delta = if bulk {
                 // Original insert order defines births, not a batch's key sort.
                 let mut originals = facts.iter();
                 let first = originals.next().context("empty cold Message batch")?;
@@ -287,7 +287,7 @@ impl<'db> ColdFixtureWriter<'db> {
                     visit(CurrentFamily::Queue, &queue.message_id)
                 })?;
             }
-            native.finish_delta_tx(tx, &mut input_delta)?;
+            native.finish_tx(tx, &input_delta)?;
             Ok(())
         })
     }

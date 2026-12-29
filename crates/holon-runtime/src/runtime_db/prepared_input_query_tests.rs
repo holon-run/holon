@@ -1,7 +1,7 @@
 use super::*;
 use crate::runtime::{
     input_evidence_budget::InputEvidenceBudgetLedger,
-    resident_input_evidence::{OriginalInputQuerySource, ResidentInputEvidence},
+    resident_input_evidence::ValidatedInputEvidenceCut,
 };
 use crate::runtime_db::{
     input_evidence_snapshot::{
@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 fn prepared_query(
     f: &Fixture,
     ledger: &InputEvidenceBudgetLedger,
-) -> Result<(ResidentInputEvidence, InputEvidenceLoadRequest)> {
+) -> Result<(ValidatedInputEvidenceCut, InputEvidenceLoadRequest)> {
     let request = native_query_request(ledger, Some(0));
     let InputEvidenceBootstrapSnapshot::Current(snapshot) =
         f.db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &f.scope, &request))?
@@ -30,7 +30,6 @@ fn commit(
     f: &Fixture,
     prepared: &PreparedInputEvidence,
     ledger: &InputEvidenceBudgetLedger,
-    source: &OriginalInputQuerySource,
 ) -> Result<InputMutationExecution<InputEvidenceCommit<PreparedEvidenceValue>>> {
     f.db.evidence()
         .commit_prepared_input_evidence_with_task_budget(
@@ -48,20 +47,16 @@ fn commit(
                 byte_limit: 64 * 1024 * 1024,
             },
             ledger,
-            Some(source),
             None,
         )
 }
 
 #[test]
-fn original_query_publication_advances_complete_frontier_and_preserves_old_capture() -> Result<()> {
+fn original_query_birth_frontier_advances_monotonically_and_preserves_old_capture() -> Result<()> {
     let f = Fixture::new()?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let (original, request) = prepared_query(&f, &ledger)?;
     let empty = original.capture_for_request(&request)?;
-    let source = original
-        .original_query_source()?
-        .context("original source")?;
     let record = f.transcript();
     let key = InputEvidenceKey::new(Family::Transcript, &record.id);
     let prepared = PreparedInputEvidence::transcript(
@@ -70,14 +65,10 @@ fn original_query_publication_advances_complete_frontier_and_preserves_old_captu
         f.at,
         record.clone(),
     )?;
-    let InputMutationExecution::Committed { value, receipt } =
-        commit(&f, &prepared, &ledger, &source)?
-    else {
+    let InputMutationExecution::Committed { receipt, .. } = commit(&f, &prepared, &ledger)? else {
         anyhow::bail!("original publication must commit");
     };
-    let next = original
-        .with_committed(&value.input_delta, Default::default())?
-        .context("published Input query")?;
+    let (next, _) = prepared_query(&f, &ledger)?;
     let captured = next.capture_for_request(&request)?;
     let query = captured.query.as_ref().context("published query")?;
     assert_eq!(query.birth_after, Some(0));
@@ -90,18 +81,14 @@ fn original_query_publication_advances_complete_frontier_and_preserves_old_captu
     // Receiptless Transcript re-commit is an idempotent no-op without advancing birth.
     let InputMutationExecution::Committed {
         receipt: replay, ..
-    } = commit(
-        &f,
-        &prepared,
-        &ledger,
-        &next.original_query_source()?.context("next source")?,
-    )?
+    } = commit(&f, &prepared, &ledger)?
     else {
         anyhow::bail!("receiptless Transcript re-commit must succeed as no-op");
     };
     assert!(!replay.outcome.applied);
     assert_eq!(receipt.outcome.result, replay.outcome.result);
-    let next_source = next.original_query_source()?.context("next source")?;
+    assert_eq!(f.birth_cursor()?, Some(1));
+
     let mut second_record = record.clone();
     second_record.id.push_str("-second");
     let second_key = InputEvidenceKey::new(Family::Transcript, &second_record.id);
@@ -111,14 +98,10 @@ fn original_query_publication_advances_complete_frontier_and_preserves_old_captu
         f.at,
         second_record,
     )?;
-    let InputMutationExecution::Committed { value: second, .. } =
-        commit(&f, &second, &ledger, &next_source)?
-    else {
+    let InputMutationExecution::Committed { .. } = commit(&f, &second, &ledger)? else {
         anyhow::bail!("second birth must commit");
     };
-    let next2 = next
-        .with_committed(&second.input_delta, Default::default())?
-        .context("second query publication")?;
+    let (next2, _) = prepared_query(&f, &ledger)?;
     let captured2 = next2.capture_for_request(&request)?;
     let query2 = captured2.query.as_ref().context("second complete query")?;
     assert_eq!(query2.birth_cursor, 2);
@@ -133,110 +116,25 @@ fn original_query_publication_advances_complete_frontier_and_preserves_old_captu
     );
     assert!(captured2.lookup(&key)?.is_some());
     assert_eq!(query.birth_cursor, 1, "old capture keeps its own cut");
-    let source2 = next2.original_query_source()?.context("second source")?;
     let noop = PreparedInputEvidence::transcript(
         f.scope.clone(),
         "query-publication-noop".into(),
         f.at,
         record,
     )?;
-    let InputMutationExecution::Committed {
-        value: noop,
-        receipt,
-    } = commit(&f, &noop, &ledger, &source2)?
-    else {
+    let InputMutationExecution::Committed { receipt, .. } = commit(&f, &noop, &ledger)? else {
         anyhow::bail!("new descriptor preserves original successful no-op");
     };
     assert!(!receipt.outcome.applied);
-    let after_noop = next2
-        .with_committed(&noop.input_delta, Default::default())?
-        .context("no-op query publication")?;
+    let (after_noop, _) = prepared_query(&f, &ledger)?;
     assert_eq!(
         after_noop.capture_for_request(&request)?.query.as_ref(),
         Some(query2)
     );
-    drop((
-        original,
-        next,
-        after_noop,
-        source,
-        next_source,
-        next2,
-        captured2,
-        source2,
-        second,
-        empty,
-        value,
-        noop,
-        request,
-    ));
+    drop((original, next, after_noop, next2, captured2, empty, request));
     drop(f);
     assert!(captured.lookup(&key)?.is_some());
     drop(captured);
-    Ok(())
-}
-
-#[test]
-fn original_query_publication_rejects_foreign_ledger_stale_source_and_equal_other_base(
-) -> Result<()> {
-    let f = Fixture::new()?;
-    let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
-    let foreign = InputEvidenceBudgetLedger::new(Default::default())?;
-    let (original, request) = prepared_query(&f, &ledger)?;
-    let (equal_other_base, _) = prepared_query(&f, &ledger)?;
-    let source = original
-        .original_query_source()?
-        .context("original source")?;
-    let prepared = PreparedInputEvidence::transcript(
-        f.scope.clone(),
-        "query-source-fences".into(),
-        f.at,
-        f.transcript(),
-    )?;
-    let error = commit(&f, &prepared, &foreign, &source).expect_err("foreign ledger");
-    assert!(
-        format!("{error:#}").contains("original scope/ledger"),
-        "{error:#}"
-    );
-    assert_eq!(f.count("transcript_entries")?, 0);
-    assert_eq!(f.count("input_mutation_receipts")?, 0);
-    let InputMutationExecution::Committed { value, .. } = commit(&f, &prepared, &ledger, &source)?
-    else {
-        anyhow::bail!("first original source");
-    };
-    let error = equal_other_base
-        .with_committed(&value.input_delta, Default::default())
-        .expect_err("equal metadata does not substitute another accepted base");
-    assert!(
-        format!("{error:#}").contains("original accepted baseline"),
-        "{error:#}"
-    );
-    let mut record = f.transcript();
-    record.id.push_str("-stale");
-    let stale = PreparedInputEvidence::transcript(
-        f.scope.clone(),
-        "query-source-stale".into(),
-        f.at,
-        record,
-    )?;
-    let error = commit(&f, &stale, &ledger, &source).expect_err("stale frontier");
-    assert!(
-        format!("{error:#}").contains("original birth frontier"),
-        "{error:#}"
-    );
-    assert_eq!(f.count("transcript_entries")?, 1);
-    assert_eq!(f.count("input_mutation_receipts")?, 0);
-    assert_eq!(f.transcript_birth_count()?, 1);
-    assert_eq!(f.birth_cursor()?, Some(1));
-    assert_eq!(
-        original
-            .capture_for_request(&request)?
-            .query
-            .unwrap()
-            .birth_cursor,
-        0
-    );
-    drop((original, equal_other_base, source, value, request));
     Ok(())
 }
 
@@ -246,9 +144,6 @@ fn original_query_publication_receipt_fault_rolls_back_and_preserves_prepared_ba
     let f = Fixture::new()?;
     let ledger = InputEvidenceBudgetLedger::new(Default::default())?;
     let (original, request) = prepared_query(&f, &ledger)?;
-    let source = original
-        .original_query_source()?
-        .context("original source")?;
     f.db.connection()?.execute_batch(
         "CREATE TRIGGER reject_query_receipt AFTER INSERT ON transcript_entries BEGIN SELECT RAISE(ABORT,'query receipt fault'); END;",
     )?;
@@ -258,7 +153,7 @@ fn original_query_publication_receipt_fault_rolls_back_and_preserves_prepared_ba
         f.at,
         f.transcript(),
     )?;
-    let error = commit(&f, &prepared, &ledger, &source).expect_err("original receipt fault");
+    let error = commit(&f, &prepared, &ledger).expect_err("original receipt fault");
     assert!(
         format!("{error:#}").contains("query receipt fault"),
         "{error:#}"
@@ -276,7 +171,7 @@ fn original_query_publication_receipt_fault_rolls_back_and_preserves_prepared_ba
             .birth_cursor,
         0
     );
-    drop((original, source, request));
+    drop((original, request));
     Ok(())
 }
 

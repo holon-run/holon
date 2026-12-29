@@ -1127,25 +1127,20 @@ async fn assert_batchless_replay_source(
     let Some(ExecutionAdmissionProvenance::Canonical { activation_id, .. }) = provenance else {
         panic!("batchless recovery must have canonical admission");
     };
-    let mut mutation = runtime.begin_mutation().await.unwrap();
-    mutation
-        .prepare_owner_inputs(
-            std::collections::BTreeSet::from([
-                Key::new(Family::Message, &anchor.id),
-                Key::new(Family::Attempt, activation_id),
-                Key::new(
-                    Family::Turn,
-                    anchor
-                        .source_refs
-                        .get("replay_source_turn_id")
-                        .expect("batchless predecessor hint"),
-                ),
-            ]),
-            Default::default(),
-        )
-        .await
+    let mutation = runtime.begin_mutation().await.unwrap();
+    let inputs = mutation
+        .capture_test_input_evidence(std::collections::BTreeSet::from([
+            Key::new(Family::Message, &anchor.id),
+            Key::new(Family::Attempt, activation_id),
+            Key::new(
+                Family::Turn,
+                anchor
+                    .source_refs
+                    .get("replay_source_turn_id")
+                    .expect("batchless predecessor hint"),
+            ),
+        ]))
         .unwrap();
-    let inputs = mutation.capture_input_evidence().unwrap();
     let protocol = inputs.execution_state_if_initialized().unwrap().unwrap();
     assert!(predecessor.idle_input_batch.is_none());
     assert!(!predecessor.live_input_batches.is_empty());

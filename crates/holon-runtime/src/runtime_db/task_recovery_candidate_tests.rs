@@ -83,7 +83,7 @@ fn receipt_reader_candidate_closes_current_domains_without_writer_task_body_read
         assert_eq!(prepared.facts.identity, canonical.identity);
         assert_eq!(prepared.facts.state, canonical.state);
         assert_eq!(prepared.facts.control_revision, canonical.control_revision);
-        assert!(prepared.inputs.belongs_to(&scope()));
+        assert!(prepared.scheduler_observer.belongs_to(&scope()));
         assert!(prepared.episodes.belongs_to(&scope().agent_id, 1));
         assert_eq!(prepared.work.as_ref().unwrap().scope(), &scope());
         let tasks = prepared.tasks.as_ref().unwrap();

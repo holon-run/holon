@@ -39,7 +39,7 @@ fn acknowledge(
         let writes = current.finish_with_audit_acks(std::slice::from_ref(&source), |visit| {
             visit(CurrentFamily::Event, &event.id)
         })?;
-        native.finish_delta_tx(tx, &mut Default::default())?;
+        native.finish_tx(tx, &Default::default())?;
         Ok((writes, source))
     })
 }

@@ -44,19 +44,26 @@ async fn assert_boundary_execution_unchanged(
     observed: &QualifiedInputEvidence,
 ) -> Result<()> {
     assert_qualified_canonical(runtime, observed)?;
-    let PreparedInputEvidence::WorkExecution { work_item_id, .. } = &observed.record else {
+    let PreparedInputEvidence::WorkExecution {
+        work_item_id,
+        record,
+    } = &observed.record
+    else {
         panic!("expected WorkExecution");
     };
     let published = runtime.inner.mutation_owner.capture()?.unwrap();
     assert_eq!(
-        published
-            .input_evidence
+        &published
+            .scheduler_observer
             .as_ref()
             .unwrap()
-            .capture()?
-            .lookup(&Key::new(Family::WorkExecution, work_item_id))?
+            .execution_snapshot()
             .unwrap()
-            .as_ref(),
+            .work_items[work_item_id],
+        record
+    );
+    assert_eq!(
+        observe_execution(runtime, work_item_id).await?.as_ref(),
         observed
     );
     Ok(())

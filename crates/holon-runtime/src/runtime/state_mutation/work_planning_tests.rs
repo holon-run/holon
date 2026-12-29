@@ -92,22 +92,22 @@ async fn retire_before_ordinary_scheduler_resumes(
     let mut owner = runtime.begin_mutation().await?;
     assert_input_ready_scheduler_domains_unprepared(runtime)?;
     assert!(Arc::ptr_eq(
-        bootstrap.input_evidence.as_ref().unwrap(),
-        owner.input_evidence.as_ref().unwrap()
+        bootstrap.scheduler_observer.as_ref().unwrap(),
+        owner.scheduler_observer.as_ref().unwrap()
     ));
     assert!(owner.work.is_none());
     assert!(owner.tasks.is_none());
     assert!(owner.scheduling.is_none());
     owner.state.status = AgentStatus::AwakeIdle;
     owner.persist_state(runtime.storage()).await?;
-    // Posture persistence keeps Input prepared without preparing any of the
+    // Posture persistence keeps observer prepared without preparing any of the
     // ordinary scheduler domains.
     let before = runtime
         .inner
         .mutation_owner
         .capture()?
         .context("persisted owner publication missing")?;
-    assert!(before.input_evidence.is_some());
+    assert!(before.scheduler_observer.is_some());
     assert!(before.work.is_none());
     assert!(before.tasks.is_none());
     assert!(before.scheduling.is_none());
@@ -124,8 +124,8 @@ async fn retire_before_ordinary_scheduler_resumes(
         assert_eq!(before.token, after.token);
         assert_eq!(runtime.inner.mutation_owner.owner_epoch(), owner_epoch);
         assert!(Arc::ptr_eq(
-            before.input_evidence.as_ref().unwrap(),
-            after.input_evidence.as_ref().unwrap()
+            before.scheduler_observer.as_ref().unwrap(),
+            after.scheduler_observer.as_ref().unwrap()
         ));
         assert!(after.work.is_none());
         assert!(after.tasks.is_none());
@@ -227,7 +227,7 @@ async fn explicitly_admitted_retiring_preparation_is_not_an_ordinary_scheduler_p
         .mutation_owner
         .capture()?
         .context("explicitly prepared original root missing")?;
-    assert!(root.input_evidence.is_some());
+    assert!(root.scheduler_observer.is_some());
     assert!(root.work.is_some());
     assert!(root.tasks.is_some());
     assert!(root.scheduling.is_some());
@@ -354,42 +354,11 @@ async fn ordinary_work_history_keeps_array_wire_and_last_acquisition_holder() ->
 
 #[tokio::test]
 async fn idle_scheduler_prepares_its_window_and_replans_new_queue_input() -> Result<()> {
-    use crate::runtime_db::input_evidence_snapshot::InputWindowRequest;
     let (_home, runtime) = fixture();
     drop(runtime.prepare_idle_scheduler_projection().await?.unwrap());
 
     let mut mutation = runtime.begin_mutation().await?;
-    let scope = mutation.input_evidence_scope();
-    let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
-    let request = InputEvidenceLoadRequest {
-        query: None,
-        windows: vec![InputWindowRequest {
-            selector: InputWindowSelector::RecentBriefs,
-            limit: 1,
-        }],
-        mandatory_roots: Default::default(),
-        interrupted_sources: Default::default(),
-        selected_completion_brief_ids: Default::default(),
-        record_limit,
-        byte_limit,
-    };
-    // Model the narrower window installed by an intervening original producer.
-    let prepared = runtime.inner.runtime_db.transaction(|tx| {
-        crate::runtime_db::input_preparation::prepare_input_with_scheduling_tx(
-            tx,
-            &scope,
-            &mutation.state,
-            &request,
-            context_config().recent_episode_candidates,
-            &runtime.inner.input_evidence_budget,
-            &crate::runtime::resident_scheduling::SchedulingCaptureRequest::current(),
-        )
-    })?;
-    mutation.input_evidence = Some(Arc::new(
-        prepared
-            .inputs
-            .with_budget(runtime.inner.input_evidence_budget.clone())?,
-    ));
+    mutation.scheduler_observer = None;
     mutation.install_transient().await?;
     drop(mutation);
 
@@ -397,22 +366,16 @@ async fn idle_scheduler_prepares_its_window_and_replans_new_queue_input() -> Res
         .capture_scheduler_projection()
         .await
         .err()
-        .context("ordinary scheduler capture must reject the narrow window")?;
+        .context("ordinary scheduler capture must reject unpublished observer")?;
     assert!(matches!(
-        error.downcast_ref::<crate::runtime::resident_input_evidence::InputEvidenceReadError>(),
-        Some(crate::runtime::resident_input_evidence::InputEvidenceReadError::WindowNotPrepared)
+        error.downcast_ref::<crate::runtime::resident_state::SchedulerObserverReadError>(),
+        Some(crate::runtime::resident_state::SchedulerObserverReadError::Unpublished)
     ));
     let prepared = runtime.prepare_idle_scheduler_projection().await?.unwrap();
-    assert!(prepared
-        .inputs
-        .window(
-            &InputWindowSelector::RecentBriefs,
-            crate::runtime::scheduler::SCHEDULER_BRIEF_LIMIT,
-        )?
-        .is_empty());
-    // Stage 4 (#6049): `prepare_scheduler_read` acquires its narrow `RecentBriefs`
+    assert!(prepared.observability_briefs.is_empty());
+    // Stage 4/7 (#6049): `prepare_scheduler_read` acquires its narrow `RecentBriefs`
     // cut directly via `DEFERRED` SQLite + `VersionedEvidenceCache` without
-    // mutating or overwriting `AgentSnapshot.input_evidence`.
+    // mutating or overwriting `AgentSnapshot.scheduler_observer`.
     assert!(runtime.capture_scheduler_projection().await.is_err());
 
     runtime
@@ -449,13 +412,13 @@ async fn control_preflight_refusal_never_retains_an_unattempted_cancellation() -
     let prepared = runtime
         .prepare_runtime_control(&mutation, key, invocation)
         .await?;
-    // Refuse a private preparation without changing the published query proof.
-    mutation.input_evidence = None;
+    // Refuse a private preparation without changing the published Current query proof.
+    mutation.current = None;
     let error = mutation.commit_control(&prepared).await.unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<crate::runtime::resident_input_evidence::InputQueryError>(),
-        Some(crate::runtime::resident_input_evidence::InputQueryError::NeedsPreparation)
-    ));
+    assert!(
+        error.to_string().contains("not prepared"),
+        "expected Current preflight refusal, got: {error:#}"
+    );
     drop(mutation);
     let after = runtime.inner.mutation_owner.capture()?.unwrap();
     assert_eq!(before.token, after.token);
@@ -748,7 +711,7 @@ async fn scheduler_does_not_acquire_unaddressed_terminal_work_execution() -> Res
     owner.committed_prepared_with_scheduling_domains(
         root.state.clone(),
         root.episodes.clone(),
-        root.input_evidence.clone(),
+        root.scheduler_observer.clone(),
         None,
         root.tasks.clone(),
         root.scheduling.clone(),
@@ -1041,46 +1004,15 @@ async fn scheduler_prepares_current_source_after_positive_episode_recovery_inval
     // completes the publication cut with the live domains in the same view.
     let mut mutation = runtime.begin_mutation().await?;
     let root = mutation.capture_published_root()?;
-    assert!(root.input_evidence.is_some() && root.work.is_some());
+    assert!(root.scheduler_observer.is_some() && root.work.is_some());
     assert_eq!(
         root.state.current_execution_binding.as_ref(),
         Some(&binding)
     );
     drop(root);
     // Model an incomplete publication below the owner preparation
-    // boundary. Ordinary capture must not repair its missing scheduler window.
-    let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
-    let narrow = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
-        query: None,
-        windows: vec![
-            crate::runtime_db::input_evidence_snapshot::InputWindowRequest {
-                selector: InputWindowSelector::RecentBriefs,
-                limit: 1,
-            },
-        ],
-        mandatory_roots: Default::default(),
-        interrupted_sources: Default::default(),
-        selected_completion_brief_ids: Default::default(),
-        record_limit,
-        byte_limit,
-    };
-    let prepared = runtime.inner.runtime_db.transaction(|tx| {
-        crate::runtime_db::input_preparation::prepare_input_with_scheduling_tx(
-            tx,
-            &mutation.input_evidence_scope(),
-            &mutation.state,
-            &narrow,
-            context_config().recent_episode_candidates,
-            &runtime.inner.input_evidence_budget,
-            &crate::runtime::resident_scheduling::SchedulingCaptureRequest::current(),
-        )
-    })?;
-    mutation.input_evidence = Some(Arc::new(
-        prepared
-            .inputs
-            .with_budget(runtime.inner.input_evidence_budget.clone())?,
-    ));
-    mutation.scheduling = Some(prepared.scheduling);
+    // boundary. Ordinary capture must not repair its missing observer.
+    mutation.scheduler_observer = None;
     mutation.install_transient().await?;
     mutation
         .prepare_owner_work_request(&crate::runtime::resident_work::WorkCaptureRequest::current())
@@ -1095,10 +1027,10 @@ async fn scheduler_prepares_current_source_after_positive_episode_recovery_inval
             runtime.now(),
         )
         .err()
-        .context("ordinary read silently expanded the Brief window")?;
+        .context("ordinary read silently hydrated unpublished observer")?;
     assert_eq!(
-        error.downcast_ref::<crate::runtime::resident_input_evidence::InputEvidenceReadError>(),
-        Some(&crate::runtime::resident_input_evidence::InputEvidenceReadError::WindowNotPrepared),
+        error.downcast_ref::<crate::runtime::resident_state::SchedulerObserverReadError>(),
+        Some(&crate::runtime::resident_state::SchedulerObserverReadError::Unpublished),
         "{error:#}"
     );
     assert_eq!(mutation.capture_published_root()?.token, before.token);
@@ -1146,11 +1078,10 @@ async fn activation_prepares_original_closure_brief_policy_without_ordinary_hydr
         runtime.storage().agent_posture_projection(&read.state)?
     );
     assert!(mutation
-        .capture_input_evidence()?
-        .window(
-            &InputWindowSelector::RecentBriefs,
-            scheduler::SCHEDULER_BRIEF_LIMIT,
-        )?
+        .scheduler_observer
+        .as_ref()
+        .unwrap()
+        .observability_briefs()
         .is_empty());
     assert_eq!(mutation.capture_published_root()?.token, before.token);
     Ok(())
@@ -1389,7 +1320,7 @@ async fn preview_prepares_missing_facts_once_and_keeps_interrupted_queue_semanti
     owner.committed_prepared_with_scheduling_domains(
         old.state.clone(),
         old.episodes.clone(),
-        old.input_evidence.clone(),
+        old.scheduler_observer.clone(),
         old.work.clone(),
         old.tasks.clone(),
         old.scheduling.clone(),

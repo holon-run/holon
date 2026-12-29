@@ -52,11 +52,11 @@ fn input_evidence_failure_extracts_sqlite_full_and_accumulates_attempts() {
     assert_eq!(recorded.attempts, 185);
     assert_eq!(recorded.last_failed_at, last_at);
 
-    let snapshot_err = InputEvidenceSnapshotError::unprepared_domain(
-        target.clone(),
-        "resident input domain",
-        Some(recorded),
-    );
+    let snapshot_err = InputEvidenceSnapshotError::PreparationFailed {
+        scope: target.clone(),
+        detail: "resident input domain",
+        failure: recorded,
+    };
     let rendered = snapshot_err.to_string();
     assert!(
         rendered.contains(
@@ -166,29 +166,10 @@ fn input_evidence_failure_extracts_io_error_extended_sqlite_and_certainty() {
 }
 
 #[test]
-fn input_evidence_not_prepared_yet_is_distinct_and_tracker_clear_semantics_hold() {
+fn input_preparation_failure_tracker_clear_semantics_hold() {
     let tracker = InputPreparationFailureTracker::default();
     let target = scope("agent-clear", 3);
     let at = Utc.with_ymd_and_hms(2026, 12, 24, 17, 5, 0).unwrap();
-
-    // Without a recorded failure, unprepared_domain produces NotPreparedYet with agent/scope.
-    let not_prepared = InputEvidenceSnapshotError::unprepared_domain(
-        target.clone(),
-        "resident input domain",
-        tracker.latest(&target),
-    );
-    assert!(matches!(
-        not_prepared,
-        InputEvidenceSnapshotError::NotPreparedYet { .. }
-    ));
-    let rendered = not_prepared.to_string();
-    assert!(
-        rendered.contains(
-            "input evidence not yet prepared for agent=agent-clear scope=incarnation:3: resident input domain"
-        ),
-        "unexpected NotPreparedYet display: {rendered}"
-    );
-    assert!(!rendered.contains("preparation failed"));
 
     // Write failure is cleared by clear_write_failure.
     let write_failure = InputPreparationFailure::from_storage_write_error(
@@ -263,25 +244,7 @@ fn input_evidence_needs_preparation_family_includes_scope_and_classifies_accurat
         Some("1")
     );
 
-    // 2. NotPreparedYet (transient pre-dispatch state).
-    let not_prepared = anyhow::Error::new(InputEvidenceSnapshotError::NotPreparedYet {
-        scope: target.clone(),
-        detail: "loaded context input domain",
-    });
-    let desc = describe_runtime_error(&not_prepared);
-    assert_eq!(desc.domain, RuntimeErrorDomain::Runtime);
-    assert_eq!(desc.code, "input_evidence_not_prepared");
-    assert!(desc.retryable);
-    assert!(desc.operator_message.contains("agent=agent-classify"));
-    assert!(desc.operator_message.contains("scope=incarnation:4"));
-    assert_eq!(
-        desc.safe_context
-            .get("preparation_state")
-            .map(String::as_str),
-        Some("not_prepared")
-    );
-
-    // 3. Scoped record-level NeedsPreparation.
+    // 2. Scoped record-level NeedsPreparation.
     let needs_prep = anyhow::Error::new(InputEvidenceSnapshotError::needs_preparation(
         &target,
         "golden-history-v123",

@@ -201,9 +201,11 @@ impl RuntimeTransitionRepository<'_> {
         if let Some(tool_execution) = completion_tool_execution {
             applied |= writer.upsert_completion_tool_execution(tx, tool_execution)?;
         }
+        let mut agent_deletion_retired = false;
         if agent_deletion {
-            applied |=
+            agent_deletion_retired =
                 execution_protocol_repository::retire_agent_execution_tx(tx, &command.agent_id)?;
+            applied |= agent_deletion_retired;
         }
         applied |= execution_protocol
             .as_ref()
@@ -211,13 +213,19 @@ impl RuntimeTransitionRepository<'_> {
         if !applied {
             return Ok(TransitionCommit::default());
         }
-        let (execution_protocol, input_evidence_delta) =
+        let (mut execution_protocol, input_evidence_delta) =
             execution_protocol_repository::persist_execution_commands_with_cleanup_input_facts_tx(
                 tx,
                 execution_protocol,
                 self.input_scope.as_ref(),
                 self.cleanup_input,
             )?;
+        if execution_protocol.is_none() && agent_deletion_retired {
+            execution_protocol = Some(execution_protocol_repository::load_state_tx(
+                tx,
+                &command.agent_id,
+            )?);
+        }
         for brief in &command.brief_evidence {
             writer.insert_brief_evidence(tx, brief)?;
         }

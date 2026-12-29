@@ -2,7 +2,7 @@
 use super::*;
 use super::{
     resident_task::{CapturedTasks, TaskParentTurnHeader, TaskReadError},
-    state_mutation::PreparedSchedulerRead,
+    state_mutation::ObserverSchedulerRead,
     task_queries::{TaskQueryLease, TaskQuerySpec},
 };
 #[cfg(test)]
@@ -10,7 +10,7 @@ use crate::types::WaitConditionKind;
 use std::collections::BTreeMap;
 
 pub(crate) struct ChildMonitorRead {
-    read: PreparedSchedulerRead,
+    read: ObserverSchedulerRead,
 }
 impl ChildMonitorRead {
     pub(crate) fn state(&self) -> &AgentState {

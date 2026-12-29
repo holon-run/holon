@@ -66,7 +66,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::runtime_db::repositories::upsert_wait_condition_tx;
 
 use crate::{
-    runtime::resident_input_evidence::{CommittedInputEvidenceDelta, InputEvidenceScope},
+    runtime::resident_input_evidence::{CommittedInputRegistration, InputEvidenceScope},
     runtime_db::{
         agent_message_delivery::{
             advance_delivery_state_for_message_tx, bind_delivery_execution_for_message_tx,
@@ -237,7 +237,7 @@ pub struct PostCommitEffects {
     /// Finite new dependencies. Existing unrelated Input coverage remains valid;
     /// a combined request must prepare any uncovered owning/head dependency.
     pub(crate) work_input_preparation: Option<WorkInputPreparation>,
-    pub(crate) input_evidence_delta: CommittedInputEvidenceDelta,
+    pub(crate) input_evidence_delta: CommittedInputRegistration,
     // Actual Wait rows and Turn revision bookkeeping touched by the whole transaction.
     pub(crate) wait_condition_writes: WaitConditionWrites,
     pub(crate) agent_state: Option<AgentStateMutation>,
@@ -634,7 +634,7 @@ impl StartupInputRecoveryScope {
 #[derive(Debug)]
 pub(crate) struct StartupInputRecoveryCommit {
     pub report: StartupRuntimeRecoveryReport,
-    pub input_deltas: Vec<(InputEvidenceScope, CommittedInputEvidenceDelta)>,
+    pub input_deltas: Vec<(InputEvidenceScope, CommittedInputRegistration)>,
     pub(super) _current_writes: Vec<super::current_read_writes::CommittedCurrentWrites>,
 }
 

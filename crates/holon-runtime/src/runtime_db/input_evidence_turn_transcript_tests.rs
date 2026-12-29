@@ -37,8 +37,7 @@ fn batches_turn_relations_including_empty_turns() -> Result<()> {
 }
 
 #[test]
-fn message_birth_reuses_history_but_not_operator_window() -> Result<()> {
-    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+fn message_birth_finishes_native_proof_and_prepares_history_and_operator_windows() -> Result<()> {
     let (_dir, db) = fresh()?;
     let mut policy = request(InputWindowSelector::GlobalTurns, 2);
     policy.windows.push(InputWindowRequest {
@@ -67,49 +66,43 @@ fn message_birth_reuses_history_but_not_operator_window() -> Result<()> {
         })?
         .unwrap();
         let (stored, _) = append_message_tx(tx, &message("new"))?;
-        let mut delta = register_committed_input_evidence_tx(
+        let delta = register_committed_input_evidence_tx(
             tx,
             &scope(),
             &[CanonicalInputEvidence::Message(stored)],
         )?;
-        proof.finish_delta_tx(tx, &mut delta)
+        proof.finish_tx(tx, &delta)
     })?;
     let mut connection = db.connection()?;
-    let reads = Arc::new(AtomicUsize::new(0));
-    connection.authorizer(Some({
-        let reads = reads.clone();
-        move |context: AuthContext<'_>| {
-            if let AuthAction::Read {
-                table_name: "turn_records",
-                column_name: "turn_index",
-                ..
-            }
-            | AuthAction::Read {
-                table_name: "transcript_entries",
-                column_name: "turn_id",
-                ..
-            } = context.action
-            {
-                reads.fetch_add(1, Ordering::Relaxed);
-            }
-            Authorization::Allow
-        }
-    }));
     let tx = connection.transaction()?;
-    let prepare = || {
-        prepare_input_records_inner_tx(
-            &tx,
-            &scope(),
-            Some(&base),
-            policy.borrowed(),
-            None,
-            false,
-            prepare_attribution::Source::Generic,
-        )
-    };
-    let advanced = prepare()?;
+    let advanced = prepare_input_records_tx(
+        &tx,
+        &scope(),
+        policy.borrowed(),
+        None,
+        false,
+        prepare_attribution::Source::Generic,
+    )?;
+    let captured = advanced.capture()?;
     assert_eq!(
-        advanced
+        captured.window(&InputWindowSelector::TrustedOperator, 1)?[0]
+            .locator
+            .key
+            .id,
+        "new"
+    );
+    assert!(captured.turn_transcript_keys["turn-1"].is_empty());
+    bump_input_evidence_mutation_tx(&tx, "agent-a", 1)?;
+    let refreshed = prepare_input_records_tx(
+        &tx,
+        &scope(),
+        policy.borrowed(),
+        None,
+        false,
+        prepare_attribution::Source::Generic,
+    )?;
+    assert_eq!(
+        refreshed
             .capture()?
             .window(&InputWindowSelector::TrustedOperator, 1)?[0]
             .locator
@@ -117,13 +110,6 @@ fn message_birth_reuses_history_but_not_operator_window() -> Result<()> {
             .id,
         "new"
     );
-    // The exact Turn body is still qualified once (reads turn_index).
-    // Neither ORDER BY turn_index window nor the transcript IN list runs.
-    assert_eq!(reads.swap(0, Ordering::Relaxed), 1);
-    // An additional mutation with no birth cannot be attributed to a family.
-    bump_input_evidence_mutation_tx(&tx, "agent-a", 1)?;
-    prepare()?;
-    assert!(reads.load(Ordering::Relaxed) >= 4);
     Ok(())
 }
 
@@ -178,9 +164,6 @@ fn owner_window_prepares_legacy_turn_selected_by_global_window() -> Result<()> {
     assert_eq!(captured.window(&selector, 1)?[0].locator.key.id, "turn-2");
     assert_eq!(captured.transcripts_for_turns(&["turn-2".into()])?.len(), 1);
     assert!(!captured.turn_transcript_keys.contains_key("turn-1"));
-    assert!(prepared
-        .with_committed(&CommittedInputEvidenceDelta::default(), BTreeSet::new())?
-        .is_some());
     Ok(())
 }
 
@@ -351,8 +334,6 @@ fn committed_transcripts_extend_turn_coverage_without_refreshing_existing_turns(
     turn.current_work_item_id = owner.work_item_id().map(str::to_owned);
     let turn_key = Key::new(Family::Turn, &turn.turn_id);
     let policy = request(InputWindowSelector::OwnerTurns { owner }, 2);
-    let initial =
-        current(db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &policy))?);
     let start = db.transaction(|tx| {
         upsert_turn_record_tx(tx, &turn)?;
         register_committed_input_evidence_tx(
@@ -361,15 +342,16 @@ fn committed_transcripts_extend_turn_coverage_without_refreshing_existing_turns(
             &[CanonicalInputEvidence::Turn(turn.clone())],
         )
     })?;
+    assert_eq!(start.revisions, vec![(turn_key.clone(), 1)]);
+    let capture_snapshot = || {
+        current(db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &policy))?)
+            .resident
+            .capture()
+    };
     assert_eq!(
-        start.turn_transcript_keys.get(&turn.turn_id),
+        capture_snapshot()?.turn_transcript_keys.get(&turn.turn_id),
         Some(&BTreeSet::new())
     );
-    let roots = BTreeSet::from([turn_key.clone()]);
-    let mut resident = initial
-        .resident
-        .with_committed(&start, roots.clone())?
-        .unwrap();
 
     let mut unowned = TranscriptEntry::new(
         "agent-a",
@@ -404,15 +386,9 @@ fn committed_transcripts_extend_turn_coverage_without_refreshing_existing_turns(
                     &[CanonicalInputEvidence::Transcript(actual)],
                 )
             })?;
-            assert!(!delta
-                .records
-                .iter()
-                .any(|record| record.locator.key == turn_key));
-            // The child extends coverage without republishing the unchanged Turn.
-            assert!(delta.turn_transcript_keys.is_empty());
-            resident = resident.with_committed(&delta, roots.clone())?.unwrap();
+            assert!(!delta.revisions.iter().any(|(key, _)| *key == turn_key));
             assert_eq!(
-                resident.capture()?.turn_transcript_keys[&turn.turn_id],
+                capture_snapshot()?.turn_transcript_keys[&turn.turn_id],
                 keys
             );
         }
@@ -425,7 +401,7 @@ fn committed_transcripts_extend_turn_coverage_without_refreshing_existing_turns(
         completed_at: time(),
         duration_ms: 1,
     });
-    let settled = db.transaction(|tx| {
+    db.transaction(|tx| {
         upsert_turn_record_tx(tx, &terminal)?;
         register_committed_input_evidence_tx(
             tx,
@@ -433,27 +409,21 @@ fn committed_transcripts_extend_turn_coverage_without_refreshing_existing_turns(
             &[CanonicalInputEvidence::Turn(terminal.clone())],
         )
     })?;
-    assert!(settled.turn_transcript_keys.is_empty());
-    resident = resident.with_committed(&settled, BTreeSet::new())?.unwrap();
 
     let pruned = keys.first().context("fixture transcript")?;
-    let removed = db.transaction(|tx| {
+    db.transaction(|tx| {
         let scope = scope();
         let removed = prune_input_evidence_for_test_tx(tx, &scope, std::slice::from_ref(pruned))?;
-        assert_eq!(removed.removals.len(), 1);
-        assert_eq!(
-            canonical_input::prune_revision_on(tx, &scope, pruned)?,
-            Some(removed.removals[0].revision)
-        );
+        assert_eq!(removed.pruned_keys, vec![pruned.clone()]);
+        assert!(canonical_input::prune_revision_on(tx, &scope, pruned)?.is_some());
         assert_eq!(canonical_input::revision_on(tx, &scope, pruned)?, None);
-        Ok(removed)
+        Ok(())
     })?;
-    resident = resident.with_committed(&removed, BTreeSet::new())?.unwrap();
 
     let mut successor = TurnRecord::new("agent-a", "next-turn", 2);
     successor.owner = turn.owner.clone();
     successor.current_work_item_id = turn.current_work_item_id.clone();
-    let next = db.transaction(|tx| {
+    db.transaction(|tx| {
         upsert_turn_record_tx(tx, &successor)?;
         register_committed_input_evidence_tx(
             tx,
@@ -461,11 +431,9 @@ fn committed_transcripts_extend_turn_coverage_without_refreshing_existing_turns(
             &[CanonicalInputEvidence::Turn(successor.clone())],
         )
     })?;
-    let roots = BTreeSet::from([Key::new(Family::Turn, &successor.turn_id)]);
-    resident = resident.with_committed(&next, roots.clone())?.unwrap();
 
     let moved = keys.last().context("second fixture transcript")?;
-    let reassigned = db.transaction(|tx| {
+    db.transaction(|tx| {
         use crate::runtime_db::evidence::{committed_transcript_tx, upsert_transcript_entry_tx};
         let mut actual = committed_transcript_tx(tx, "agent-a", &moved.id)?;
         actual.data["turn_id"] = serde_json::json!(successor.turn_id);
@@ -476,12 +444,7 @@ fn committed_transcripts_extend_turn_coverage_without_refreshing_existing_turns(
             &[CanonicalInputEvidence::Transcript(actual)],
         )
     })?;
-    assert!(reassigned.turn_transcript_keys.is_empty());
-    let warm = resident
-        .with_committed(&reassigned, roots)?
-        .unwrap()
-        .capture()?;
-    assert!(warm.unavailable.contains(pruned));
+    let warm = capture_snapshot()?;
     assert!(warm
         .transcripts_for_turns(std::slice::from_ref(&turn.turn_id))?
         .is_empty());
@@ -499,14 +462,7 @@ fn committed_transcripts_extend_turn_coverage_without_refreshing_existing_turns(
                     .unwrap(),
             )
         })?;
-        // A warm capture can still address a known pruned attachment as
-        // unavailable. A fresh scoped query enumerates surviving bodies only.
-        let available_warm_keys: BTreeSet<_> = warm.turn_transcript_keys[&turn_id]
-            .iter()
-            .filter(|key| !warm.unavailable.contains(*key))
-            .cloned()
-            .collect();
-        assert_eq!(available_warm_keys, cold_keys);
+        assert_eq!(warm.turn_transcript_keys[&turn_id], cold_keys);
     }
     Ok(())
 }
@@ -519,7 +475,7 @@ fn first_work_turn_registration_includes_previously_qualified_transcripts() -> R
     };
     let mut turn = TurnRecord::new("agent-a", "preallocated-turn", 1);
     turn.current_work_item_id = owner.work_item_id().map(str::to_owned);
-    turn.owner = Some(owner);
+    turn.owner = Some(owner.clone());
     let turn_key = Key::new(Family::Turn, &turn.turn_id);
     let transcript = TranscriptEntry::new(
         "agent-a",
@@ -555,15 +511,12 @@ fn first_work_turn_registration_includes_previously_qualified_transcripts() -> R
         )
     })?;
 
-    assert_eq!(
-        start.turn_transcript_keys.get(&turn.turn_id),
-        Some(&BTreeSet::from([transcript_key.clone()])),
-    );
-    let resident = prepared
-        .resident
-        .with_committed(&start, BTreeSet::from([turn_key]))?
-        .context("the new Turn can reuse the previously loaded Transcript")?;
-    let captured = resident.capture()?;
+    assert_eq!(start.revisions, vec![(turn_key, 1)]);
+    let owner_policy = request(InputWindowSelector::OwnerTurns { owner }, 1);
+    let captured =
+        current(db.transaction(|tx| load_input_evidence_snapshot_tx(tx, &scope(), &owner_policy))?)
+            .resident
+            .capture()?;
     let entries = captured.transcripts_for_turns(std::slice::from_ref(&turn.turn_id))?;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].locator.key, transcript_key);
@@ -596,7 +549,7 @@ fn only_owner_history_hydrates_turn_transcripts_in_an_ordinary_snapshot() -> Res
             );
             let actual = append_transcript_entry_tx(tx, &entry)?.0;
             transcript_ids.push(Key::new(Family::Transcript, &actual.id));
-            let delta = register_committed_input_evidence_tx(
+            register_committed_input_evidence_tx(
                 tx,
                 &scope(),
                 &[
@@ -604,10 +557,6 @@ fn only_owner_history_hydrates_turn_transcripts_in_an_ordinary_snapshot() -> Res
                     CanonicalInputEvidence::Transcript(actual),
                 ],
             )?;
-            assert_eq!(
-                delta.turn_transcript_keys.contains_key(&turn.turn_id),
-                turn.current_work_item_id.is_some(),
-            );
         }
         Ok((transcript_ids.remove(0), transcript_ids.remove(0)))
     })?;

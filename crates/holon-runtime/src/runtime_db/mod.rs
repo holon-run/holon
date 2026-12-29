@@ -1064,18 +1064,6 @@ impl RuntimeDb {
         self.input_preparation_failures.clear_agent(agent_id);
     }
 
-    pub(crate) fn unprepared_input_domain_error(
-        &self,
-        scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
-        detail: &'static str,
-    ) -> input_evidence_snapshot::InputEvidenceSnapshotError {
-        input_evidence_snapshot::InputEvidenceSnapshotError::unprepared_domain(
-            scope.clone(),
-            detail,
-            self.last_input_preparation_failure(scope),
-        )
-    }
-
     #[cfg(test)]
     pub(crate) fn preview_before_return_checkpoint_for_tests(
         &self,

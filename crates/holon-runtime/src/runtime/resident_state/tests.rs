@@ -60,7 +60,7 @@ fn captured_context_does_not_retain_root_or_unselected_domain_allocations() {
     let old_record = Arc::downgrade(&episodes.get("a").unwrap());
     let domain = Arc::downgrade(&episodes);
     let root = Arc::new(AgentSnapshot {
-        input_evidence: None,
+        scheduler_observer: None,
         work: None,
         tasks: None,
         scheduling: None,

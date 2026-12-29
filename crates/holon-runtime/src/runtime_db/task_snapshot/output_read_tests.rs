@@ -5,7 +5,7 @@ use crate::{
     domain::execution_protocol::{WorkItemExecutionRecord, WorkItemExecutionState},
     runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     runtime::resident_input_evidence::{
-        InputEvidenceReadError, PreparedInputEvidence, ResidentInputEvidence,
+        InputEvidenceReadError, PreparedInputEvidence, ValidatedInputEvidenceCut,
     },
     runtime_db::{
         episode_snapshot::task_checkpoint::capture_legacy_query_inventory_for_test,
@@ -398,7 +398,7 @@ fn output_recall_keeps_v113_work_execution_proofs_and_rejects_changed_bytes() ->
             let (tasks, recalled) = recall(tx, &ledger)
                 .with_context(|| format!("recall migrated {proof_kind} WorkExecution"))?;
             let domain =
-                ResidentInputEvidence::with_task_output_recall(None, recalled, ledger.clone())?;
+                ValidatedInputEvidenceCut::with_task_output_recall(None, recalled, ledger.clone())?;
             let captured = tasks.capture_query(&request(&ledger)?.query)?;
             let task = captured.lookup(&TaskKey::new(TaskFamily::Task, TASK))?.unwrap();
             let selected = domain.capture_task_output_for_request(&task.locator, &inputs())?;
@@ -429,7 +429,7 @@ fn output_recall_keeps_v113_work_execution_proofs_and_rejects_changed_bytes() ->
             )?;
             let (tasks, recalled) = recall(tx, &ledger)?;
             let domain =
-                ResidentInputEvidence::with_task_output_recall(None, recalled, ledger.clone())?;
+                ValidatedInputEvidenceCut::with_task_output_recall(None, recalled, ledger.clone())?;
             let captured = tasks.capture_query(&request(&ledger)?.query)?;
             let task = captured
                 .lookup(&TaskKey::new(TaskFamily::Task, TASK))?
@@ -488,7 +488,7 @@ fn original_fixed_full_output_uses_strict_selected_read_only_owning_closure_and_
             |row| row.get(0),
         )?;
         assert_eq!(owned, 0, "Task-only recall must not bind generic InputEvidence");
-        let domain = ResidentInputEvidence::with_task_output_recall(None, recall, ledger.clone())?;
+        let domain = ValidatedInputEvidenceCut::with_task_output_recall(None, recall, ledger.clone())?;
         Ok((tasks, domain))
     })?;
     let capture = tasks.capture_query(&request(&ledger)?.query)?;
@@ -743,7 +743,7 @@ fn pruned_owning_transcript_invalidates_recall_without_reentering_old_pinned_byt
         let (tasks, recall) = recall(tx, &ledger)?;
         Ok((
             tasks,
-            ResidentInputEvidence::with_task_output_recall(None, recall, ledger.clone())?,
+            ValidatedInputEvidenceCut::with_task_output_recall(None, recall, ledger.clone())?,
         ))
     })?;
     let capture = tasks.capture_query(&request(&ledger)?.query)?;
@@ -751,13 +751,16 @@ fn pruned_owning_transcript_invalidates_recall_without_reentering_old_pinned_byt
         .lookup(&TaskKey::new(TaskFamily::Task, TASK))?
         .unwrap();
     let old = domain.capture_task_output_for_request(&fact.locator, &inputs())?;
-    let delta = db.transaction(|tx| {
+    db.transaction(|tx| {
         let delta = prune_input_evidence_for_test_tx(
             tx,
             &scope(),
             &[InputEvidenceKey::new(InputEvidenceFamily::Transcript, TRANSCRIPT)],
         )?;
-        assert!(delta.output_recall_invalidation.is_some());
+        assert_eq!(
+            delta.pruned_keys,
+            vec![InputEvidenceKey::new(InputEvidenceFamily::Transcript, TRANSCRIPT)]
+        );
         let parent: String = tx.query_row(
             "SELECT related_turn_id FROM input_evidence_prune_tombstones
              WHERE agent_id='task-agent' AND identity_incarnation=1 AND family='transcript' AND record_id=?1",
@@ -784,15 +787,8 @@ fn pruned_owning_transcript_invalidates_recall_without_reentering_old_pinned_byt
             Some(InputEvidenceSnapshotError::NeedsPreparation { detail, .. })
                 if detail == &format!("pruned transcript:{TRANSCRIPT}")
         ), "a selected pruned child cannot disappear from the owning frontier");
-        Ok(delta)
+        Ok(())
     })?;
-    let next = domain.with_committed(&delta, BTreeSet::new())?.unwrap();
-    assert!(matches!(
-        next.capture_task_output_for_request(&fact.locator, &inputs())
-            .unwrap_err()
-            .downcast_ref::<InputEvidenceReadError>(),
-        Some(InputEvidenceReadError::NeedsPreparation(_))
-    ));
     assert!(
         old.lookup(&InputEvidenceKey::new(
             InputEvidenceFamily::Transcript,
@@ -809,7 +805,7 @@ fn pruned_owning_transcript_invalidates_recall_without_reentering_old_pinned_byt
         )?);
         Ok(())
     })?;
-    drop((next, domain, tasks, capture, old));
+    drop((domain, tasks, capture, old));
     Ok(())
 }
 
@@ -929,7 +925,7 @@ fn accepted_output_rejects_canonical_message_and_brief_tombstones() -> Result<()
                 [id],
             )?;
             let delta = prune_input_evidence_for_test_tx(tx, &scope(), &[InputEvidenceKey::new(family, id)])?;
-            assert!(delta.output_recall_invalidation.is_some());
+            assert_eq!(delta.pruned_keys, vec![InputEvidenceKey::new(family, id)]);
             for restore in [false, true] {
                 if restore {
                     tx.execute(&format!("INSERT INTO {table} SELECT * FROM erased_output_input"), [])?;
@@ -972,8 +968,7 @@ fn fixed_source_actual_prune_removes_output_head_and_excludes_raw_restore() -> R
         assert!(initial_head.heads[TASK].source.is_some());
         tx.execute_batch("CREATE TEMP TABLE original_readonly_source AS SELECT * FROM messages WHERE evidence_id='focused-output-source'")?;
         let delta=prune_input_evidence_for_test_tx(tx,&scope(),&[InputEvidenceKey::new(InputEvidenceFamily::Message,SOURCE)])?;
-        assert!(delta.output_recall_invalidation.is_some());
-        assert_eq!(delta.removals.len(),1,"the original owned row has one removal receipt");
+        assert_eq!(delta.pruned_keys,vec![InputEvidenceKey::new(InputEvidenceFamily::Message,SOURCE)],"the original owned row has one pruned key");
         assert_eq!(
             loader::current_coverage(tx, &scope())?.unwrap().revision,
             current.resident.coverage().revision,
@@ -997,7 +992,7 @@ fn readonly_output_recall_above_legacy_history_hint_keeps_exact_guards() -> Resu
     })?;
     let domain = db.transaction(|tx| {
         let (_tasks, recall) = recall(tx, &ledger)?;
-        ResidentInputEvidence::with_task_output_recall(None, recall, ledger.clone())
+        ValidatedInputEvidenceCut::with_task_output_recall(None, recall, ledger.clone())
     })?;
     drop(domain);
     Ok(())
@@ -1011,7 +1006,7 @@ fn output_recall_merge_preserves_original_selected_records() -> Result<()> {
         let (tasks, recall) = recall(tx, &ledger)?;
         Ok((
             tasks,
-            ResidentInputEvidence::with_task_output_recall(None, recall, ledger.clone())?,
+            ValidatedInputEvidenceCut::with_task_output_recall(None, recall, ledger.clone())?,
         ))
     })?;
     let capture = tasks.capture_query(&request(&ledger)?.query)?;
@@ -1034,7 +1029,7 @@ fn output_recall_merge_preserves_original_selected_records() -> Result<()> {
             &request(&ledger)?.load,
             &ledger,
         )?;
-        let merged = ResidentInputEvidence::with_task_output_recall(
+        let merged = ValidatedInputEvidenceCut::with_task_output_recall(
             Some(&domain),
             selected,
             ledger.clone(),
@@ -1110,7 +1105,8 @@ fn original_read_only_fixed_task_preflight_authorizes_output_without_current_tas
             original_publication,
             "private readcap does not mutate canonical Task publication"
         );
-        let domain = ResidentInputEvidence::with_task_output_recall(None, recall, ledger.clone())?;
+        let domain =
+            ValidatedInputEvidenceCut::with_task_output_recall(None, recall, ledger.clone())?;
         let selected = domain.capture_task_output_for_request(&fact.locator, &inputs())?;
         assert_eq!(selected.records.len(), 3);
         assert!(selected

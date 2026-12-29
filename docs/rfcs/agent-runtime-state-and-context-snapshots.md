@@ -26,15 +26,15 @@ parallel byte-digest or qualification shadow tables.
 
 The contract rests on three rules:
 
-1. Current core control facts (`AgentState`, `work`, `tasks`, `scheduling`, and
-   `episodes`) of a loaded agent reside in memory on `AgentSnapshot`. Historical
-   `InputEvidence` converges across `#6049`
-   ([Versioned Key-Value Evidence Cache and Decoupled Control Residency](./versioned-kv-context-cache.md))
-   from per-agent closed-world `ResidentInputEvidence` maps onto a single short
-   `DEFERRED` SQLite selector cut on the isolated `preparation` reader pool +
-   incarnation-scoped `VersionedEvidenceCache` (`CachedScopedEvidenceReader`),
-   while context rendering and smaller-budget reprojection over an acquired
-   `ContextSnapshot` perform zero SQLite or filesystem reads.
+1. Current core control facts (`AgentState`, `work`, `tasks`, `scheduling`,
+   `episodes`, and lightweight `SchedulerObserverFacts`) of a loaded agent
+   reside in memory on `AgentSnapshot`. Historical `InputEvidence` is acquired
+   ([Versioned Key-Value Evidence Cache and Decoupled Control Residency](./versioned-kv-context-cache.md),
+   `#6049`) via a single short `DEFERRED` SQLite selector cut on the isolated
+   `preparation` reader pool + incarnation-scoped `VersionedEvidenceCache`
+   (`CachedScopedEvidenceReader`), while context rendering and smaller-budget
+   reprojection over an acquired `ContextSnapshot` perform zero SQLite or
+   filesystem reads.
 2. Transient runtime handles (provider clients, subprocesses, cancellation
    tokens, locks) and versioned external resource observations (`AGENTS.md`,
    plans, skills, configuration) stay outside serialized business state.
@@ -203,9 +203,9 @@ capture_context(state, resources, request, policy)
   pool and installs an updated root under the owner boundary.
 - **Single-layer `InputEvidence` read-cut contract (`#6049`,
   [RFC: Versioned Key-Value Evidence Cache and Decoupled Control Residency](./versioned-kv-context-cache.md))**:
-  As `InputEvidence` consumers migrate off `AgentSnapshot.input_evidence` across
-  Stages 3–7 (whole-request selection per stage, never mixing legacy and
-  single-layer `InputEvidence` reads in one request):
+  With `AgentSnapshot.input_evidence` (`ResidentInputEvidence`) retired across
+  Stages 3–7 (retaining only lightweight `SchedulerObserverFacts` on
+  `AgentSnapshot` for zero-SQL observer projections):
   1. **Pre-read publication capture**: The caller captures one `Ready`
      `AgentSnapshot` publication (`PublicationToken = (identity_incarnation, owner_epoch, generation)`
      plus expected `control_revision` and depended resident domain snapshots).
@@ -293,7 +293,7 @@ entire `AgentSnapshot` across network or tool waits.
 | Class | Examples | Residency and authority |
 | --- | --- | --- |
 | Current business facts | identity/control, execution bindings, nonterminal WorkItems, active tasks/waits/timers/triggers, pending input obligations | Resident on `AgentSnapshot` while loaded; reconstructed from canonical SQLite tables |
-| Continuity working set | admitted operator anchor, recent turns/messages/briefs/tool summaries, selected episode previews | Episode anchors remain resident on `AgentSnapshot`; `InputEvidence` windows/closures transition (`#6049`) from per-agent `ResidentInputEvidence` to short `DEFERRED` SQLite selector cuts + host-wide `VersionedEvidenceCache` (`256 MiB` default) |
+| Continuity working set | admitted operator anchor, recent turns/messages/briefs/tool summaries, selected episode previews | Episode anchors and bounded `SchedulerObserverFacts` (`<= 17` recent briefs + canonical work execution states) reside on `AgentSnapshot`; historical `InputEvidence` windows/closures use short `DEFERRED` SQLite selector cuts + host-wide `VersionedEvidenceCache` (`256 MiB` default, `#6049`) |
 | Derived projections | readiness maps, by-ref indexes, token estimates | Rebuilt in memory from published facts; no durable authority |
 | Transient resources | child handles, HTTP clients, locks, cancellation tokens | Managed by runtime lifecycle; never serialized as business state |
 | Observed external resources | `AGENTS.md`, plan files, curated memory files, skills, config | Files/config remain canonical; memory holds epoch-tagged observations |

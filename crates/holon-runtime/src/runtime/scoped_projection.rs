@@ -101,6 +101,7 @@ impl RuntimeHandle {
 
     fn observer_needs_preparation(root: &resident_state::AgentSnapshot) -> bool {
         root.scheduling.is_none()
+            || root.scheduler_observer.is_none()
             || root
                 .current
                 .as_ref()
@@ -166,6 +167,13 @@ impl RuntimeHandle {
                     "observer Scheduling and State observations differ"
                 );
                 selected.scheduling = Some(Arc::new(loaded.resident));
+            }
+            if selected.scheduler_observer.is_none() {
+                selected.scheduler_observer = Some(Arc::new(
+                    crate::runtime_db::input_evidence_snapshot::load_scheduler_observer_facts_tx(
+                        &tx, &scope,
+                    )?,
+                ));
             }
             selected.current = Some(Arc::new(
                 crate::runtime_db::current_read_writes::CommittedCurrentWrites::prepared_query(
@@ -296,7 +304,7 @@ impl RuntimeHandle {
         _handle: &Handle,
     ) -> Result<lifecycle::ChildAgentSummaryObservation> {
         let root = self.observer_ready_root(db)?;
-        let root = if root.scheduling.is_none() {
+        let root = if root.scheduling.is_none() || root.scheduler_observer.is_none() {
             self.prepare_observer_root(root, db)?
         } else {
             root
@@ -319,13 +327,7 @@ impl RuntimeHandle {
         );
         let closure = Self::closure_decision_from_projection(&read.state, &read.projection, None)?;
         let active_tasks = read.projection.active_tasks.iter().collect::<Vec<_>>();
-        let briefs = read
-            .observability_briefs
-            .iter()
-            .filter_map(|record| match &record.record {
-                resident_input_evidence::PreparedInputEvidence::Brief(brief) => Some(brief),
-                _ => None,
-            });
+        let briefs = read.observability_briefs.iter().map(Arc::as_ref);
         let observability = lifecycle::build_child_agent_observability_with_active_tasks(
             &read.state,
             closure.waiting_reason,

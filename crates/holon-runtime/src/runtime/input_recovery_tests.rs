@@ -137,7 +137,7 @@ fn positive_original_receipt_prepares_current_root_after_reacquiring_owner() -> 
     let Some(KnownCommit::State {
         state,
         episodes: Some(_),
-        input_evidence: Some(_),
+        scheduler_observer: Some(_),
         runtime: Some(_),
         ..
     }) = &known[0]
@@ -148,10 +148,14 @@ fn positive_original_receipt_prepares_current_root_after_reacquiring_owner() -> 
     MutationReservation::reconcile_all(std::slice::from_mut(&mut reservation), known)?;
     let root = f.owner.capture()?.unwrap();
     assert_eq!(root.state.as_ref(), &later);
-    root.input_evidence.as_ref().unwrap().capture()?.window(
-        &crate::runtime::resident_input_evidence::InputWindowSelector::RecentBriefs,
-        crate::runtime::scheduler::SCHEDULER_BRIEF_LIMIT,
-    )?;
+    assert!(
+        root.scheduler_observer
+            .as_ref()
+            .unwrap()
+            .recent_briefs
+            .len()
+            <= crate::runtime::scheduler::SCHEDULER_BRIEF_LIMIT
+    );
     Ok(())
 }
 
@@ -233,7 +237,7 @@ fn lost_ack_receipt_in_same_deleting_incarnation_restores_state_and_all_domains(
     assert!(f.resolve(&mut reservation)?);
     let known = MutationReservation::validate_group_known(std::slice::from_ref(&reservation))?;
     assert!(
-        matches!(&known[0], Some(KnownCommit::State { state, episodes:Some(_), input_evidence:Some(_), runtime:Some(_), .. }) if state.as_ref() == &current)
+        matches!(&known[0], Some(KnownCommit::State { state, episodes:Some(_), scheduler_observer:Some(_), runtime:Some(_), .. }) if state.as_ref() == &current)
     );
     MutationReservation::reconcile_all(std::slice::from_mut(&mut reservation), known)?;
     assert_eq!(f.owner.capture()?.unwrap().state.as_ref(), &current);

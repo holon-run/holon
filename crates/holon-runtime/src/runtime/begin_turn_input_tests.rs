@@ -75,11 +75,20 @@ async fn begin_turn_accepts_preallocated_hint_without_a_started_turn() -> Result
         .unwrap();
     assert!(turn.replay.is_none());
     assert_eq!(turn.input_message_ids, vec![message.id.clone()]);
-    let mut mutation = runtime.begin_mutation().await?;
-    mutation
-        .prepare_owner_inputs(Default::default(), Default::default())
-        .await?;
-    let captured = mutation.capture_input_evidence()?;
+    let mutation = runtime.begin_mutation().await?;
+    let captured = mutation.capture_scoped_input_roots_read(
+        "test.begin_turn_input",
+        std::collections::BTreeSet::from([
+            crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+                &message.id,
+            ),
+        ]),
+        Default::default(),
+        false,
+        None,
+        None,
+    )?;
     assert_eq!(
         captured.message_turn_keys.get(&message.id),
         Some(&Some("turn:preallocated:first".into()))
@@ -200,11 +209,20 @@ async fn begin_turn_unassigned_hint_collision_cannot_import_or_overwrite_another
     assert!(actual.terminal.is_none());
     assert!(actual.replay.is_none());
     assert_eq!(actual.input_message_ids, vec![message.id.clone()]);
-    let mut mutation = runtime.begin_mutation().await?;
-    mutation
-        .prepare_owner_inputs(Default::default(), Default::default())
-        .await?;
-    let captured = mutation.capture_input_evidence()?;
+    let mutation = runtime.begin_mutation().await?;
+    let captured = mutation.capture_scoped_input_roots_read(
+        "test.begin_turn_input",
+        std::collections::BTreeSet::from([
+            crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+                &message.id,
+            ),
+        ]),
+        Default::default(),
+        false,
+        None,
+        None,
+    )?;
     assert_eq!(
         captured.message_turn_keys.get(&message.id),
         Some(&Some(actual_turn_id))

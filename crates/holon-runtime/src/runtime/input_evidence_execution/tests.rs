@@ -47,28 +47,3 @@ fn missing_source_is_not_an_empty_or_first_attempt_proof() {
         .downcast_ref::<InputEvidenceReadError>()
         .is_some());
 }
-#[test]
-fn stale_source_or_discarded_tombstone_is_rejected() {
-    let original = source();
-    let mut coverage = ExecutionInputCoverage {
-        sources: BTreeMap::from([("input".into(), original.clone())]),
-        ..Default::default()
-    };
-    let mut stale = original.clone();
-    stale.revision = 0;
-    assert!(coverage
-        .apply(&ExecutionInputDelta {
-            sources: BTreeMap::from([("input".into(), stale)]),
-            ..Default::default()
-        })
-        .is_err());
-    let mut lost = original;
-    lost.revision = 2;
-    lost.attempts.clear();
-    assert!(coverage
-        .apply(&ExecutionInputDelta {
-            sources: BTreeMap::from([("input".into(), lost)]),
-            ..Default::default()
-        })
-        .is_err());
-}

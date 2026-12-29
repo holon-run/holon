@@ -205,7 +205,7 @@ async fn episode_recovery_prepares_secondary_loaded_owner_before_group_publicati
             .await?,
     );
     let root = parent.inner.mutation_owner.capture()?.unwrap();
-    assert!(root.input_evidence.is_some() && root.work.is_some());
+    assert!(root.scheduler_observer.is_some() && root.work.is_some());
     assert!(root.tasks.is_some() && root.scheduling.is_some());
     let observed = parent
         .capture_observer_root_async(parent.runtime_db())
@@ -227,7 +227,7 @@ async fn episode_recovery_publishes_live_domains_before_observer_capture() -> Re
     drop(runtime.begin_mutation().await?);
     let published = runtime.inner.mutation_owner.capture()?.unwrap();
     // Positive recovery completes the publication cut: State plus live domains.
-    assert!(published.input_evidence.is_some() && published.work.is_some());
+    assert!(published.scheduler_observer.is_some() && published.work.is_some());
     assert!(published.tasks.is_some() && published.scheduling.is_some());
     assert!(published.queue_posture.is_some() && published.scheduler_events.is_some());
     let db = runtime.runtime_db();

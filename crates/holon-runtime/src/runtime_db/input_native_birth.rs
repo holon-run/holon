@@ -1,7 +1,6 @@
 //! Before-SQL absence observations. Birth metadata never grants body authority.
 use super::*;
-use crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger;
-use crate::runtime::resident_input_evidence::{InputQueryCoverage, OriginalInputQuerySource};
+use crate::runtime::resident_input_evidence::CommittedInputRegistration;
 
 const BIRTH_SEQUENCE: &str = "input_evidence_birth";
 
@@ -45,18 +44,8 @@ fn original_absent(tx: &Transaction<'_>, family: Family, id: &str) -> Result<boo
 pub(in crate::runtime_db) struct NativeInputWriteProof<'tx, 'conn> {
     tx: &'tx Transaction<'conn>,
     scope: InputEvidenceScope,
-    first: BTreeMap<Key, Option<NativeInputBirth>>,
+    first: BTreeMap<Key, Option<u64>>,
     base_cursor: u64,
-    base_mutation_cursor: Option<u64>,
-    query_source: Option<&'tx OriginalInputQuerySource>,
-}
-
-/// Exact locator scalars; scope/key already belong to the original address slot.
-#[derive(Debug)]
-struct NativeInputBirth {
-    seq: u64,
-    revision: u64,
-    content_digest: [u8; 64],
 }
 
 impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
@@ -102,7 +91,6 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
         };
         ensure!(current, InputEvidenceSnapshotError::RetiredScope);
         let base_cursor = cursor_tx(tx, scope)?.unwrap_or(0);
-        let base_mutation_cursor = super::mutation_cursor_tx(tx, &scope.agent_id)?;
         let mut first = BTreeMap::new();
         visit(&mut |family, id| {
             ensure!(!id.is_empty(), "Input birth original address is empty");
@@ -116,63 +104,34 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
             scope: scope.clone(),
             first,
             base_cursor,
-            base_mutation_cursor,
-            query_source: None,
         }))
     }
 
-    /// Bind only an owner-frozen baseline, before the original business SQL.
-    pub(in crate::runtime_db) fn bind_query_source(
-        &mut self,
-        source: Option<&'tx OriginalInputQuerySource>,
-        ledger: &InputEvidenceBudgetLedger,
-    ) -> Result<()> {
-        ensure!(
-            self.query_source.is_none(),
-            "Input query source already bound"
-        );
-        if let Some(source) = source {
-            source.validate_binding(&self.scope, ledger)?;
-            ensure!(
-                source.coverage().birth_cursor == self.base_cursor,
-                "Input query source differs from original birth frontier"
-            );
-        }
-        self.query_source = source;
-        Ok(())
-    }
-
-    pub(in crate::runtime_db) fn finish_delta_tx(
+    pub(in crate::runtime_db) fn finish_tx(
         mut self,
         tx: &Transaction<'_>,
-        delta: &mut CommittedInputEvidenceDelta,
+        registration: &CommittedInputRegistration,
     ) -> Result<()> {
         ensure!(
             std::ptr::eq(self.tx, tx),
             "Native Input phase changed original transaction"
         );
         ensure!(
-            delta.query_advance.is_none(),
-            "Input delta already has an original birth advance"
-        );
-        ensure!(
             cursor_tx(tx, &self.scope)?.unwrap_or(0) == self.base_cursor,
             "Input birth cursor changed within original transaction"
         );
-        for record in &delta.records {
-            let locator = &record.locator;
+        ensure!(
+            registration.scopes.iter().all(|scope| scope == &self.scope),
+            "Input birth actual ACK crossed scope"
+        );
+        for (key, revision) in &registration.revisions {
             ensure!(
-                locator.scope == self.scope,
-                "Input birth actual ACK crossed scope"
-            );
-            ensure!(
-                canonical_input::revision_on(tx, &self.scope, &locator.key)?
-                    == Some(locator.revision),
+                canonical_input::revision_on(tx, &self.scope, key)? == Some(*revision),
                 "Input birth lacks exact actual D3 writer ACK: {:?} revision {}",
-                locator.key,
-                locator.revision
+                key,
+                revision
             );
-            let Some(slot) = self.first.get_mut(&locator.key) else {
+            let Some(slot) = self.first.get_mut(key) else {
                 continue;
             };
             let seq = holon_storage::sequences::allocate_runtime_sequence_tx(
@@ -180,7 +139,7 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
                 BIRTH_SEQUENCE,
                 &self.scope.agent_id,
             )?;
-            let (table, id) = super::table(locator.key.family);
+            let (table, id) = super::table(key.family);
             let updated = tx.execute(
                 &format!(
                     "UPDATE {table} SET input_evidence_birth_seq=?4
@@ -190,20 +149,12 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
                 params![
                     self.scope.agent_id,
                     self.scope.identity_incarnation,
-                    locator.key.id,
+                    key.id,
                     seq
                 ],
             )?;
             ensure!(updated == 1, "Input birth was already assigned or lost");
-            *slot = Some(NativeInputBirth {
-                seq,
-                revision: locator.revision,
-                content_digest: locator
-                    .content_digest
-                    .as_bytes()
-                    .try_into()
-                    .context("Input birth ACK digest is not SHA-256")?,
-            });
+            *slot = Some(seq);
         }
         self.first.retain(|_, birth| birth.is_some());
         let born = std::mem::take(&mut self.first);
@@ -212,146 +163,6 @@ impl<'tx, 'conn> NativeInputWriteProof<'tx, 'conn> {
             self.base_cursor.checked_add(u64::try_from(born.len())?) == Some(cursor),
             "Input birth advance is not the complete original transaction frontier"
         );
-        let publication = if let Some(source) = self.query_source {
-            let mut coverage = source.coverage().as_ref().clone();
-            coverage.birth_cursor = cursor;
-            if coverage.birth_after.is_some() {
-                for (key, birth) in &born {
-                    let seq = birth.as_ref().expect("actual birth").seq;
-                    ensure!(
-                        coverage.born.insert(seq, key.clone()).is_none(),
-                        "Input query publication duplicated birth"
-                    );
-                }
-            }
-            coverage.validate()?;
-            Some(CommittedInputQueryPublication {
-                base: source.baseline().clone(),
-                coverage: Arc::new(coverage),
-            })
-        } else {
-            None
-        };
-        let mutation_advance = self
-            .base_mutation_cursor
-            .zip(super::mutation_cursor_tx(tx, &self.scope.agent_id)?);
-        delta.query_advance = Some(Arc::new(CommittedInputQueryAdvance {
-            mutation_advance,
-            scope: self.scope,
-            base_cursor: self.base_cursor,
-            cursor,
-            born,
-            publication,
-        }));
-        Ok(())
-    }
-}
-
-/// Non-Serde actual facts, constructed only by consuming the original TX proof.
-#[derive(Debug)]
-pub(crate) struct CommittedInputQueryAdvance {
-    scope: InputEvidenceScope,
-    base_cursor: u64,
-    cursor: u64,
-    born: BTreeMap<Key, Option<NativeInputBirth>>,
-    publication: Option<CommittedInputQueryPublication>,
-    mutation_advance: Option<(u64, u64)>,
-}
-
-#[derive(Debug)]
-struct CommittedInputQueryPublication {
-    base: Arc<InputQueryCoverage>,
-    coverage: Arc<InputQueryCoverage>,
-}
-
-impl CommittedInputQueryAdvance {
-    pub(crate) fn scope(&self) -> &InputEvidenceScope {
-        &self.scope
-    }
-
-    pub(crate) fn base_cursor(&self) -> u64 {
-        self.base_cursor
-    }
-
-    pub(crate) fn cursor(&self) -> u64 {
-        self.cursor
-    }
-
-    pub(crate) fn mutation_advance(&self) -> Option<(u64, u64)> {
-        self.mutation_advance
-    }
-
-    #[cfg(test)]
-    pub(crate) fn oracle_facts(&self) -> Result<serde_json::Value> {
-        let born = self
-            .born
-            .iter()
-            .map(|(key, birth)| {
-                (
-                    key,
-                    birth
-                        .as_ref()
-                        .map(|birth| (birth.seq, birth.revision, birth.content_digest.as_slice())),
-                )
-            })
-            .collect::<Vec<_>>();
-        Ok(serde_json::json!({
-            "scope": serde_json::to_value(&self.scope)?,
-            "base_cursor": self.base_cursor,
-            "cursor": self.cursor,
-            "born": serde_json::to_value(born)?,
-            "publication": serde_json::to_value(
-                self.publication.as_ref().map(|p| (&p.base, &p.coverage))
-            )?,
-        }))
-    }
-
-    pub(crate) fn install_query(
-        &self,
-        base: Option<&Arc<InputQueryCoverage>>,
-        _ledger: Option<&InputEvidenceBudgetLedger>,
-    ) -> Result<Option<Arc<InputQueryCoverage>>> {
-        let Some(publication) = &self.publication else {
-            return Ok(None);
-        };
-        ensure!(
-            base.is_some_and(|base| Arc::ptr_eq(base, &publication.base)),
-            "Input query installer changed original accepted baseline"
-        );
-        Ok(Some(publication.coverage.clone()))
-    }
-
-    pub(crate) fn validate_delta(
-        &self,
-        scope: &InputEvidenceScope,
-        records: &[Arc<QualifiedInputEvidence>],
-    ) -> Result<()> {
-        ensure!(
-            self.scope == *scope,
-            "Input birth advance belongs to another scope"
-        );
-        ensure!(
-            self.base_cursor
-                .checked_add(u64::try_from(self.born.len())?)
-                == Some(self.cursor),
-            "Input birth advance frontier differs"
-        );
-        for (key, birth) in &self.born {
-            let birth = birth
-                .as_ref()
-                .context("Input birth advance has an empty slot")?;
-            ensure!(
-                birth.seq > self.base_cursor
-                    && birth.seq <= self.cursor
-                    && records
-                        .iter()
-                        .any(|record| record.locator.scope == self.scope
-                            && record.locator.key == *key
-                            && record.locator.revision == birth.revision
-                            && record.locator.content_digest.as_bytes() == birth.content_digest),
-                "Input birth advance lacks its exact actual D3 record"
-            );
-        }
         Ok(())
     }
 }
@@ -366,7 +177,10 @@ pub(in crate::runtime_db) fn installed_cursor_tx(
     Ok(Some(cursor_tx(tx, scope)?.unwrap_or(0)))
 }
 
-pub(super) fn cursor_tx(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<Option<u64>> {
+pub(in crate::runtime_db) fn cursor_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+) -> Result<Option<u64>> {
     Ok(tx
         .query_row(
             "SELECT last_value FROM runtime_sequences WHERE domain=?1 AND scope_key=?2",

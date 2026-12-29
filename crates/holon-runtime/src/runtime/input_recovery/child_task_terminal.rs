@@ -134,7 +134,7 @@ pub(super) fn prepare_known_tx(
                 Some(KnownCommit::State {
                     state,
                     episodes,
-                    input_evidence,
+                    scheduler_observer,
                     work,
                     tasks,
                     scheduling,
@@ -177,7 +177,7 @@ pub(super) fn prepare_known_tx(
                         KnownCommit::State {
                             state,
                             episodes,
-                            input_evidence,
+                            scheduler_observer,
                             work,
                             tasks,
                             scheduling,
@@ -297,7 +297,7 @@ pub(super) fn prepare_known_tx(
             .context("child recovery omitted current Tasks")?;
         let state = Arc::new(state);
         let episodes = Arc::new(current.episodes);
-        let inputs = Arc::new(current.inputs.with_budget(budget.clone())?);
+        let scheduler_observer = Arc::new(current.scheduler_observer);
         let cache = crate::runtime_db::input_recovery_install::load_current_install_facts_tx(
             tx,
             member,
@@ -307,7 +307,7 @@ pub(super) fn prepare_known_tx(
             reservation.owner_epoch(),
             state.clone(),
             episodes.clone(),
-            inputs.clone(),
+            scheduler_observer.clone(),
             work.clone(),
             Some(tasks.clone()),
             current.scheduling.clone(),
@@ -344,7 +344,7 @@ pub(super) fn prepare_known_tx(
         known.push(KnownCommit::State {
             state,
             episodes: Some(episodes),
-            input_evidence: Some(inputs),
+            scheduler_observer: Some(scheduler_observer),
             work: Some(work),
             tasks: Some(tasks),
             scheduling: Some(current.scheduling),

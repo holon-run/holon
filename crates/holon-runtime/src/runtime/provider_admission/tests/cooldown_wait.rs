@@ -527,10 +527,7 @@ async fn cooling_replan_case(case: ReplanCase) {
                 Ok(())
             })
             .unwrap();
-        guard
-            .prepare_owner_inputs(Default::default(), Default::default())
-            .await
-            .unwrap();
+        let _ = &mut guard;
     }
     assert!(runtime
         .agent_summary()

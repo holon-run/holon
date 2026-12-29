@@ -122,27 +122,18 @@ fn control_task_result_joins_one_final_task_revision_and_original_receipt() -> R
             &ledger,
         )?;
     let old_input = input_owner.capture_for_request(&query_request)?;
-    let query_source = input_owner
-        .original_query_source()?
-        .context("Control source")?;
     let command = f.command(ControlAction::Stop);
     let ControlCommit::Applied { receipt, delta } = f.db.commit_control_with_input_query(
         &command,
         &work_request(),
         &task_request(),
         &ledger,
-        Some(&query_source),
         None,
     )?
     else {
         anyhow::bail!("first Control must apply");
     };
     let input = &delta.transition.effects.input_evidence_delta;
-    input
-        .query_advance
-        .as_ref()
-        .context("Control omitted its original Native Input advance")?
-        .validate_delta(&scope(&f), &input.records)?;
     let current = delta
         .transition
         .effects
@@ -166,14 +157,18 @@ fn control_task_result_joins_one_final_task_revision_and_original_receipt() -> R
         |row| row.get(0),
     )?;
     assert_eq!(birth, 1);
-    let next_input = input_owner
-        .with_committed(input, Default::default())?
-        .context("Control Input publication")?;
-    let input_capture = next_input.capture_for_request(&query_request)?;
     let input_key = crate::runtime::resident_input_evidence::InputEvidenceKey::new(
         crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
         &delta.result_messages[0].id,
     );
+    assert!(input.revisions.contains(&(input_key.clone(), 1)));
+    let (next_input, _) =
+        crate::runtime_db::input_evidence_snapshot::prepare_complete_query_for_fixture(
+            &f.db,
+            &scope(&f),
+            &ledger,
+        )?;
+    let input_capture = next_input.capture_for_request(&query_request)?;
     assert_eq!(input_capture.query.as_ref().unwrap().birth_cursor, birth);
     assert_eq!(
         input_capture.query.as_ref().unwrap().born,
@@ -257,13 +252,7 @@ fn control_task_result_joins_one_final_task_revision_and_original_receipt() -> R
     })?;
     assert_eq!(fresh.coverage().revision, facts.revision);
     drop((capture, current, fresh, delta, old));
-    drop((
-        next_input,
-        old_input,
-        input_owner,
-        query_source,
-        query_request,
-    ));
+    drop((next_input, old_input, input_owner, query_request));
     drop(input_capture);
     Ok(())
 }
@@ -297,7 +286,6 @@ fn control_generated_audit_ack_is_qualified_and_unrelated_prefix_is_not_adopted(
         &work_request(),
         &task_request(),
         &ledger,
-        None,
         None,
     )?
     else {
@@ -333,7 +321,6 @@ fn control_generated_audit_ack_is_qualified_and_unrelated_prefix_is_not_adopted(
             &work_request(),
             &task_request(),
             &ledger,
-            None,
             None,
         )?,
         ControlCommit::Replayed { .. }

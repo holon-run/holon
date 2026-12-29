@@ -74,7 +74,7 @@ async fn incomplete_delivered_lost_ack_installs_actual_queue_work_input_but_no_t
     let KnownCommit::State {
         state,
         episodes: Some(_),
-        input_evidence: Some(inputs),
+        scheduler_observer: Some(observer),
         work: Some(work),
         tasks: None,
         scheduling: Some(scheduling),
@@ -84,6 +84,7 @@ async fn incomplete_delivered_lost_ack_installs_actual_queue_work_input_but_no_t
         panic!("partial ACK lost ordinary domains")
     };
     assert_eq!(state.pending, 1);
+    assert!(observer.belongs_to(&f.scope));
     assert_eq!(scheduling.scope(), &f.scope);
     let coverage = scheduling.coverage();
     assert!(
@@ -106,22 +107,31 @@ async fn incomplete_delivered_lost_ack_installs_actual_queue_work_input_but_no_t
         "Known Scheduling must be the current SQL coverage, not a previous publication"
     );
     let held_runtime = runtime.clone();
-    let input = inputs.capture_for_request(
-        &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
-            query: None,
-            mandatory_roots: std::collections::BTreeSet::from([
-                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
-                    "frozen-stop-feedback",
-                ),
-            ]),
-            windows: vec![],
-            interrupted_sources: Default::default(),
-            selected_completion_brief_ids: Default::default(),
-            record_limit: 4096,
-            byte_limit: 4 * 1024 * 1024,
-        },
-    )?;
+    let input_req = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
+        query: None,
+        mandatory_roots: std::collections::BTreeSet::from([
+            crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+                "frozen-stop-feedback",
+            ),
+        ]),
+        windows: vec![],
+        interrupted_sources: Default::default(),
+        selected_completion_brief_ids: Default::default(),
+        record_limit: 4096,
+        byte_limit: 4 * 1024 * 1024,
+    };
+    let input = f.db.transaction(|tx| {
+        let crate::runtime_db::input_evidence_snapshot::InputEvidenceBootstrapSnapshot::Current(
+            snap,
+        ) = crate::runtime_db::input_evidence_snapshot::load_input_evidence_snapshot_tx(
+            tx, &f.scope, &input_req,
+        )?
+        else {
+            anyhow::bail!("partial stop scope retired");
+        };
+        snap.resident.capture_for_request(&input_req)
+    })?;
     assert!(input
         .records
         .iter()
@@ -258,7 +268,7 @@ async fn metadata_only_incomplete_phase_keeps_pre_sql_observation_without_readin
     reservation.committed_prepared_with_domains(
         state.clone(),
         Some(Arc::new(prepared.episodes)),
-        Some(Arc::new(prepared.inputs.with_budget(l.clone())?)),
+        Some(Arc::new(prepared.scheduler_observer)),
         prepared.work,
         None,
     )?;
@@ -301,8 +311,8 @@ async fn metadata_only_incomplete_phase_keeps_pre_sql_observation_without_readin
         current.episodes.as_ref().unwrap()
     ));
     assert!(Arc::ptr_eq(
-        old.input_evidence.as_ref().unwrap(),
-        current.input_evidence.as_ref().unwrap()
+        old.scheduler_observer.as_ref().unwrap(),
+        current.scheduler_observer.as_ref().unwrap()
     ));
     assert!(Arc::ptr_eq(
         old.work.as_ref().unwrap(),

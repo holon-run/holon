@@ -234,17 +234,38 @@ async fn original_running_whole_ack_after_admission_close_installs_task_input_qu
             !deleting,
             "original Running ACK cannot publish an active Current query while Deleting"
         );
-        let input = root
-            .input_evidence
-            .as_ref()
-            .context("Running Input omitted")?
-            .capture()?;
-        assert!(input
-            .lookup(&resident_input_evidence::InputEvidenceKey::new(
-                resident_input_evidence::InputEvidenceFamily::Message,
-                &frozen.message.id,
-            ))?
-            .is_some());
+        assert!(root.scheduler_observer.is_some());
+        let key = resident_input_evidence::InputEvidenceKey::new(
+            resident_input_evidence::InputEvidenceFamily::Message,
+            &frozen.message.id,
+        );
+        let input = f.runtime.runtime_db().read_for_preparation(|tx| {
+            let scope = resident_input_evidence::InputEvidenceScope {
+                agent_id: f.runtime.instance_agent_id().to_owned(),
+                identity_incarnation: f.runtime.instance_incarnation(),
+            };
+            let read =
+                crate::runtime_db::context_inputs::ContextDurableRead::new(tx, &scope.agent_id)
+                    .scope_read()?;
+            crate::runtime_db::input_evidence_snapshot::prepare_scoped_input_roots_tx(
+                tx,
+                &scope,
+                &crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
+                    query: None,
+                    windows: Vec::new(),
+                    mandatory_roots: std::collections::BTreeSet::from([key.clone()]),
+                    interrupted_sources: Default::default(),
+                    selected_completion_brief_ids: Default::default(),
+                    record_limit: 512,
+                    byte_limit: 1024 * 1024,
+                },
+                crate::runtime::versioned_domain::ScopeLiveness::ActiveOrDeletingRecovery,
+                &read,
+                false,
+                &f.runtime.inner.input_evidence_budget,
+            )
+        })?;
+        assert!(input.lookup(&key)?.is_some());
         let queue = f
             .runtime
             .runtime_db()
@@ -694,10 +715,14 @@ async fn child_original_terminal_whole_ack_replays_after_both_fault_boundaries()
         assert_eq!(counts, (1, 1));
         // HTTP may observe this terminal cut before the next scheduler poll.
         let root = f.runtime.inner.mutation_owner.capture()?.unwrap();
-        root.input_evidence.as_ref().unwrap().capture()?.window(
-            &super::resident_input_evidence::InputWindowSelector::RecentBriefs,
-            super::scheduler::SCHEDULER_BRIEF_LIMIT,
-        )?;
+        assert!(
+            root.scheduler_observer
+                .as_ref()
+                .unwrap()
+                .recent_briefs
+                .len()
+                <= super::scheduler::SCHEDULER_BRIEF_LIMIT
+        );
         drop(root);
         drop(f.runtime.operator_state_read_projection(10, 10).await?);
         let read = f.runtime.capture_run_once_statuses(&session)?;
@@ -1053,7 +1078,7 @@ pub(crate) fn child_observer_domains_for_test(
             root.episodes
                 .as_ref()
                 .map(|value| Arc::as_ptr(value) as usize),
-            root.input_evidence
+            root.scheduler_observer
                 .as_ref()
                 .map(|value| Arc::as_ptr(value) as usize),
             root.work.as_ref().map(|value| Arc::as_ptr(value) as usize),

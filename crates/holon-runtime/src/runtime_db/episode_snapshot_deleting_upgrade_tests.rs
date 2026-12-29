@@ -287,7 +287,19 @@ impl Fixture {
             assert_eq!(prepared.pending[0].id, MESSAGE);
             assert_eq!(prepared.episodes.selected(12)?[0].id, EPISODE);
             assert!(prepared
-                .inputs
+                .scheduler_observer
+                .belongs_to(&input_scope(incarnation)));
+            let InputEvidenceBootstrapSnapshot::Current(inputs) =
+                prepare_original_input_recovery_snapshot_tx(
+                    tx,
+                    &input_scope(incarnation),
+                    &request,
+                )?
+            else {
+                anyhow::bail!("Deleting cleanup scope unexpectedly retired");
+            };
+            assert!(inputs
+                .resident
                 .capture_for_request(&request)?
                 .lookup(&InputEvidenceKey::new(
                     InputEvidenceFamily::Message,
@@ -527,7 +539,7 @@ fn real_upgrade_deleting_scope_preserves_admitted_cleanup_without_activation() -
         .input_deltas
         .iter()
         .any(|(scope, delta)| scope == &input_scope(7)
-            && delta.records.iter().any(|record| record.locator.key
+            && delta.revisions.iter().any(|(key, _)| *key
                 == InputEvidenceKey::new(
                     InputEvidenceFamily::Turn,
                     "turn:fixed-deleting-started"
@@ -562,9 +574,9 @@ fn real_upgrade_deleting_scope_preserves_admitted_cleanup_without_activation() -
             assert!(value
                 .effects
                 .input_evidence_delta
-                .records
+                .revisions
                 .iter()
-                .any(|record| record.locator.key.id == "brief:fixed-deleting-cleanup"));
+                .any(|(key, _)| key.id == "brief:fixed-deleting-cleanup"));
             receipt
         }
         _ => panic!("first cleanup must commit"),
@@ -719,7 +731,7 @@ fn deleting_upgrade_startup_qualifies_original_attempt_interruption_and_source()
         ),
     ] {
         assert!(
-            delta.records.iter().any(|record| record.locator.key == key),
+            delta.revisions.iter().any(|(k, _)| *k == key),
             "missing {key:?}"
         );
     }

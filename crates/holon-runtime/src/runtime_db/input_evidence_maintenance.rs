@@ -189,7 +189,10 @@ fn derived_outcomes(commands: &[ExecutionProtocolCommand], roots: &BTreeSet<Key>
 }
 impl PreparedOfflineInputRepair {
     /// Exact readback and qualification share the caller's still-open original TX.
-    pub(crate) fn finish_tx(self, tx: &Transaction<'_>) -> Result<CommittedInputEvidenceDelta> {
+    pub(crate) fn finish_tx(
+        self,
+        tx: &Transaction<'_>,
+    ) -> Result<crate::runtime::resident_input_evidence::CommittedInputRegistration> {
         let records = self
             .allowed
             .iter()

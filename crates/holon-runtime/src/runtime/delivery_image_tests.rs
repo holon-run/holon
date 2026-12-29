@@ -153,8 +153,8 @@ async fn image_recent64_full_body_is_sql_free_ordered_and_held_to_last_source() 
     let after = runtime.inner.mutation_owner.capture()?.unwrap();
     assert_eq!(before.token, after.token);
     assert!(Arc::ptr_eq(
-        before.input_evidence.as_ref().unwrap(),
-        after.input_evidence.as_ref().unwrap()
+        before.scheduler_observer.as_ref().unwrap(),
+        after.scheduler_observer.as_ref().unwrap()
     ));
     assert_eq!(
         read.tools

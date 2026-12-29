@@ -180,7 +180,7 @@ pub(super) fn prepare_partial_stop_known_tx(
         reservation.owner_epoch(),
         Arc::new(state.clone()),
         Arc::new(current.episodes),
-        Arc::new(current.inputs.with_budget(budget.clone())?),
+        Arc::new(current.scheduler_observer),
         work,
         None,
         current.scheduling,

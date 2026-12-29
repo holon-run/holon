@@ -830,7 +830,7 @@ impl EvidenceRepository<'_> {
         prepared: &PreparedInputEvidence,
         work_request: &super::work_snapshot::WorkDomainLoadRequest,
     ) -> Result<InputMutationExecution<InputEvidenceCommit<PreparedEvidenceValue>>> {
-        self.commit_prepared_input_evidence_with_budgets(prepared, work_request, None, None, None)
+        self.commit_prepared_input_evidence_with_budgets(prepared, work_request, None, None)
     }
 
     pub(crate) fn commit_prepared_input_evidence_with_task_budget(
@@ -839,9 +839,6 @@ impl EvidenceRepository<'_> {
         work_request: &super::work_snapshot::WorkDomainLoadRequest,
         task_request: &super::task_snapshot::TaskDomainLoadRequest,
         ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        input_query_source: Option<
-            &crate::runtime::resident_input_evidence::OriginalInputQuerySource,
-        >,
         current_query_source: Option<
             &std::sync::Arc<crate::runtime_db::current_query::CurrentQuerySource>,
         >,
@@ -850,7 +847,6 @@ impl EvidenceRepository<'_> {
             prepared,
             work_request,
             Some((task_request, ledger)),
-            input_query_source,
             current_query_source,
         )
     }
@@ -863,9 +859,6 @@ impl EvidenceRepository<'_> {
             &super::task_snapshot::TaskDomainLoadRequest,
             &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
         )>,
-        input_query_source: Option<
-            &crate::runtime::resident_input_evidence::OriginalInputQuerySource,
-        >,
         current_query_source: Option<
             &std::sync::Arc<crate::runtime_db::current_query::CurrentQuerySource>,
         >,
@@ -938,7 +931,7 @@ impl EvidenceRepository<'_> {
                 &fallback_ledger
             };
             let begins_external_command = prepared.is_external_command_registration();
-            let mut native_input =
+            let native_input =
                 super::input_evidence_snapshot::native_birth::NativeInputWriteProof::prepare_tx(
                     tx,
                     scope,
@@ -954,9 +947,6 @@ impl EvidenceRepository<'_> {
                         Ok(())
                     },
                 )?;
-            if let Some(native) = &mut native_input {
-                native.bind_query_source(input_query_source, ledger)?;
-            }
             let original_current = if !begins_external_command && native_input.is_some() {
                 let mut current = super::current_read_writes::OriginalCurrentWrites::prepare(
                     tx,
@@ -1245,7 +1235,7 @@ impl EvidenceRepository<'_> {
                     })?);
             }
             if let Some(native) = native_input {
-                native.finish_delta_tx(tx, &mut value.input_delta)?;
+                native.finish_tx(tx, &value.input_delta)?;
             }
             let applied = if let Some((before_marker, before_index)) = before {
                 value.agent_state.is_some()
@@ -1540,7 +1530,6 @@ impl RuntimeDb {
                         prepared,
                         work_request,
                         task_budget,
-                        None,
                         None,
                     )? {
                     InputMutationExecution::Committed { value, receipt } => {

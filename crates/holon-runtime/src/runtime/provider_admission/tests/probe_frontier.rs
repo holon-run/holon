@@ -23,20 +23,15 @@ async fn provider_admission_requires_captured_original_root_before_budget_mutati
     let before = admission.episode().unwrap();
     drop(admission);
     let (state, mut inputs) = {
-        let mut mutation = runtime.begin_mutation().await.unwrap();
-        mutation
-            .prepare_owner_inputs(
-                std::collections::BTreeSet::from([
-                    Key::new(Family::Message, &message.id),
-                    Key::new(Family::Attempt, &attempt.attempt_id),
-                ]),
-                Default::default(),
-            )
-            .await
-            .unwrap();
+        let mutation = runtime.begin_mutation().await.unwrap();
         (
             mutation.state.clone(),
-            mutation.capture_input_evidence().unwrap(),
+            mutation
+                .capture_test_input_evidence(std::collections::BTreeSet::from([
+                    Key::new(Family::Message, &message.id),
+                    Key::new(Family::Attempt, &attempt.attempt_id),
+                ]))
+                .unwrap(),
         )
     };
     assert!(
@@ -266,18 +261,13 @@ async fn probe_frontier(primary_recovers: bool) {
         );
     }
     let inputs = {
-        let mut mutation = runtime.begin_mutation().await.unwrap();
+        let mutation = runtime.begin_mutation().await.unwrap();
         mutation
-            .prepare_owner_inputs(
-                std::collections::BTreeSet::from([
-                    Key::new(Family::Message, &message.id),
-                    Key::new(Family::Attempt, &attempt.attempt_id),
-                ]),
-                Default::default(),
-            )
-            .await
-            .unwrap();
-        mutation.capture_input_evidence().unwrap()
+            .capture_test_input_evidence(std::collections::BTreeSet::from([
+                Key::new(Family::Message, &message.id),
+                Key::new(Family::Attempt, &attempt.attempt_id),
+            ]))
+            .unwrap()
     };
     let protocol = inputs.execution_state_if_initialized().unwrap().unwrap();
     let selected = runtime

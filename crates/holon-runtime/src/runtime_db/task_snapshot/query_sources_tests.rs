@@ -465,7 +465,6 @@ fn standalone_source_ack_does_not_advance_task_revision_or_invalidate_task_reade
             &request(),
             &ledger,
             None,
-            None,
         )?
     else {
         panic!("first actual Source ACK must commit")
@@ -521,7 +520,6 @@ fn standalone_source_ack_does_not_advance_task_revision_or_invalidate_task_reade
             &request(),
             &ledger,
             None,
-            None,
         )?
     else {
         panic!("receiptless Source ACK re-commit must succeed as an idempotent no-op")
@@ -553,7 +551,6 @@ fn standalone_source_ack_without_current_task_domain_does_not_bootstrap_task_del
             &source_ack_work_request(),
             &request(),
             &ledger,
-            None,
             None,
         )?
     else {
@@ -593,7 +590,6 @@ fn standalone_source_ack_receipt_failure_rolls_back_message_and_task_heads() -> 
             &source_ack_work_request(),
             &request(),
             &ledger,
-            None,
             None,
         )
         .err()

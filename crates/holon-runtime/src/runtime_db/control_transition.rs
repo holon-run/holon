@@ -365,7 +365,7 @@ pub(crate) struct ControlRecoveryFacts {
 #[derive(Debug, Clone)]
 pub(crate) struct ControlRecoveryDomains {
     pub scheduling: Arc<crate::runtime::resident_scheduling::ResidentSchedulingDomain>,
-    pub inputs: Arc<crate::runtime::resident_input_evidence::ResidentInputEvidence>,
+    pub scheduler_observer: Arc<crate::runtime::resident_state::SchedulerObserverFacts>,
     pub work: Arc<crate::runtime::resident_work::ResidentWorkDomain>,
     pub tasks: Arc<crate::runtime::resident_task::ResidentTaskDomain>,
 }
@@ -1147,7 +1147,7 @@ impl RuntimeDb {
                         Arc::new(prepared.episodes),
                         Some(ControlRecoveryDomains {
                             scheduling: prepared.scheduling,
-                            inputs: Arc::new(prepared.inputs.with_budget(budget.clone())?),
+                            scheduler_observer: Arc::new(prepared.scheduler_observer),
                             work,
                             tasks: prepared
                                 .tasks
@@ -1207,7 +1207,7 @@ impl RuntimeDb {
 
     #[cfg(test)]
     pub(crate) fn commit_control(&self, command: &PreparedControl) -> Result<ControlCommit> {
-        self.commit_control_inner(command, None, None, None, None, None)
+        self.commit_control_inner(command, None, None, None, None)
     }
 
     #[cfg(test)]
@@ -1216,7 +1216,7 @@ impl RuntimeDb {
         command: &PreparedControl,
         request: &super::work_snapshot::WorkDomainLoadRequest,
     ) -> Result<ControlCommit> {
-        self.commit_control_inner(command, Some(request), None, None, None, None)
+        self.commit_control_inner(command, Some(request), None, None, None)
     }
 
     #[cfg(test)]
@@ -1227,14 +1227,7 @@ impl RuntimeDb {
         task_request: &super::task_snapshot::TaskDomainLoadRequest,
         ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     ) -> Result<ControlCommit> {
-        self.commit_control_with_input_query(
-            command,
-            work_request,
-            task_request,
-            ledger,
-            None,
-            None,
-        )
+        self.commit_control_with_input_query(command, work_request, task_request, ledger, None)
     }
 
     pub(crate) fn commit_control_with_input_query(
@@ -1243,9 +1236,6 @@ impl RuntimeDb {
         work_request: &super::work_snapshot::WorkDomainLoadRequest,
         task_request: &super::task_snapshot::TaskDomainLoadRequest,
         ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        input_query_source: Option<
-            &crate::runtime::resident_input_evidence::OriginalInputQuerySource,
-        >,
         current_query_source: Option<
             &std::sync::Arc<crate::runtime_db::current_query::CurrentQuerySource>,
         >,
@@ -1260,7 +1250,6 @@ impl RuntimeDb {
             Some(work_request),
             Some((task_request, ledger)),
             Some((&scheduling_request, ledger)),
-            input_query_source,
             current_query_source,
         )
     }
@@ -1279,7 +1268,6 @@ impl RuntimeDb {
             None,
             Some((request, ledger)),
             None,
-            None,
         )
     }
 
@@ -1295,9 +1283,6 @@ impl RuntimeDb {
             &super::scheduling_snapshot::SchedulingDomainLoadRequest,
             &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
         )>,
-        input_query_source: Option<
-            &crate::runtime::resident_input_evidence::OriginalInputQuerySource,
-        >,
         current_query_source: Option<
             &std::sync::Arc<crate::runtime_db::current_query::CurrentQuerySource>,
         >,
@@ -1353,7 +1338,7 @@ impl RuntimeDb {
                 fallback_ledger = crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::new(Default::default())?;
                 &fallback_ledger
             };
-            let mut native_input = super::input_evidence_snapshot::native_birth::NativeInputWriteProof::prepare_tx(
+            let native_input = super::input_evidence_snapshot::native_birth::NativeInputWriteProof::prepare_tx(
                 tx, &input_scope, |visit| {
                     for result in &command.task_results {
                         visit(crate::runtime::resident_input_evidence::InputEvidenceFamily::Message, &result.message.id)?;
@@ -1364,9 +1349,6 @@ impl RuntimeDb {
                     super::input_evidence_snapshot::native_birth::visit_execution_commands(&command.execution_commands, visit)
                 },
             )?;
-            if let Some(native) = &mut native_input {
-                native.bind_query_source(input_query_source, input_ledger)?;
-            }
             let original_current = if native_input.is_some() {
                 let mut current = super::current_read_writes::OriginalCurrentWrites::prepare(
                     tx, &input_scope, input_ledger, |visit| {
@@ -1557,7 +1539,7 @@ impl RuntimeDb {
                 })?)
             } else { None };
             if let Some(native) = native_input {
-                native.finish_delta_tx(tx, &mut input_delta)?;
+                native.finish_tx(tx, &input_delta)?;
             }
             let revision: i64 = tx.query_row("SELECT control_revision FROM agent_states WHERE agent_id = ?1",
                 [&command.key.agent_id], |row| row.get(0))?;

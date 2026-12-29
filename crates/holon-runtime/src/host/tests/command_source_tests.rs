@@ -256,23 +256,49 @@ async fn command_host_source_after_failure(reader_pressure: bool) -> Result<()> 
                 .context("original Command must finish whole Host publication")??;
             // No State/Events read or extra prepare may repair this cut.
             let root = owner.capture()?.context("Host publication missing")?;
-            let inputs = root
-                .input_evidence
-                .as_ref()
-                .context("Host publication omitted Input")?
-                .capture()?;
-            assert!(inputs
-                .lookup(&InputEvidenceKey::new(
-                    InputEvidenceFamily::Message,
-                    &source.id
-                ))?
-                .is_some());
+            assert!(
+                root.scheduler_observer.is_some(),
+                "Host publication omitted scheduler_observer"
+            );
             let result = runtime
                 .storage()
                 .read_recent_messages(20)?
                 .into_iter()
                 .find(|message| message.task_id.as_deref() == Some(task.id.as_str()))
                 .context("original Command result missing")?;
+            let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
+                agent_id: owner.agent_id().to_owned(),
+                identity_incarnation: root.token.identity_incarnation,
+            };
+            let request = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
+                query: None,
+                windows: Vec::new(),
+                mandatory_roots: std::collections::BTreeSet::from([InputEvidenceKey::new(
+                    InputEvidenceFamily::Message,
+                    &source.id,
+                )]),
+                interrupted_sources: std::collections::BTreeSet::from([result.id.clone()]),
+                selected_completion_brief_ids: Default::default(),
+                record_limit: 4096,
+                byte_limit: 4 * 1024 * 1024,
+            };
+            let inputs = runtime.runtime_db().read_for_preparation(|tx| {
+                let crate::runtime_db::input_evidence_snapshot::InputEvidenceBootstrapSnapshot::Current(
+                    snapshot,
+                ) = crate::runtime_db::input_evidence_snapshot::load_input_evidence_snapshot_tx(
+                    tx, &scope, &request,
+                )?
+                else {
+                    anyhow::bail!("Command test scope retired");
+                };
+                snapshot.resident.capture_for_request(&request)
+            })?;
+            assert!(inputs
+                .lookup(&InputEvidenceKey::new(
+                    InputEvidenceFamily::Message,
+                    &source.id
+                ))?
+                .is_some());
             inputs.execution_interrupted_attempts_for_source(&result.id)?;
             assert!(root.work.is_some() && root.tasks.is_some() && root.scheduling.is_some());
             assert_eq!(

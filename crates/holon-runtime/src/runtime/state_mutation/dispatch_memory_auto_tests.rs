@@ -320,24 +320,7 @@ fn assert_replay_effects_empty(commit: &TransitionCommit) {
     assert!(commit.effects.audit_events.is_empty());
     assert!(commit.effects.agent_state.is_none());
     assert!(commit.effects.work_delta.is_none());
-    assert!(commit.effects.input_evidence_delta.records.is_empty());
-    assert!(commit.effects.input_evidence_delta.removals.is_empty());
-    assert!(commit
-        .effects
-        .input_evidence_delta
-        .turn_transcript_keys
-        .is_empty());
-    assert!(commit
-        .effects
-        .input_evidence_delta
-        .message_turn_keys
-        .is_empty());
-    let execution = &commit.effects.input_evidence_delta.execution;
-    assert!(execution.initialized.is_none());
-    assert!(execution.sources.is_empty());
-    assert!(execution.open_attempts.is_empty());
-    assert!(execution.nonterminal_work_items.is_empty());
-    assert!(execution.work_items.is_empty());
+    assert!(commit.effects.input_evidence_delta.is_empty());
     assert!(!commit.effects.notify_memory_index);
     assert!(!commit.effects.notify_scheduler);
 }

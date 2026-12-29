@@ -47,21 +47,29 @@ fn source_loan_capture(
                 });
             }
         }
-        let delta = register_committed_input_evidence_tx(tx, scope, &facts)?;
-        Ok(Arc::new(CapturedInputEvidence {
+        register_committed_input_evidence_tx(tx, scope, &facts)?;
+        let req = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
             query: None,
-            selected_completion_brief_ids: Default::default(),
-            completion_source_observations: Default::default(),
-            recovery_source_absences: Default::default(),
-            execution: Default::default(),
-            scope: scope.clone(),
-            budget: Some(ledger.clone()),
             windows: Vec::new(),
-            records: delta.records,
-            unavailable: Default::default(),
-            turn_transcript_keys: delta.turn_transcript_keys,
-            message_turn_keys: Arc::new(delta.message_turn_keys),
-        }))
+            mandatory_roots: facts.iter().map(CanonicalInputEvidence::key).collect(),
+            interrupted_sources: Default::default(),
+            selected_completion_brief_ids: Default::default(),
+            record_limit: 4096,
+            byte_limit: 4 * 1024 * 1024,
+        };
+        let crate::runtime_db::input_evidence_snapshot::InputEvidenceBootstrapSnapshot::Current(
+            snap,
+        ) = crate::runtime_db::input_evidence_snapshot::load_input_evidence_snapshot_tx(
+            tx, scope, &req,
+        )?
+        else {
+            anyhow::bail!("source_predicate test scope retired");
+        };
+        Ok(Arc::new(
+            snap.resident
+                .with_budget(ledger.clone())?
+                .capture_for_request(&req)?,
+        ))
     })
 }
 

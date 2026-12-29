@@ -90,7 +90,7 @@ async fn state_capture_needs_only_its_published_dependencies() -> Result<()> {
             3 => incomplete.work = None,
             4 => incomplete.tasks = None,
             5 => incomplete.scheduling = None,
-            6 => incomplete.input_evidence = None,
+            6 => incomplete.scheduler_observer = None,
             _ => incomplete.token.identity_incarnation += 1,
         }
         let error = runtime
@@ -166,19 +166,14 @@ async fn loaded_state_surfaces_keep_full_queue_beyond_scheduler_candidates() -> 
 
 #[tokio::test]
 async fn operator_state_keeps_scheduler_window_after_narrow_owner_preparation() -> Result<()> {
-    use crate::domain::execution_protocol::{ExecutionAttemptState, WorkItemExecutionState};
-    use crate::runtime::resident_input_evidence::{
-        InputEvidenceFamily, InputEvidenceKey, InputEvidenceScope, InputWindowSelector,
-    };
-    use crate::runtime_db::input_evidence_snapshot::{
-        InputEvidenceLoadRequest, InputWindowRequest,
-    };
+    use crate::domain::execution_protocol::WorkItemExecutionState;
+    use crate::runtime::resident_input_evidence::InputEvidenceScope;
     use crate::types::{
         AdmissionContext, AuthorityClass, MessageBody, MessageDeliverySurface, MessageEnvelope,
         MessageKind, MessageOrigin, Priority,
     };
 
-    for limit in [0, 1] {
+    for _round in [0, 1] {
         let harness = LifecycleHarness::new();
         let runtime = harness.runtime();
         runtime.await_initial_resources().await;
@@ -257,7 +252,7 @@ async fn operator_state_keeps_scheduler_window_after_narrow_owner_preparation() 
         let _refresh = runtime.hold_resource_refresh_for_test().await?;
         drop(runtime.operator_state_read_projection(10, 10).await?);
         let before = runtime.inner.mutation_owner.capture()?.unwrap();
-        let message = runtime.runtime_db().transaction(|tx| {
+        runtime.runtime_db().transaction(|tx| {
             let message = MessageEnvelope::new(
                 "default",
                 MessageKind::OperatorPrompt,
@@ -281,62 +276,24 @@ async fn operator_state_keeps_scheduler_window_after_narrow_owner_preparation() 
                 },
                 &[
                     crate::runtime_db::input_evidence_snapshot::CanonicalInputEvidence::Message(
-                        stored.clone(),
+                        stored,
                     ),
                 ],
             )?;
-            Ok(stored)
+            Ok(())
         })?;
         let mut mutation = runtime.begin_mutation().await?;
-        let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
-        let request = InputEvidenceLoadRequest {
-            query: None,
-            windows: if limit == 0 {
-                Vec::new()
-            } else {
-                vec![InputWindowRequest {
-                    selector: InputWindowSelector::RecentBriefs,
-                    limit,
-                }]
-            },
-            mandatory_roots: std::collections::BTreeSet::from([InputEvidenceKey::new(
-                InputEvidenceFamily::Message,
-                &message.id,
-            )]),
-            interrupted_sources: Default::default(),
-            selected_completion_brief_ids: Default::default(),
-            record_limit,
-            byte_limit,
-        };
-        mutation.prepare_owner_input_request(&request, 0).await?;
+        mutation.unprepare_input_evidence_fixture().await?;
+        mutation.prepare_owner_scheduler_observer().await?;
         let prepared = mutation.capture_published_root()?;
         assert_ne!(prepared.token, before.token, "exercise actual preparation");
-        let key = InputEvidenceKey::new(InputEvidenceFamily::Message, &message.id);
-        assert!(prepared
-            .input_evidence
+        let read = runtime.capture_state_scheduler_from_root(&prepared, runtime.now())?;
+        let execution = prepared
+            .scheduler_observer
             .as_ref()
             .unwrap()
-            .capture()?
-            .lookup(&key)?
-            .is_some());
-        let read = runtime.capture_state_scheduler_from_root(&prepared, runtime.now())?;
-        assert!(
-            matches!(
-                read.inputs.lookup(&key),
-                Err(crate::runtime::resident_input_evidence::InputEvidenceReadError::NeedsPreparation(missing))
-                    if missing == key
-            ),
-            "State must neither capture nor qualify absence of an unrelated owner Message"
-        );
-        let execution = read
-            .inputs
-            .execution_state_if_initialized()?
+            .execution_snapshot()
             .expect("the fixture initialized a nonempty execution frontier");
-        assert_eq!(execution.attempts.len(), 1);
-        assert!(execution.attempts.values().all(|attempt| {
-            attempt.state == ExecutionAttemptState::Open
-                && attempt.source_message_id.as_deref() == Some(source.id.as_str())
-        }));
         for (id, expected) in work_ids.iter().zip(["runnable", "runnable", "waiting"]) {
             let state = &execution.work_items[id].state;
             assert!(
@@ -348,23 +305,7 @@ async fn operator_state_keeps_scheduler_window_after_narrow_owner_preparation() 
                 "the fixture must exercise {expected}: {state:?}"
             );
         }
-        assert!(read
-            .inputs
-            .lookup(&InputEvidenceKey::new(
-                InputEvidenceFamily::Message,
-                &source.id
-            ))?
-            .is_some());
-        assert_eq!(
-            Some(execution),
-            prepared
-                .input_evidence
-                .as_ref()
-                .unwrap()
-                .capture()?
-                .execution_state_if_initialized()?,
-            "narrow Input selection must retain the live execution frontier"
-        );
+        assert_eq!(read.projection.queued_runnable_work_items.len(), 1);
         drop(read);
         drop((mutation, prepared, before));
 

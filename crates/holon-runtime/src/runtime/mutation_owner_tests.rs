@@ -801,7 +801,7 @@ fn state_facts(state: Arc<AgentState>) -> KnownCommit {
         scheduling: None,
         state,
         episodes: None,
-        input_evidence: None,
+        scheduler_observer: None,
         runtime: None,
     }
 }
@@ -1067,7 +1067,7 @@ fn prepared_facts(state: Arc<AgentState>, episodes: Arc<ResidentEpisodes>) -> Kn
         scheduling: None,
         state,
         episodes: Some(episodes),
-        input_evidence: None,
+        scheduler_observer: None,
         runtime: None,
     }
 }

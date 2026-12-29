@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::{
     runtime::{
         input_evidence_budget::InputEvidenceBudgetLedger,
-        resident_input_evidence::{CommittedInputEvidenceDelta, InputEvidenceScope},
+        resident_input_evidence::{CommittedInputRegistration, InputEvidenceScope},
         resident_task::ResidentTaskDomain,
         RuntimeHandle,
     },
@@ -98,69 +98,21 @@ fn run_prepared_live_command(
 }
 
 fn compare_input(
-    left: &CommittedInputEvidenceDelta,
-    right: &CommittedInputEvidenceDelta,
+    left: &CommittedInputRegistration,
+    right: &CommittedInputRegistration,
     scope: &InputEvidenceScope,
 ) -> Result<()> {
-    // Exhaustive destructuring prevents newly added ACK fields going unnoticed.
-    let CommittedInputEvidenceDelta {
-        query_advance,
-        output_recall_invalidation,
-        execution,
-        records,
-        removals,
-        replay_source_absences,
-        turn_transcript_keys,
-        message_turn_keys,
+    // Exhaustive destructuring prevents newly added registration fields going unnoticed.
+    let CommittedInputRegistration {
+        scopes,
+        revisions,
+        pruned_keys,
     } = left;
-    assert_eq!(records, &right.records);
-    assert_eq!(replay_source_absences, &right.replay_source_absences);
-    assert_eq!(turn_transcript_keys, &right.turn_transcript_keys);
-    assert_eq!(message_turn_keys, &right.message_turn_keys);
-    let removals_json = |delta: &CommittedInputEvidenceDelta| {
-        serde_json::to_value(
-            delta
-                .removals
-                .iter()
-                .map(|r| (&r.scope, &r.key, r.revision, &r.previous_content_digest))
-                .collect::<Vec<_>>(),
-        )
-    };
-    assert_eq!(removals.len(), right.removals.len());
-    assert_eq!(removals_json(left)?, removals_json(right)?);
-    let execution_json = |e: &crate::runtime::resident_input_evidence::ExecutionInputDelta| {
-        serde_json::to_value((
-            e.initialized,
-            &e.sources,
-            &e.open_attempts,
-            &e.nonterminal_work_items,
-            &e.work_items,
-        ))
-    };
-    assert_eq!(
-        execution_json(execution)?,
-        execution_json(&right.execution)?
-    );
-    assert_eq!(
-        output_recall_invalidation.is_some(),
-        right.output_recall_invalidation.is_some()
-    );
-    for invalidation in [
-        output_recall_invalidation.as_ref(),
-        right.output_recall_invalidation.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        ensure!(invalidation.belongs_to(scope), "Output ACK scope differs");
-    }
-    assert_eq!(query_advance.is_some(), right.query_advance.is_some());
-    if let (Some(left), Some(right)) = (query_advance, &right.query_advance) {
-        left.validate_delta(scope, records)?;
-        right.validate_delta(scope, records)?;
-        // Test-only semantic snapshot: scope/cursors/births/publication coverage,
-        // never allocation identities or budget guards.
-        assert_eq!(left.oracle_facts()?, right.oracle_facts()?);
+    assert_eq!(scopes, &right.scopes);
+    assert_eq!(revisions, &right.revisions);
+    assert_eq!(pruned_keys, &right.pruned_keys);
+    for observed_scope in scopes.iter().chain(right.scopes.iter()) {
+        ensure!(observed_scope == scope, "Input registration scope differs");
     }
     Ok(())
 }

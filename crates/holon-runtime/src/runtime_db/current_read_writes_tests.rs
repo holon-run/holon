@@ -46,7 +46,7 @@ fn attempt(
             }
             Ok(())
         })?;
-        native.finish_delta_tx(tx, &mut Default::default())?;
+        native.finish_tx(tx, &Default::default())?;
         Ok(ack)
     })
 }
@@ -177,7 +177,7 @@ fn current_canonical_event_ack_is_checked_before_its_single_owning_clone() -> Re
             }
             let ack = current
                 .finish_with_events(&[canonical], |visit| visit(CurrentFamily::Event, &event.id))?;
-            native.finish_delta_tx(tx, &mut Default::default())?;
+            native.finish_tx(tx, &Default::default())?;
             Ok(ack)
         });
         if tamper {
@@ -220,7 +220,7 @@ fn current_original_address_slot_moves_to_ack_without_another_map_allocation() -
         let identity = current.slot_identity_for_fixture(&key);
         let ack = current.finish(|visit| visit(key.0, &key.1))?;
         assert_eq!(ack.slot_identity_for_fixture(&key), identity);
-        native.finish_delta_tx(tx, &mut Default::default())?;
+        native.finish_tx(tx, &Default::default())?;
         Ok(ack)
     })?;
     assert!(!ack.is_empty());
@@ -262,7 +262,7 @@ fn current_canonical_queue_ack_matches_sql_before_clone_and_rolls_back_tampering
             }
             let ack =
                 current.finish_with_records(&[], &[canonical], |visit| visit(key.0, &key.1))?;
-            native.finish_delta_tx(tx, &mut Default::default())?;
+            native.finish_tx(tx, &Default::default())?;
             Ok(ack)
         });
         if tamper {

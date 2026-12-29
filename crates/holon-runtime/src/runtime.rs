@@ -76,7 +76,6 @@ mod failure;
 pub(crate) mod force_delete_gate;
 pub(crate) mod input_consumption;
 pub mod input_evidence_budget;
-mod input_preparation;
 pub(crate) mod input_recovery;
 pub(crate) mod join_once;
 mod lifecycle;
@@ -3314,35 +3313,18 @@ fn is_work_command_lane_conflict(error: &anyhow::Error) -> bool {
     })
 }
 
-fn is_input_evidence_not_prepared(error: &anyhow::Error) -> bool {
-    use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
-    error.chain().any(|source| {
-        matches!(
-            source.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::NotPreparedYet { .. })
-        )
-    })
-}
-
 fn preserve_input_evidence_not_prepared_context(
     primary: anyhow::Error,
     secondary: anyhow::Error,
     context_prefix: &str,
 ) -> anyhow::Error {
-    if !is_input_evidence_not_prepared(&secondary) && is_input_evidence_not_prepared(&primary) {
-        primary.context(format!("{context_prefix} ({secondary:#})"))
-    } else {
-        secondary.context(format!("{context_prefix} after: {primary}"))
-    }
+    secondary.context(format!("{context_prefix} after: {primary}"))
 }
 
 fn input_evidence_preparation_settlement_reason(error: &anyhow::Error) -> Option<&'static str> {
     use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
     error.chain().find_map(
         |source| match source.downcast_ref::<InputEvidenceSnapshotError>()? {
-            InputEvidenceSnapshotError::NotPreparedYet { .. } => {
-                Some("input_evidence_not_prepared")
-            }
             InputEvidenceSnapshotError::PreparationFailed { failure, .. } if failure.retryable => {
                 Some("input_evidence_preparation_failed")
             }
@@ -5058,7 +5040,6 @@ impl RuntimeHandle {
                 }
             }
         }
-        guard.prepare_narrow_observer_inputs(roots.clone()).await?;
         let inputs = guard.capture_scoped_input_roots_read(
             "turn.begin_interactive_inputs",
             roots,
@@ -5271,18 +5252,6 @@ impl RuntimeHandle {
         } else {
             None
         };
-        if canonical_execution_binding.is_none() {
-            if let Some(work_item_id) = &binding_work_item_id {
-                // Earlier Audit ACKs trim roots to the old posture; ensure the
-                // narrow observer slice keeps the active WorkExecution root.
-                guard
-                    .prepare_narrow_observer_inputs(std::collections::BTreeSet::from([Key::new(
-                        Family::WorkExecution,
-                        work_item_id,
-                    )]))
-                    .await?;
-            }
-        }
         // A payload hint reserves no historical Turn. Observe only occupancy;
         // loading its body here would turn an unrelated hint into replay proof.
         let hinted_turn_occupied = if assigned_source_turn.is_none()

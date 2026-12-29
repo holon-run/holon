@@ -77,7 +77,7 @@ async fn scheduling_deletion_known_metadata_ack_survives_publication_fault_witho
     let root = owner.capture()?.context("deletion metadata ACK missing")?;
     assert!(
         root.episodes.is_none()
-            && root.input_evidence.is_none()
+            && root.scheduler_observer.is_none()
             && root.work.is_none()
             && root.tasks.is_none()
             && root.scheduling.is_none()
@@ -149,14 +149,14 @@ async fn scheduling_deletion_invalidates_prepared_domains_only_after_original_ac
     reservation.committed_prepared_with_scheduling_domains(
         state.clone(),
         Some(Arc::new(prepared.episodes)),
-        Some(Arc::new(prepared.inputs.with_budget(ledger.clone())?)),
+        Some(Arc::new(prepared.scheduler_observer)),
         prepared.work,
         prepared.tasks,
         Some(prepared.scheduling),
     )?;
     let root = reservation.publish(state)?;
     drop(reservation);
-    assert!(root.episodes.is_some() && root.input_evidence.is_some());
+    assert!(root.episodes.is_some() && root.scheduler_observer.is_some());
     assert!(host.try_get_loaded_runtime(&id.agent_id).await.is_none());
     let before: u64 = host.runtime_db().connection()?.query_row(
         "SELECT revision FROM scheduling_domain_current WHERE agent_id=?1",
@@ -189,7 +189,7 @@ async fn scheduling_deletion_invalidates_prepared_domains_only_after_original_ac
     let after = owner.capture()?.context("deletion metadata ACK missing")?;
     assert!(
         after.episodes.is_none()
-            && after.input_evidence.is_none()
+            && after.scheduler_observer.is_none()
             && after.work.is_none()
             && after.tasks.is_none()
             && after.scheduling.is_none()

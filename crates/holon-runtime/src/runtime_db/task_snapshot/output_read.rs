@@ -3,7 +3,7 @@ use super::*;
 use crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger;
 use crate::runtime::resident_input_evidence::{
     CapturedInputEvidence, EvidenceLocator, InputEvidenceFamily as Family, InputEvidenceKey as Key,
-    ResidentInputEvidence,
+    ValidatedInputEvidenceCut,
 };
 use crate::runtime_db::input_evidence_snapshot::{InputEvidenceLoadRequest, TaskOutputInputRecall};
 use crate::types::{TaskKind, TaskStatus};
@@ -20,7 +20,7 @@ pub(in crate::runtime_db) struct TaskOutputReadAuthorization<'a, 'read, 'tx, 'co
 /// One explicit final-product read. The union is private to these exact Task
 /// facets and never enters the generic D3 domain or grants writer authority.
 pub(crate) struct TaskOutputInputBatch {
-    domain: ResidentInputEvidence,
+    domain: ValidatedInputEvidenceCut,
     facets: BTreeMap<TaskKey, (TaskFactLocator, Option<TaskOutputSourceHead>, BTreeSet<Key>)>,
     ledger: InputEvidenceBudgetLedger,
     record_limit: usize,

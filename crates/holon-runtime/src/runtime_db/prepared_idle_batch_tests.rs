@@ -112,7 +112,7 @@ fn idle_recovery_replays_original_receipt_after_later_turn_write() -> Result<()>
         value.record,
         PreparedEvidenceValue::TurnBarrierDone
     ));
-    assert!(value.input_delta.query_advance.is_some());
+    assert!(!value.input_delta.revisions.is_empty());
     assert_eq!(
         f.db.turn_records()
             .by_id(Some(&f.scope.agent_id), &prior.turn_id)?

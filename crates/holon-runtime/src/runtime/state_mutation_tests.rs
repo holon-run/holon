@@ -857,7 +857,7 @@ async fn definitely_rolled_back_group_opens_all_scopes_without_installing_candid
 async fn unchanged_input_commit_preserves_published_arc() {
     let (runtime, _data, _workspace) = stale_runtime().await;
     let mut mutation = runtime.begin_mutation().await.unwrap();
-    let inputs = Arc::clone(mutation.input_evidence.as_ref().unwrap());
+    let observer = Arc::clone(mutation.scheduler_observer.as_ref().unwrap());
     let previous = mutation.committed_state().clone();
     let mut next = previous.clone();
     next.total_output_tokens += 11;
@@ -885,15 +885,15 @@ async fn unchanged_input_commit_preserves_published_arc() {
         .await
         .unwrap();
     assert!(Arc::ptr_eq(
-        &inputs,
-        mutation.input_evidence.as_ref().unwrap()
+        &observer,
+        mutation.scheduler_observer.as_ref().unwrap()
     ));
     drop(mutation);
     let installed = runtime.inner.mutation_owner.capture().unwrap().unwrap();
     assert_eq!(installed.state.as_ref(), &next);
     assert!(Arc::ptr_eq(
-        &inputs,
-        installed.input_evidence.as_ref().unwrap()
+        &observer,
+        installed.scheduler_observer.as_ref().unwrap()
     ));
     assert_eq!(
         runtime
@@ -908,11 +908,11 @@ async fn unchanged_input_commit_preserves_published_arc() {
 #[tokio::test]
 async fn acknowledged_input_projection_error_keeps_known_state_and_original_effects() {
     use super::super::resident_input_evidence::{
-        CommittedEvidenceRemoval, InputEvidenceFamily, InputEvidenceKey, InputEvidenceScope,
+        InputEvidenceFamily, InputEvidenceKey, InputEvidenceScope,
     };
     let (runtime, _data, _workspace) = stale_runtime().await;
     let mut mutation = runtime.begin_mutation().await.unwrap();
-    assert!(mutation.input_evidence.is_some());
+    assert!(mutation.scheduler_observer.is_some());
     let previous = mutation.committed_state().clone();
     let mut next = previous.clone();
     next.total_output_tokens += 11;
@@ -937,16 +937,19 @@ async fn acknowledged_input_projection_error_keeps_known_state_and_original_effe
             committed
                 .effects
                 .input_evidence_delta
-                .removals
-                .push(CommittedEvidenceRemoval {
-                    scope: InputEvidenceScope {
-                        agent_id: "foreign-input".into(),
-                        identity_incarnation: 1,
-                    },
-                    key: InputEvidenceKey::new(InputEvidenceFamily::Message, "never-installed"),
-                    revision: 1,
-                    previous_content_digest: None,
+                .scopes
+                .push(InputEvidenceScope {
+                    agent_id: "foreign-input".into(),
+                    identity_incarnation: 1,
                 });
+            committed
+                .effects
+                .input_evidence_delta
+                .pruned_keys
+                .push(InputEvidenceKey::new(
+                    InputEvidenceFamily::Message,
+                    "never-installed",
+                ));
             Ok(committed)
         })
         .await
@@ -960,7 +963,7 @@ async fn acknowledged_input_projection_error_keeps_known_state_and_original_effe
         .unwrap();
     let Some(KnownCommit::State {
         state,
-        input_evidence: None,
+        scheduler_observer: None,
         runtime: Some(facts),
         ..
     }) = recovery.known
@@ -975,7 +978,7 @@ async fn acknowledged_input_projection_error_keeps_known_state_and_original_effe
     let root = runtime.inner.mutation_owner.capture().unwrap().unwrap();
     assert_eq!(root.state.as_ref(), &next);
     assert!(
-        root.input_evidence.is_none(),
+        root.scheduler_observer.is_none(),
         "failed derived data remains explicitly unprepared"
     );
     assert_eq!(runtime.storage().read_recent_events(100).unwrap(), events);
@@ -1245,7 +1248,7 @@ async fn settlement_work_read_boundary_republishes_after_committed_delta_drop() 
 async fn rebuildable_input_evidence_fault_rebuilds_in_place_for_later_capture() {
     let (runtime, _data, _workspace) = stale_runtime().await;
     let mut mutation = runtime.begin_mutation().await.unwrap();
-    assert!(mutation.input_evidence.is_some());
+    assert!(mutation.scheduler_observer.is_some());
     runtime.inject_next_post_commit_projection_fault(
         PostCommitProjectionFault::RecoverableInputEvidence,
     );
@@ -1275,12 +1278,9 @@ async fn rebuildable_input_evidence_fault_rebuilds_in_place_for_later_capture() 
         .await
         .expect("a rebuildable input-evidence failure must rebuild instead of failing");
     assert!(
-        mutation.input_evidence.is_some(),
-        "the failed input-evidence domain was rebuilt in place"
+        mutation.scheduler_observer.is_some(),
+        "the failed scheduler-observer domain was rebuilt in place"
     );
-    mutation
-        .capture_input_evidence()
-        .expect("the same mutation can still capture rebuilt input evidence");
     assert!(mutation.reservations[mutation.primary_index]
         .recovery()
         .unwrap()
@@ -1289,8 +1289,8 @@ async fn rebuildable_input_evidence_fault_rebuilds_in_place_for_later_capture() 
     let published = runtime.inner.mutation_owner.capture().unwrap().unwrap();
     assert_eq!(published.state.as_ref(), &next);
     assert!(
-        published.input_evidence.is_some(),
-        "the published resident keeps rebuilt input evidence"
+        published.scheduler_observer.is_some(),
+        "the published resident keeps rebuilt scheduler observer"
     );
     assert_eq!(
         runtime
@@ -1341,7 +1341,7 @@ async fn unsafe_cross_scope_input_evidence_fault_is_not_rebuilt() {
         "unexpected error: {error:#}"
     );
     assert!(
-        mutation.input_evidence.is_none(),
+        mutation.scheduler_observer.is_none(),
         "unsafe failure must not be rebuilt"
     );
 }
@@ -1402,14 +1402,15 @@ async fn ordinary_input_evidence_install_fault_rebuilds_once() {
         1,
         "exactly one in-place rebuild attempt"
     );
-    mutation
-        .capture_input_evidence()
-        .expect("rebuilt input evidence is capturable");
+    assert!(
+        mutation.scheduler_observer.is_some(),
+        "rebuilt scheduler observer is present"
+    );
     drop(mutation);
     runtime.set_post_commit_fault_hooks_for_test(PostCommitFaultHooks::default());
     let published = runtime.inner.mutation_owner.capture().unwrap().unwrap();
     assert_eq!(published.state.as_ref(), &next);
-    assert!(published.input_evidence.is_some());
+    assert!(published.scheduler_observer.is_some());
 }
 
 /// #5770: when the single in-place rebuild attempt fails, the boundary keeps a
@@ -1472,15 +1473,7 @@ async fn failed_input_evidence_rebuild_keeps_typed_error_and_does_not_retry() {
         error.is::<StateMutationPostCommitError>(),
         "typed post-commit error expected, got: {error:#}"
     );
-    assert!(mutation.input_evidence.is_none());
-    let capture_error = mutation
-        .capture_input_evidence()
-        .expect_err("unrebuilt input evidence stays explicitly unprepared");
-    assert!(
-        capture_error
-            .is::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(),
-        "unexpected capture error: {capture_error:#}"
-    );
+    assert!(mutation.scheduler_observer.is_none());
     runtime.set_post_commit_fault_hooks_for_test(PostCommitFaultHooks::default());
 }
 

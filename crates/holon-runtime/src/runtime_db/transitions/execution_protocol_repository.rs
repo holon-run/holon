@@ -556,7 +556,7 @@ pub(crate) fn persist_execution_commands_with_input_facts_tx(
     scope: Option<&crate::runtime::resident_input_evidence::InputEvidenceScope>,
 ) -> Result<(
     Option<ExecutionProtocolState>,
-    crate::runtime::resident_input_evidence::CommittedInputEvidenceDelta,
+    crate::runtime::resident_input_evidence::CommittedInputRegistration,
 )> {
     persist_execution_commands_with_cleanup_input_facts_tx(tx, prepared, scope, None)
 }
@@ -568,7 +568,7 @@ pub(super) fn persist_execution_commands_with_cleanup_input_facts_tx(
     cleanup: Option<&crate::runtime_db::input_evidence_snapshot::ExistingAdmissionInputProof>,
 ) -> Result<(
     Option<ExecutionProtocolState>,
-    crate::runtime::resident_input_evidence::CommittedInputEvidenceDelta,
+    crate::runtime::resident_input_evidence::CommittedInputRegistration,
 )> {
     let (state, facts) = persist_execution_commands_with_touched_facts_tx(tx, prepared)?;
     register_execution_input_facts_tx(tx, state, &facts, scope, cleanup)
@@ -581,7 +581,7 @@ pub(super) fn persist_queue_execution_commands_tx(
     cleanup: Option<&crate::runtime_db::input_evidence_snapshot::ExistingAdmissionInputProof>,
 ) -> Result<(
     Option<ExecutionProtocolState>,
-    crate::runtime::resident_input_evidence::CommittedInputEvidenceDelta,
+    crate::runtime::resident_input_evidence::CommittedInputRegistration,
 )> {
     let (state, facts) = persist_execution_commands_and_read_facts_tx(tx, prepared, true)?;
     register_execution_input_facts_tx(tx, state, &facts, scope, cleanup)
@@ -595,7 +595,7 @@ fn register_execution_input_facts_tx(
     cleanup: Option<&crate::runtime_db::input_evidence_snapshot::ExistingAdmissionInputProof>,
 ) -> Result<(
     Option<ExecutionProtocolState>,
-    crate::runtime::resident_input_evidence::CommittedInputEvidenceDelta,
+    crate::runtime::resident_input_evidence::CommittedInputRegistration,
 )> {
     let Some(scope) = scope else {
         return Ok((state, Default::default()));
@@ -741,7 +741,7 @@ pub(in crate::runtime_db) fn acknowledge_persisted_work_executions_tx(
     tx: &Transaction<'_>,
     prepared: Option<PreparedExecutionProtocolCommands>,
     scope: Option<&crate::runtime::resident_input_evidence::InputEvidenceScope>,
-) -> Result<crate::runtime::resident_input_evidence::CommittedInputEvidenceDelta> {
+) -> Result<crate::runtime::resident_input_evidence::CommittedInputRegistration> {
     use crate::runtime::resident_input_evidence::InputEvidenceFamily as Family;
     use crate::runtime_db::input_evidence_snapshot::CanonicalInputEvidence as Fact;
     let touched = prepared
@@ -1724,7 +1724,8 @@ impl RuntimeTransitionRepository<'_> {
         let changed = prepared
             .as_ref()
             .is_some_and(PreparedExecutionProtocolCommands::has_writes);
-        let (_, input_delta) = persist_execution_commands_with_input_facts_tx(tx, prepared, scope)?;
+        let (execution_protocol, input_delta) =
+            persist_execution_commands_with_input_facts_tx(tx, prepared, scope)?;
         let mut events = Vec::new();
         if changed {
             events.reserve(audit_events.len());
@@ -1747,6 +1748,7 @@ impl RuntimeTransitionRepository<'_> {
                 applied: changed,
                 effects: Box::new(super::PostCommitEffects {
                     audit_events: events,
+                    execution_protocol: changed.then_some(execution_protocol).flatten(),
                     input_evidence_delta: input_delta,
                     ..Default::default()
                 }),

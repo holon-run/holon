@@ -69,7 +69,7 @@ fn turn_barrier_updates_only_flag_and_replays_original_after_later_turn_write() 
             .by_id(Some(&f.scope.agent_id), &prior.turn_id)?
             .unwrap();
     assert_eq!(actual, expected);
-    assert!(value.input_delta.query_advance.is_some());
+    assert!(!value.input_delta.revisions.is_empty());
     drop(value);
     expected.tool_execution_ids.push("later-ack".into());
     let later = PreparedInputEvidence::turn(
@@ -242,14 +242,14 @@ fn tool_result_commits_evidence_audits_and_barrier_once_and_replays_after_later_
     assert_eq!(receipt.outcome.scopes[0].audit_events.len(), 2);
     assert!(value
         .input_delta
-        .records
+        .revisions
         .iter()
-        .any(|r| r.locator.key == InputEvidenceKey::new(Family::Turn, &prior.turn_id)));
+        .any(|(k, _)| *k == InputEvidenceKey::new(Family::Turn, &prior.turn_id)));
     assert!(value
         .input_delta
-        .records
+        .revisions
         .iter()
-        .any(|r| r.locator.key == InputEvidenceKey::new(Family::ToolExecution, "tool:original")));
+        .any(|(k, _)| *k == InputEvidenceKey::new(Family::ToolExecution, "tool:original")));
     assert!(value.current_read_writes.is_some());
     let mut changed = prior.clone();
     changed.external_side_effect_possible = false;

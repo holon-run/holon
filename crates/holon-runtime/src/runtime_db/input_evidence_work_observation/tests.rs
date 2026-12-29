@@ -37,7 +37,7 @@ fn canonical_work_presence_distinguishes_absence_unowned_and_pruned() -> Result<
                             (agent_id,identity_incarnation,family,record_id,prune_revision)
                           VALUES('agent',1,'work_execution','work',2);",
     )?;
-    let delta = prune_tx(&tx, &scope, &[key])?;
+    let delta = load_tx(&tx, &scope, &binding, &roots, &BTreeSet::new())?;
     assert_eq!(delta["work"].presence, ExecutionWorkPresence::Pruned);
     assert_eq!(delta["work"].revision, 2);
     assert_eq!(

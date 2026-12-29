@@ -3068,17 +3068,18 @@ fn source_invalid_rejection_race_fixture(
             wait_obligation: false,
         };
         {
-            let mut original = runtime.begin_mutation().await?;
-            original
-                .prepare_owner_inputs(
-                    executor.planner_preparation_roots(&incoming)?,
-                    std::collections::BTreeSet::from([incoming.id.clone()]),
-                )
-                .await?;
+            let original = runtime.begin_mutation().await?;
+            let captured = original.capture_scoped_input_roots_read(
+                "test.scheduler_executor.provider_recovery",
+                executor.planner_preparation_roots(&incoming)?,
+                std::collections::BTreeSet::from([incoming.id.clone()]),
+                true,
+                None,
+                None,
+            )?;
             assert!(
                 crate::runtime::provider_recovery::invalid_source_reason_from_captured(
-                    &original.capture_input_evidence()?,
-                    &incoming
+                    &captured, &incoming
                 )?
                 .is_some()
             );

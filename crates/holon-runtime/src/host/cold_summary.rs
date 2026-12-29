@@ -79,7 +79,6 @@ pub(super) fn needs_query_preparation(error: &anyhow::Error) -> bool {
             error.downcast_ref::<crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError>(),
             Some(
                 crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NeedsPreparation { .. }
-                    | crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::NotPreparedYet { .. }
                     | crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError::PreparationFailed { .. }
             )
         )
@@ -106,13 +105,7 @@ impl HeldColdSummary {
         let briefs = self
             .read
             .iter()
-            .flat_map(|read| read.briefs.iter())
-            .filter_map(|record| match &record.record {
-                crate::runtime::resident_input_evidence::PreparedInputEvidence::Brief(brief) => {
-                    Some(brief)
-                }
-                _ => None,
-            });
+            .flat_map(|read| read.briefs.iter().map(Arc::as_ref));
         crate::runtime::build_child_agent_observability_with_active_tasks(
             &self.state,
             closure.waiting_reason,

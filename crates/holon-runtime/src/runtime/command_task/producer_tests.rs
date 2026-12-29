@@ -80,7 +80,7 @@ async fn original_command_task_none_named_terminal_keeps_actual_result_once_and_
     reservation.committed_prepared_with_domains(
         old.state.clone(),
         old.episodes.clone(),
-        old.input_evidence.clone(),
+        old.scheduler_observer.clone(),
         old.work.clone(),
         None,
     )?;

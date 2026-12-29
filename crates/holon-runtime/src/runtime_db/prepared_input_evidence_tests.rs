@@ -201,13 +201,9 @@ fn native_query_prepares_complete_interval_and_capture_survives_writer_invalidat
     else {
         panic!("actual writer cut");
     };
-    let next = resident
-        .with_committed(&value.input_delta, Default::default())?
-        .context("body domain remains available")?;
-    assert!(next.capture_for_request(&request).is_err());
+    assert!(!value.input_delta.revisions.is_empty());
     assert_eq!(query.birth_cursor, 3);
-    // The committed delta is also a real holder of the newly observed body.
-    drop((next, resident, request, value));
+    drop((resident, request, value));
     drop(f);
     for record in &capture.records {
         assert!(capture.lookup(&record.locator.key)?.is_some());
@@ -288,53 +284,15 @@ fn native_input_birth_uses_actual_ack_and_does_not_repeat_on_replay_or_noop() ->
         f.at,
         record.clone(),
     )?;
-    let InputMutationExecution::Committed { mut value, receipt } =
+    let InputMutationExecution::Committed { value, receipt } =
         f.db.evidence().commit_prepared_input_evidence(&prepared)?
     else {
         panic!("first Native writer must commit");
     };
-    let advance = value
-        .input_delta
-        .query_advance
-        .as_ref()
-        .expect("original birth facts")
-        .clone();
-    advance.validate_delta(&f.scope, &value.input_delta.records)?;
-    // Birth facts retain locator scalars, not another owning body/locator copy.
-    let locator = &mut std::sync::Arc::get_mut(&mut value.input_delta.records[0])
-        .expect("birth advance must not pin the original body")
-        .locator;
-    let revision = locator.revision;
-    locator.revision += 1;
-    assert!(advance
-        .validate_delta(&f.scope, &value.input_delta.records)
-        .is_err());
-    std::sync::Arc::get_mut(&mut value.input_delta.records[0])
-        .unwrap()
-        .locator
-        .revision = revision;
-    let digest = std::mem::replace(
-        &mut std::sync::Arc::get_mut(&mut value.input_delta.records[0])
-            .unwrap()
-            .locator
-            .content_digest,
-        "0".repeat(64),
+    assert_eq!(
+        value.input_delta.revisions,
+        vec![(InputEvidenceKey::new(Family::Transcript, &record.id), 1)]
     );
-    assert!(advance
-        .validate_delta(&f.scope, &value.input_delta.records)
-        .is_err());
-    std::sync::Arc::get_mut(&mut value.input_delta.records[0])
-        .unwrap()
-        .locator
-        .content_digest = digest;
-    advance.validate_delta(&f.scope, &value.input_delta.records)?;
-    let body = std::sync::Arc::downgrade(&value.input_delta.records[0]);
-    assert!(advance.validate_delta(&f.scope, &[]).is_err());
-    let mut foreign = f.scope.clone();
-    foreign.identity_incarnation += 1;
-    assert!(advance
-        .validate_delta(&foreign, &value.input_delta.records)
-        .is_err());
     assert_eq!(f.birth_cursor()?, Some(1));
     let InputMutationExecution::Committed {
         receipt: replay, ..
@@ -345,8 +303,12 @@ fn native_input_birth_uses_actual_ack_and_does_not_repeat_on_replay_or_noop() ->
     assert!(!replay.outcome.applied);
     assert_eq!(replay.outcome.result, receipt.outcome.result);
     assert_eq!(f.count("input_mutation_receipts")?, 0);
-    let next =
-        PreparedInputEvidence::transcript(f.scope.clone(), "native-noop".into(), f.at, record)?;
+    let next = PreparedInputEvidence::transcript(
+        f.scope.clone(),
+        "native-noop".into(),
+        f.at,
+        record.clone(),
+    )?;
     let InputMutationExecution::Committed {
         value: noop,
         receipt,
@@ -356,18 +318,12 @@ fn native_input_birth_uses_actual_ack_and_does_not_repeat_on_replay_or_noop() ->
     };
     assert!(!receipt.outcome.applied);
     assert_eq!(f.birth_cursor()?, Some(1));
-    noop.input_delta
-        .query_advance
-        .as_ref()
-        .expect("no-op actual cut")
-        .validate_delta(&f.scope, &noop.input_delta.records)?;
+    assert_eq!(
+        noop.input_delta.revisions,
+        vec![(InputEvidenceKey::new(Family::Transcript, &record.id), 3)]
+    );
     assert_eq!(f.transcript_birth_count()?, 1);
     drop(value);
-    assert!(
-        body.upgrade().is_none(),
-        "birth facts must not retain body ownership"
-    );
-    drop(advance);
     Ok(())
 }
 
@@ -461,7 +417,6 @@ fn native_input_ignores_legacy_hints_and_receipt_failure_rolls_back_birth() -> R
                     },
                     &ledger,
                     None,
-                    None,
                 )?;
         drop(ack);
         assert_eq!(f.count("transcript_entries")?, 1);
@@ -497,13 +452,12 @@ fn native_input_empty_cut_does_not_initialize_birth_cursor() -> Result<()> {
             visit(Family::Transcript, "native-bound")
         })?
         .expect("installed Native source");
-        let mut delta = Default::default();
-        proof.finish_delta_tx(tx, &mut delta)?;
-        delta
-            .query_advance
-            .as_ref()
-            .expect("empty actual cut")
-            .validate_delta(&f.scope, &[])?;
+        let delta = Default::default();
+        proof.finish_tx(tx, &delta)?;
+        assert_eq!(
+            super::super::input_evidence_snapshot::native_birth::cursor_tx(tx, &f.scope)?,
+            None
+        );
         Ok(())
     })?;
     Ok(())
@@ -855,8 +809,12 @@ fn message_actual_count_and_turn_assignment_are_acknowledged_before_receipts() -
         .iter()
         .any(|r| r.source_id == message.id));
     assert_eq!(
-        value.input_delta.message_turn_keys[&message.id],
-        Some("turn:original".into())
+        f.db.connection()?.query_row(
+            "SELECT turn_id FROM conversation_input_assignments WHERE message_id=?1",
+            [&message.id],
+            |row| row.get::<_, String>(0),
+        )?,
+        "turn:original"
     );
     assert_eq!(f.count("input_mutation_receipts")?, 0);
     Ok(())

@@ -407,7 +407,7 @@ impl RuntimeHandle {
         held.committed_prepared_with_domains(
             root.state.clone(),
             root.episodes.clone(),
-            root.input_evidence.clone(),
+            root.scheduler_observer.clone(),
             root.work.clone(),
             tasks,
         )?;

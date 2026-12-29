@@ -47,48 +47,6 @@ const BIRTH_ROWS: &str = concat!(
     ),
 );
 
-/// Every native birth consumes one mutation. Revisions and prunes also
-/// consume mutations, but never allocate a birth. The counters alone don't
-/// identify families, so require a complete interval of live first revisions.
-pub(super) fn birth_only_families_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    after: u64,
-    cursor: u64,
-    mutation_delta: u64,
-) -> Result<Option<BTreeSet<Family>>> {
-    if cursor.checked_sub(after) != Some(mutation_delta)
-        || mutation_delta == 0
-        || mutation_delta > INPUT_PREPARE_PREFETCH_BATCH_SIZE as u64
-    {
-        return Ok(None);
-    }
-    let mut statement = tx.prepare_cached(&format!(
-        "SELECT b.birth_seq, b.family FROM ({BIRTH_ROWS}) b
-         WHERE b.revision=1 AND NOT EXISTS(
-           SELECT 1 FROM input_evidence_prune_tombstones t
-           WHERE t.agent_id=?1 AND t.identity_incarnation=?2
-             AND t.family=b.family AND t.record_id=b.record_id)
-         ORDER BY b.birth_seq"
-    ))?;
-    let mut rows = statement.query(params![
-        scope.agent_id,
-        scope.identity_incarnation,
-        after,
-        cursor
-    ])?;
-    let mut seen = after;
-    let mut changed = BTreeSet::new();
-    while let Some(row) = rows.next()? {
-        seen += 1;
-        if row.get::<_, u64>(0)? != seen {
-            return Ok(None);
-        }
-        changed.insert(Family::from_str(&row.get::<_, String>(1)?)?);
-    }
-    Ok((seen == cursor).then_some(changed))
-}
-
 pub(super) fn prepare_tx(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,

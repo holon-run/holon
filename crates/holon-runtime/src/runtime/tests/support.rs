@@ -151,29 +151,6 @@ pub(crate) async fn persist_native_queue_fixture(
         };
         let commit = {
             let mut mutation_guard = runtime.begin_mutation().await.unwrap();
-            if matches!(operation, QueueOperation::Admit) {
-                let (_, record_limit, byte_limit) =
-                    mutation_guard.context_input_evidence_policy().unwrap();
-                let request =
-                    crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
-                        query: None,
-                        windows: Vec::new(),
-                        mandatory_roots: std::collections::BTreeSet::from([
-                            crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-                                crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
-                                &record.message_id,
-                            ),
-                        ]),
-                        interrupted_sources: Default::default(),
-                        selected_completion_brief_ids: Default::default(),
-                        record_limit,
-                        byte_limit,
-                    };
-                mutation_guard
-                    .prepare_owner_input_request(&request, 0)
-                    .await
-                    .unwrap();
-            }
             mutation_guard
                 .commit_prepared_queue(
                     crate::ids::audit_event_id(),

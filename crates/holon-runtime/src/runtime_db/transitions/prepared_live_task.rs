@@ -88,11 +88,7 @@ impl UnchangedLiveTask {
                 && effects.task_delta.is_none()
                 && effects.tasks.is_empty()
                 && effects.execution_protocol.is_none()
-                && effects.input_evidence_delta.removals.is_empty()
-                && effects
-                    .input_evidence_delta
-                    .output_recall_invalidation
-                    .is_none(),
+                && effects.input_evidence_delta.pruned_keys.is_empty(),
             "independent live input changed a Task dependency"
         );
         Ok(())

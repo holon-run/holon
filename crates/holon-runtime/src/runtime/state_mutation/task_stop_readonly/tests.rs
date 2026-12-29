@@ -94,7 +94,7 @@ async fn fixture() -> Result<Fixture> {
     reservation.committed_prepared_with_domains(
         root.state.clone(),
         root.episodes.clone(),
-        root.input_evidence.clone(),
+        root.scheduler_observer.clone(),
         root.work.clone(),
         root.tasks.clone(),
     )?;
@@ -175,8 +175,8 @@ fn assert_domains_same(
         b.episodes.as_ref().unwrap()
     ));
     assert!(Arc::ptr_eq(
-        a.input_evidence.as_ref().unwrap(),
-        b.input_evidence.as_ref().unwrap()
+        a.scheduler_observer.as_ref().unwrap(),
+        b.scheduler_observer.as_ref().unwrap()
     ));
     assert!(Arc::ptr_eq(
         a.work.as_ref().unwrap(),
@@ -546,7 +546,7 @@ async fn readonly_nonempty_queue_container_budget_precedes_clone_and_lives_with_
                 &reservation,
                 root.state.clone(),
                 root.episodes.clone(),
-                root.input_evidence.clone(),
+                root.scheduler_observer.clone(),
             )
             .await?,
     );

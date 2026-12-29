@@ -127,43 +127,6 @@ pub(crate) struct InputQueryRead {
     pub ledger: InputEvidenceBudgetLedger,
 }
 
-/// Frozen owner metadata, not a body or mutation capability. It holds no domain
-/// map and cannot discover a missing selection during a writer transaction.
-#[derive(Debug)]
-pub(crate) struct OriginalInputQuerySource {
-    scope: InputEvidenceScope,
-    base: Arc<InputQueryCoverage>,
-    coverage: Arc<InputQueryCoverage>,
-    ledger: InputEvidenceBudgetLedger,
-    _roles: Option<super::super::input_query_roles::InputQueryRoles>,
-}
-
-impl OriginalInputQuerySource {
-    pub(crate) fn validate_binding(
-        &self,
-        scope: &InputEvidenceScope,
-        ledger: &InputEvidenceBudgetLedger,
-    ) -> Result<()> {
-        ensure!(
-            self.scope == *scope && self.ledger.same_ledger(ledger),
-            "Input query source differs from original scope/ledger"
-        );
-        self.coverage.validate()
-    }
-
-    pub(crate) fn coverage(&self) -> &Arc<InputQueryCoverage> {
-        &self.coverage
-    }
-
-    pub(crate) fn baseline(&self) -> &Arc<InputQueryCoverage> {
-        &self.base
-    }
-
-    pub(crate) fn ledger(&self) -> &InputEvidenceBudgetLedger {
-        &self.ledger
-    }
-}
-
 /// A finite selected view, never a published Root or a full-history cache.
 #[derive(Debug)]
 pub(crate) struct CapturedBirthInputs {
@@ -187,7 +150,7 @@ impl CapturedBirthInputs {
     }
 }
 
-impl ResidentInputEvidence {
+impl ValidatedInputEvidenceCut {
     /// Product readers select qualified bodies from a complete birth interval.
     pub(crate) fn capture_birth_inputs(
         &self,
@@ -246,46 +209,5 @@ impl ResidentInputEvidence {
         self.query
             .as_deref()
             .ok_or_else(|| InputQueryError::NeedsPreparation.into())
-    }
-
-    pub(crate) fn original_query_source_for_roles(
-        &self,
-        roles: super::super::input_query_roles::InputQueryRoles,
-    ) -> Result<Option<OriginalInputQuerySource>> {
-        roles.validate_binding(
-            self.scope(),
-            self.budget
-                .as_ref()
-                .context("Input query source has no ledger")?,
-        )?;
-        let Some(mut source) = self.original_query_source()? else {
-            ensure!(
-                roles.selection == InputQuerySelection::default(),
-                InputQueryError::NeedsPreparation
-            );
-            return Ok(None);
-        };
-        source.coverage = Arc::new(source.base.for_selection(&roles.selection)?);
-        source._roles = Some(roles);
-        Ok(Some(source))
-    }
-
-    pub(crate) fn original_query_source(&self) -> Result<Option<OriginalInputQuerySource>> {
-        let Some(coverage) = &self.query else {
-            return Ok(None);
-        };
-        let ledger = self
-            .budget
-            .as_ref()
-            .context("Input query source has no ledger")?;
-        let source = OriginalInputQuerySource {
-            scope: self.scope().clone(),
-            base: coverage.clone(),
-            coverage: coverage.clone(),
-            ledger: ledger.clone(),
-            _roles: None,
-        };
-        source.validate_binding(self.scope(), ledger)?;
-        Ok(Some(source))
     }
 }

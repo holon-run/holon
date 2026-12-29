@@ -110,8 +110,7 @@ fn independent_audit_original_receipt_replay_never_rewrites_state_or_pruned_even
     };
     assert!(value.applied);
     assert!(value.effects.agent_state.is_none());
-    assert!(value.effects.input_evidence_delta.records.is_empty());
-    assert!(value.effects.input_evidence_delta.query_advance.is_some());
+    assert!(value.effects.input_evidence_delta.is_empty());
     assert_eq!(f.state()?, state);
     let actual = &value.effects.audit_events[0];
     assert_eq!(actual.id, event.id);

@@ -6891,7 +6891,14 @@ async fn bootstrap_task_result_claim_with_business_blocker_recovers_exact_wait_o
             .unwrap();
         {
             let mutation = fixture.runtime.begin_mutation().await.unwrap();
-            let inputs = mutation.capture_input_evidence().unwrap();
+            let inputs = mutation
+                .capture_test_input_evidence(std::collections::BTreeSet::from([
+                    resident_input_evidence::InputEvidenceKey::new(
+                        resident_input_evidence::InputEvidenceFamily::Message,
+                        &canonical.id,
+                    ),
+                ]))
+                .unwrap();
             let source = inputs
                 .lookup_borrowed(
                     resident_input_evidence::InputEvidenceFamily::Message,

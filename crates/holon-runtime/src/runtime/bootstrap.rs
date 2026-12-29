@@ -3506,31 +3506,35 @@ fn prepare_runtime_storage_owned(
             !current.has_more,
             current.episodes,
         )?);
-        let mut inputs = inputs.resident.with_budget(input_budget.clone())?;
-        if let Some(epoch) = bootstrap_owner_epoch {
-            inputs = inputs.with_owner_epoch(epoch);
-        }
-        let inputs = Arc::new(inputs);
+        let _ = bootstrap_owner_epoch;
+        let _ = inputs.resident.with_budget(input_budget.clone())?;
+        let scheduler_observer = Arc::new(
+            crate::runtime_db::input_evidence_snapshot::load_scheduler_observer_facts_tx(
+                tx,
+                &input_scope,
+            )?,
+        );
         Ok((
             episodes,
-            inputs,
+            scheduler_observer,
             work,
             (tasks, recovered_tasks),
             scheduling,
             pending,
         ))
     };
-    let (episodes, inputs, work, tasks, scheduling, pending) = load_derived_bootstrap_domains(
-        &runtime_db,
-        &agent_id,
-        durable_identity.incarnation,
-        crate::runtime_db::write_queue::RuntimeDbWriteContext::sync(
-            "runtime_db.bootstrap_derived",
-            "unknown",
-        )
-        .with_agent_id(agent_id.clone()),
-        &derived_body,
-    )?;
+    let (episodes, scheduler_observer, work, tasks, scheduling, pending) =
+        load_derived_bootstrap_domains(
+            &runtime_db,
+            &agent_id,
+            durable_identity.incarnation,
+            crate::runtime_db::write_queue::RuntimeDbWriteContext::sync(
+                "runtime_db.bootstrap_derived",
+                "unknown",
+            )
+            .with_agent_id(agent_id.clone()),
+            &derived_body,
+        )?;
     let (tasks, recovered_tasks) = tasks;
     let recovered_timers =
         scheduling.capture(&super::resident_scheduling::SchedulingCaptureRequest::current())?;
@@ -3544,7 +3548,7 @@ fn prepare_runtime_storage_owned(
         reservation.committed_prepared_domains(
             Arc::new(state.clone()),
             Some(episodes),
-            Some(inputs),
+            Some(scheduler_observer),
             Some(work),
             Some(tasks),
             Some(scheduling),

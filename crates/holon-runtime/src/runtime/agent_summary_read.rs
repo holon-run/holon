@@ -98,7 +98,7 @@ impl RuntimeHandle {
     pub(in crate::runtime) async fn capture_summary_scheduler(
         &self,
     ) -> Result<(
-        super::state_mutation::PreparedSchedulerRead,
+        super::state_mutation::ObserverSchedulerRead,
         AgentIdentityView,
         crate::runtime_db::current_query::CurrentSchedulerMetadata,
         super::resource_observation::InstructionResourceRead,
@@ -113,7 +113,7 @@ impl RuntimeHandle {
         &self,
         root: &super::resident_state::AgentSnapshot,
     ) -> Result<(
-        super::state_mutation::PreparedSchedulerRead,
+        super::state_mutation::ObserverSchedulerRead,
         AgentIdentityView,
         crate::runtime_db::current_query::CurrentSchedulerMetadata,
         super::resource_observation::InstructionResourceRead,
@@ -128,7 +128,7 @@ impl RuntimeHandle {
         &self,
         root: &super::resident_state::AgentSnapshot,
     ) -> Result<(
-        super::state_mutation::PreparedSchedulerRead,
+        super::state_mutation::ObserverSchedulerRead,
         AgentIdentityView,
         crate::runtime_db::current_query::CurrentSchedulerMetadata,
     )> {

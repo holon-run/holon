@@ -66,38 +66,11 @@ impl RuntimeMutation {
         &mut self,
         capture: &SchedulingCaptureRequest,
     ) -> Result<()> {
-        let version = self.runtime.inner.config_snapshot.load_full();
-        let config = if version.provider_reconfig.is_some() {
-            version.model_catalog.resolved_context_config(
-                &version.base_context_config,
-                self.candidate.state.model_override.as_ref(),
-            )
-        } else {
-            version.base_context_config.clone()
-        };
-        let model = version
-            .model_catalog
-            .effective_model(self.candidate.state.model_override.as_ref());
-        let history =
-            super::super::turn::context_history_preparation(&self.candidate.state.id, &model);
-        let (roots, record_limit, byte_limit) = self.context_input_evidence_policy()?;
-        let mut request = super::super::context_capture::context_input_evidence_request(
-            &self.candidate.state,
-            None,
-            &config,
-            history,
-            roots,
-            record_limit,
-            byte_limit,
-        )?;
-        super::super::scheduler::include_scheduler_brief_window(&mut request.windows);
-        self.prepare_owner_input_request_inner(
-            &request,
-            config.recent_episode_candidates,
-            Some(capture),
-        )
-        .await
-        .map(|_| ())
+        if self.scheduler_observer.is_none() {
+            self.prepare_owner_scheduler_observer().await?;
+        }
+        self.prepare_owner_scheduling_only_request_inner(capture)
+            .await
     }
 
     #[inline(never)]
@@ -365,7 +338,7 @@ impl RuntimeMutation {
             vec![KnownCommit::State {
                 state: facts.state.clone(),
                 episodes: facts.episodes.clone(),
-                input_evidence: facts.input_evidence.clone(),
+                scheduler_observer: facts.scheduler_observer.clone(),
                 work: facts.work.clone(),
                 tasks: facts.tasks.clone(),
                 scheduling: facts.scheduling.clone(),

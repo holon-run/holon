@@ -1506,9 +1506,6 @@ impl AppStorage {
         work_request: &crate::runtime_db::work_snapshot::WorkDomainLoadRequest,
         task_request: &crate::runtime_db::task_snapshot::TaskDomainLoadRequest,
         ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        input_query_source: Option<
-            &crate::runtime::resident_input_evidence::OriginalInputQuerySource,
-        >,
         current_query_source: Option<
             &std::sync::Arc<crate::runtime_db::current_query::CurrentQuerySource>,
         >,
@@ -1524,7 +1521,6 @@ impl AppStorage {
             work_request,
             task_request,
             ledger,
-            input_query_source,
             current_query_source,
         )
     }

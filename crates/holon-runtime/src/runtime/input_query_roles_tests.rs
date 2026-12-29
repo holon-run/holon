@@ -141,48 +141,30 @@ async fn original_queue_writer_advances_live_sessions_and_prunes_finished_roles_
     };
     let (_, first) = runtime.begin_task_birth_session().await?;
     let one = runtime.enqueue(message("first Input birth")).await?;
-    let old = runtime
-        .inner
-        .mutation_owner
-        .capture()?
-        .context("old root")?;
-    let old_inputs = old.input_evidence.as_ref().context("old Input")?;
-    let original = old_inputs.query_coverage()?;
-    assert!(original.born.values().any(|key| key.id == one.id));
+    let first_statuses = runtime.capture_run_once_statuses(&first)?;
+    assert!(first_statuses.messages().any(|msg| msg.id == one.id));
+
     let (_, second) = runtime.begin_task_birth_session().await?;
     drop(first);
     let two = runtime.enqueue(message("second Input birth")).await?;
-    let next = runtime
-        .inner
-        .mutation_owner
-        .capture()?
-        .context("next root")?;
-    let next_inputs = next.input_evidence.as_ref().context("next Input")?;
-    let remaining = next_inputs.query_coverage()?;
-    assert_eq!(remaining.birth_after, Some(original.birth_cursor));
-    assert!(!remaining.born.values().any(|key| key.id == one.id));
-    assert!(remaining.born.values().any(|key| key.id == two.id));
-    remaining.validate()?;
-    assert_eq!(old_inputs.query_coverage()?, original);
+    let second_statuses = runtime.capture_run_once_statuses(&second)?;
+    assert!(!second_statuses.messages().any(|msg| msg.id == one.id));
+    assert!(second_statuses.messages().any(|msg| msg.id == two.id));
+
     runtime.capture_run_once(&second)?;
     drop(second);
     runtime.enqueue(message("no live Input role")).await?;
-    let final_root = runtime
-        .inner
-        .mutation_owner
-        .capture()?
-        .context("final root")?;
-    let finished = final_root
-        .input_evidence
-        .as_ref()
-        .context("final Input")?
-        .query_coverage()?;
-    assert_eq!(finished.birth_after, None);
-    assert!(finished.required_keys.is_empty());
-    assert!(
-        finished.born.is_empty(),
-        "accepted coverage cannot recreate a finished role"
-    );
+    let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
+        agent_id: "default".into(),
+        identity_incarnation: runtime.inner.identity_incarnation,
+    };
+    let finished = runtime.inner.input_queries.snapshot(
+        &scope,
+        runtime.inner.mutation_owner.owner_epoch(),
+        &runtime.inner.input_evidence_budget,
+    )?;
+    assert_eq!(finished.selection.birth_after, None);
+    assert!(finished.selection.required_keys.is_empty());
     assert!(runtime
         .inner
         .input_queries
@@ -191,6 +173,5 @@ async fn original_queue_writer_advances_live_sessions_and_prunes_finished_roles_
         .lock()
         .unwrap()
         .is_empty());
-    assert_eq!(old_inputs.query_coverage()?, original);
     Ok(())
 }

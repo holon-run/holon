@@ -2452,13 +2452,13 @@ async fn parent_state_remains_readable_across_batch_delete_agent_and_background_
                 let owner = crate::runtime::http_test_support::mutation_owner(&parent);
                 let root_diag = match owner.capture() {
                     Ok(Some(root)) => format!(
-                        "recovery=None queue_posture={} scheduler_events={} scheduling={} work={} tasks={} input_evidence={}",
+                        "recovery=None queue_posture={} scheduler_events={} scheduling={} work={} tasks={} scheduler_observer={}",
                         root.queue_posture.is_some(),
                         root.scheduler_events.is_some(),
                         root.scheduling.is_some(),
                         root.work.is_some(),
                         root.tasks.is_some(),
-                        root.input_evidence.is_some(),
+                        root.scheduler_observer.is_some(),
                     ),
                     Ok(None) => "root=None".into(),
                     Err(owner_err) => format!("owner_err={owner_err}"),

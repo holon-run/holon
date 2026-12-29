@@ -218,9 +218,9 @@ fn prepared_live_input_recovery_installs_turn_input_task_and_current_acks_once()
     assert!(value
         .effects
         .input_evidence_delta
-        .records
+        .revisions
         .iter()
-        .any(|record| record.locator.key
+        .any(|(key, _)| *key
             == crate::runtime::resident_input_evidence::InputEvidenceKey::new(
                 crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,
                 &f.turn.turn_id

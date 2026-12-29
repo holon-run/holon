@@ -170,7 +170,7 @@ pub(super) fn recover_missing_results_tx(
     scope: &InputEvidenceScope,
     turn: &mut crate::types::TurnRecord,
     _ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-) -> Result<Vec<crate::runtime::resident_input_evidence::CommittedInputEvidenceDelta>> {
+) -> Result<Vec<crate::runtime::resident_input_evidence::CommittedInputRegistration>> {
     use super::input_evidence_snapshot::{
         native_birth::NativeInputWriteProof, register_committed_input_evidence_tx,
         require_existing_owned_input_evidence_tx, CanonicalInputEvidence,
@@ -256,13 +256,13 @@ pub(super) fn recover_missing_results_tx(
             inserted,
             "recovered external command transcript already exists without its result"
         );
-        let mut delta = register_committed_input_evidence_tx(
+        let delta = register_committed_input_evidence_tx(
             tx,
             scope,
             &[CanonicalInputEvidence::Transcript(entry)],
         )?;
         if let Some(native) = native {
-            native.finish_delta_tx(tx, &mut delta)?;
+            native.finish_tx(tx, &delta)?;
         }
         if !turn.tool_execution_ids.contains(&id) {
             turn.tool_execution_ids.push(id);

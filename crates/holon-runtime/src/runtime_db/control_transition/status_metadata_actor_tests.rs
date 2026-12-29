@@ -418,7 +418,9 @@ async fn status_lost_publication_recovers_only_original_metadata_and_preserves_t
             .remove(0)
             .unwrap();
         assert!(Arc::ptr_eq(&before.state, &after.state));
-        assert!(after.episodes.is_none() && after.input_evidence.is_none() && after.work.is_none());
+        assert!(
+            after.episodes.is_none() && after.scheduler_observer.is_none() && after.work.is_none()
+        );
         assert_eq!(after.tasks.is_some(), prepared_task);
         if let Some(tasks) = &after.tasks {
             assert_eq!(tasks.coverage().revision, o.coverage.revision + 1);

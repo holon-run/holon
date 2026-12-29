@@ -5,21 +5,20 @@ use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, OptionalExtension, Transaction};
 
 use crate::{
-    runtime::resident_input_evidence::{
-        CommittedInputEvidenceDelta, InputEvidenceFamily, InputEvidenceKey, InputEvidenceScope,
-    },
+    runtime::resident_input_evidence::CommittedInputRegistration,
     runtime_db::input_evidence_snapshot::{
         register_committed_input_evidence_tx, replay_committed_input_append_tx,
         CanonicalInputEvidence,
     },
     types::{AgentIdentityRecord, AgentRegistryStatus},
 };
+pub use holon_domain::InputEvidenceScope;
 
 #[derive(Debug, Clone)]
 pub(crate) struct InputEvidenceCommit<T> {
     pub current_read_writes: Option<super::current_read_writes::CommittedCurrentWrites>,
     pub record: T,
-    pub input_delta: CommittedInputEvidenceDelta,
+    pub input_delta: CommittedInputRegistration,
     pub agent_state: Option<super::transitions::AgentStateMutation>,
     pub work_delta: Option<crate::runtime::resident_work::CommittedWorkDelta>,
     pub task_delta: Option<crate::runtime::resident_task::CommittedTaskDelta>,
@@ -112,7 +111,7 @@ pub(super) fn acknowledge_input_append_tx<T>(
 
 fn input_evidence_commit<T>(
     record: T,
-    input_delta: CommittedInputEvidenceDelta,
+    input_delta: CommittedInputRegistration,
 ) -> InputEvidenceCommit<T> {
     InputEvidenceCommit {
         current_read_writes: None,
@@ -125,88 +124,50 @@ fn input_evidence_commit<T>(
 }
 
 /// Multiple pieces of one transaction may refresh the same related alias.
-/// The later exact readback wins by monotonic revision; an equal revision may
-/// never claim different bytes. This does not combine different transactions.
+/// The later exact readback wins by monotonic revision; a single transaction
+/// cannot both prune and publish the same record or mix scopes.
 pub(crate) fn merge_input_evidence_delta(
-    into: &mut CommittedInputEvidenceDelta,
-    delta: CommittedInputEvidenceDelta,
+    into: &mut CommittedInputRegistration,
+    delta: CommittedInputRegistration,
 ) -> Result<()> {
-    ensure!(
-        into.query_advance.is_none() && delta.query_advance.is_none(),
-        "Input birth publication must follow all original D3 delta merges"
-    );
-    into.replay_source_absences.retain(|_, proof| {
-        !delta
-            .records
-            .iter()
-            .map(|record| &record.locator.key)
-            .chain(delta.removals.iter().map(|removal| &removal.key))
-            .any(|key| proof.observes_key(key))
-    });
-    if let Some(invalidation) = delta.output_recall_invalidation {
-        if let Some(existing) = &into.output_recall_invalidation {
-            existing.merge(&invalidation)?;
-        } else {
-            into.output_recall_invalidation = Some(invalidation);
+    if !into.scopes.is_empty() && !delta.scopes.is_empty() {
+        ensure!(
+            delta.scopes.iter().all(|s| into.scopes.contains(s))
+                && into.scopes.iter().all(|s| delta.scopes.contains(s)),
+            "mixed evidence scopes"
+        );
+    }
+    for scope in delta.scopes {
+        if !into.scopes.contains(&scope) {
+            into.scopes.push(scope);
         }
     }
-    for record in delta.records {
+    for (key, rev) in delta.revisions {
         ensure!(
-            !into
-                .removals
-                .iter()
-                .any(|removed| removed.key == record.locator.key),
+            !into.pruned_keys.iter().any(|removed| removed == &key),
             "one evidence transaction both prunes and publishes the same record"
         );
-        if let Some(index) = into
-            .records
-            .iter()
-            .position(|old| old.locator.key == record.locator.key)
-        {
-            let old = &into.records[index];
+        if let Some(index) = into.revisions.iter().position(|(old, _)| old == &key) {
             ensure!(
-                old.locator.scope == record.locator.scope,
-                "mixed evidence scopes"
-            );
-            ensure!(
-                old.locator.revision <= record.locator.revision,
+                into.revisions[index].1 <= rev,
                 "evidence transaction delta moved backwards"
             );
-            if old.locator.revision == record.locator.revision {
-                ensure!(old == &record, "same evidence revision has different facts");
-            }
-            into.records[index] = record;
+            into.revisions[index] = (key, rev);
         } else {
-            into.records.push(record);
+            into.revisions.push((key, rev));
         }
     }
-    for removal in delta.removals {
+    for key in delta.pruned_keys {
         ensure!(
             !into
-                .records
+                .revisions
                 .iter()
-                .any(|record| record.locator.key == removal.key),
+                .any(|(published, _)| published == &key),
             "one evidence transaction both publishes and prunes the same record"
         );
-        into.removals.push(removal);
-    }
-    into.execution.merge(delta.execution)?;
-    into.turn_transcript_keys.extend(delta.turn_transcript_keys);
-    into.message_turn_keys.extend(delta.message_turn_keys);
-    for (id, proof) in delta.replay_source_absences {
-        let source = InputEvidenceKey::new(InputEvidenceFamily::Turn, &proof.source_turn_id);
-        ensure!(
-            into.records
-                .iter()
-                .any(|record| { record.locator.key.id == id && proof.matches(record) })
-                && !into
-                    .records
-                    .iter()
-                    .any(|record| record.locator.key == source)
-                && !into.removals.iter().any(|removal| removal.key == source),
-            "merged replay absence differs from final evidence"
-        );
-        into.replay_source_absences.insert(id, proof);
+        if !into.pruned_keys.contains(&key) {
+            into.pruned_keys.push(key);
+        }
     }
     Ok(())
 }

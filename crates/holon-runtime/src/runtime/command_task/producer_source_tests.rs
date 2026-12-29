@@ -144,7 +144,16 @@ async fn original_command_terminal_ignores_completed_legacy_work_sources() -> Re
         assert!(work
             .lookup(&WorkKey::new(WorkFamily::Work, WORK_ID))?
             .is_some());
-        let inputs = root.input_evidence.as_ref().unwrap().capture()?;
+        assert!(root.scheduler_observer.is_some());
+        let mutation = runtime.begin_mutation().await?;
+        let inputs = mutation.capture_scoped_input_roots_read(
+            "test.command_task.producer_source",
+            Default::default(),
+            Default::default(),
+            true,
+            None,
+            None,
+        )?;
         assert!(!inputs.execution.sources.contains_key(SOURCE_ID));
     }
     Ok(())

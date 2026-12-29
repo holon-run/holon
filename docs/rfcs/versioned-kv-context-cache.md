@@ -43,16 +43,18 @@ caching for `InputEvidence`:
   inside `InputEvidence` read preparation (`crates/holon-runtime/src/runtime_db/evidence_cache.rs`
   and `input_evidence_snapshot.rs`) with 64-shard concurrent LRU eviction and
   pre-`BEGIN` `read_gen` anti-resurrection fencing.
-- **Conditionally Approved — Phase 2 (`#6049`, 7-Stage Convergence to Single-Layer `InputEvidence` Reads)**:
-  Retire closed-world `AgentSnapshot.input_evidence` (`ResidentInputEvidence`)
+- **Delivered — Phase 2 (`#6049`, 7-Stage Convergence to Single-Layer `InputEvidence` Reads)**:
+  Retired closed-world `AgentSnapshot.input_evidence` (`ResidentInputEvidence`)
   through a gated **7-stage whole-request rollout** onto one short `DEFERRED`
   SQLite selector cut on the isolated `preparation` reader pool +
   incarnation-scoped `CachedScopedEvidenceReader` backed by
   `VersionedEvidenceCache`.
-  - **Strict domain decoupling**: Phase 2 retires **only**
-    `AgentSnapshot.input_evidence` (`ResidentInputEvidence`); `work`, `tasks`,
-    `scheduling`, and `episodes` remain resident on `AgentSnapshot` and are not
-    coupled into this rollout.
+  - **Strict domain decoupling**: Phase 2 retired **only**
+    `AgentSnapshot.input_evidence` (`ResidentInputEvidence`), replacing it on
+    `AgentSnapshot` with lightweight `SchedulerObserverFacts` (`<= 17`
+    `BriefRecord`s + canonical `WorkItemExecutionRecord` states for zero-SQL
+    loaded observer projections); `work`, `tasks`, `scheduling`, and `episodes`
+    remain resident on `AgentSnapshot` and are not coupled into this rollout.
   - **Strict DDL isolation**: Any covering-index migration (Stage 2B,
     `tool_executions` header covering index) is strictly isolated in a
     standalone migration PR and never bundled with reader code or capacity
@@ -70,12 +72,12 @@ caching for `InputEvidence`:
   ([Agent Runtime State and Context Snapshots](./agent-runtime-state-and-context-snapshots.md),
   [Turn-Local Context Compaction](./turn-local-context-compaction.md)):
   `ContextSnapshot -> BuiltContext -> ProviderInput` remains pure and
-  idempotent over an immutable `ContextSnapshot`. Across Phase 2 (`#6049`),
+  idempotent over an immutable `ContextSnapshot`. Following Phase 2 (`#6049`),
   current control facts (`AgentState`, `work`, `tasks`, `scheduling`,
-  `episodes`) remain resident on `AgentSnapshot` while historical
-  `InputEvidence` transitions from per-agent closed-world `ResidentInputEvidence`
-  maps to a single short `DEFERRED` read cut + `CachedScopedEvidenceReader`
-  fenced against `PublicationToken` and cross-domain publication revisions.
+  `episodes`, and lightweight `SchedulerObserverFacts`) remain resident on
+  `AgentSnapshot` while historical `InputEvidence` is acquired via a single
+  short `DEFERRED` read cut + `CachedScopedEvidenceReader` fenced against
+  `PublicationToken` and cross-domain publication revisions.
 - **Non-activating cold reads & scoped cancellation**
   ([Runtime Host Activation Admission And Read Projections](./runtime-host-activation-admission-and-read-projections.md),
   [Scoped Runtime DB Reads](./scoped-runtime-db-reads.md)):
@@ -157,7 +159,7 @@ by `RuntimeDb`:
    certainty.
 4. **Cold restart rebuildability**: Process restart or reopening `RuntimeDb`
    starts with an empty `VersionedEvidenceCache` and reconstructs identical
-   `ResidentInputEvidence` snapshots from SQLite.
+   `CapturedInputEvidence` / `ContextSnapshot` read cuts purely from SQLite.
 
 ### 2. Deletion, Retention, Generation Tombstones & `Arc` Lifecycle
 
@@ -428,7 +430,7 @@ short `DEFERRED` SQLite transaction + `CachedScopedEvidenceReader`
 | **2. Scheduler Anchor Selection & Queue Claim Preflight** | `runtime/scheduler_executor.rs`<br>`runtime/input_consumption/read.rs`<br>`runtime/waiting.rs`<br>`runtime/task_result_routing.rs` | Queue candidate message headers/bodies (`<= 64` scanned, `<= 8` / `24 KiB` admitted), `TaskResultReplayProjection` source checks, live protocol roots (`open_attempt_ids`, `nonterminal_work_item_ids`) | Narrow short `DEFERRED` cut fetching only candidate `message_id IN (...)` headers/bodies via `CachedScopedEvidenceReader` + indexed live protocol keys (zero historical Turn/Transcript window loading). Write transaction re-verifies candidate, priority, queue status, binding, and mutual exclusion; already-claimed inputs settle idempotently without re-dispatch (`#5947`). |
 | **3. Provider Fault Recovery & Interrupted Replay Lineage** | `runtime/provider_recovery.rs`<br>`runtime_db/input_evidence_provider_replay.rs`<br>`runtime_db/input_evidence_attempt_turn.rs` | Bounded (`<= 64`) recovery/replay ancestor walk and absence/branch-stop proofs when an input carries `continuity_sources` or `Turn.replay` | Demand-driven ancestor walk inside the same `DEFERRED` transaction via `CachedScopedEvidenceReader`, preserving `RecoverySourceAbsence` / `RecoveryBranchStop` and `ReplaySourceAbsence` invariants; bootstrap constructor continues eagerly validating mandatory roots for `#4976` single-agent isolation. |
 | **4. Task Output Verification & Incremental `birth_after` Reads** | `runtime/task_output.rs`<br>`runtime/task_queries.rs`<br>`runtime/run_once_reads.rs`<br>`host/event_read.rs` | `EvidenceLocator (revision, content_digest)` tamper/prune check for `ToolExecution`; `InputQuerySelection { birth_after }` pagination | Scoped `(agent_id, identity_incarnation, evidence_id)` header + prune-tombstone point check; `birth_after` continues using durable `input_evidence_birth_seq` (`BIRTH_ROWS` index). |
-| **5. Post-Commit Resident Graph Glue** | `runtime_db/transitions/prepared_input.rs`<br>`runtime/resident_input_evidence.rs`<br>`runtime_db/input_native_birth.rs` | Building `CommittedInputEvidenceDelta`, maintaining `verified_mutation_cursor` / `verified_birth_cursor`, and cloning/running `trim_and_validate()` on every commit | **Retired in Stage 7**. Writers retain canonical SQLite writes, in-writer `ExistingAdmissionInputProof`, monotonic `input_evidence_revision` and `input_evidence_birth_seq` assignment, `audit_events` / `runtime_index_outbox` atomicity, and post-commit `VersionedEvidenceCache` eviction hooks. |
+| **5. Post-Commit Resident Graph Glue** | `runtime_db/transitions/prepared_input.rs`<br>`runtime/resident_input_evidence.rs`<br>`runtime_db/input_native_birth.rs` | Building `CommittedInputEvidenceDelta`, maintaining `verified_mutation_cursor` / `verified_birth_cursor`, and cloning/running `trim_and_validate()` on every commit | **Retired (Stage 7)**. Writers retain canonical SQLite writes, in-writer `ExistingAdmissionInputProof`, monotonic `input_evidence_revision` and `input_evidence_birth_seq` assignment, `audit_events` / `runtime_index_outbox` atomicity, and post-commit `VersionedEvidenceCache` eviction hooks; `AgentSnapshot` updates only lightweight `SchedulerObserverFacts` from committed `BriefRecord`s and `ExecutionProtocolState`. |
 
 ### 2. Publication Token, Cross-Domain Fencing, Post-Read Admissibility & Deletion Serialization
 
@@ -567,13 +569,16 @@ SQLite.
      onto the single-layer `DEFERRED` cut + `CachedScopedEvidenceReader` with
      post-read owner/publication re-check and irrevocable delivery deletion
      serialization.
-8. **Stage 7 — Retire Preparation Barriers & `ResidentInputEvidence` Sync Glue**:
-   - Remove `AgentSnapshot.input_evidence`, `ValidatedRecovery` / `CoverageMiss` /
-     `OwnerChange` / `input_evidence_not_prepared` barriers, and in-memory
+8. **Stage 7 — Retire Preparation Barriers & `ResidentInputEvidence` Sync Glue (Delivered)**:
+   - Removed `AgentSnapshot.input_evidence` (replaced by bounded
+     `SchedulerObserverFacts` for zero-SQL observer projections),
+     `ValidatedRecovery` / `CoverageMiss` / `OwnerChange` /
+     `input_evidence_not_prepared` barriers, and in-memory
      `CommittedInputEvidenceDelta` / `CommittedInputQueryAdvance` /
-     `trim_and_validate` glue (retaining SQLite `input_evidence_revision` and
-     `input_evidence_birth_seq` columns, `ExistingAdmissionInputProof`, and
-     post-commit cache eviction).
+     `ResidentInputEvidence::with_committed` glue (retaining SQLite
+     `input_evidence_revision` and `input_evidence_birth_seq` columns,
+     `ExistingAdmissionInputProof`, `#4976` eager bootstrap constructor
+     validation, and post-commit `VersionedEvidenceCache` eviction).
 
 #### End-to-End Acceptance Budgets & Regression Matrix (Required Before Stage 6/7)
 

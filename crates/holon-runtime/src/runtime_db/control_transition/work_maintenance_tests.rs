@@ -278,13 +278,7 @@ fn control_lost_ack_prepares_current_work_inputs_and_episodes_in_one_view() -> R
     assert!(episodes.belongs_to(&fixture.key.agent_id, fixture.key.identity_incarnation));
     let domains = domains.context("positive recovery has no prepared domains")?;
     assert_eq!(domains.work.scope(), &scope(&fixture));
-    assert_eq!(domains.inputs.scope(), &scope(&fixture));
-    assert!(!domains.inputs.mandatory_roots().contains(
-        &crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-            crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
-            "result:stop-work-task"
-        )
-    ));
+    assert!(domains.scheduler_observer.belongs_to(&scope(&fixture)));
 
     let waits = domains.work.capture(&WorkCaptureRequest {
         mandatory_roots: BTreeSet::from([WorkKey::new(WorkFamily::Wait, "stop-work-wait")]),

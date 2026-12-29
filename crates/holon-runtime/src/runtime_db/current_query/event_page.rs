@@ -63,7 +63,7 @@ pub fn append_qualified_event_for_fixture(
             }
         }
         effects.current_read_writes = Some(current);
-        native.finish_delta_tx(tx, &mut effects.input_evidence_delta)?;
+        native.finish_tx(tx, &effects.input_evidence_delta)?;
         Ok(effects)
     })
 }

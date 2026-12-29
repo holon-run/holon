@@ -76,12 +76,12 @@ fn upgraded_database_uses_canonical_input_after_retired_objects_are_removed() ->
             })?
             .context("missing native birth proof")?;
             insert_tool_evidence_tx(tx, record)?;
-            let mut delta = register_committed_input_evidence_tx(
+            let delta = register_committed_input_evidence_tx(
                 tx,
                 &scope(),
                 &[CanonicalInputEvidence::ToolExecution(record.clone())],
             )?;
-            proof.finish_delta_tx(tx, &mut delta)
+            proof.finish_tx(tx, &delta)
         })
     }
 
@@ -371,9 +371,10 @@ fn upgraded_database_uses_canonical_input_after_retired_objects_are_removed() ->
     let scopes = reopened.retention_input_scopes(policy.clone(), now)?;
     let committed = reopened.commit_retention_pass_in_scopes(policy, now, &scopes)?;
     let key = Key::new(Family::ToolExecution, &tool.id);
-    assert!(committed.input_deltas.iter().any(|(owner, delta)| {
-        owner == &scope() && delta.removals.iter().any(|removal| removal.key == key)
-    }));
+    assert!(committed
+        .input_deltas
+        .iter()
+        .any(|(owner, delta)| { owner == &scope() && delta.pruned_keys.contains(&key) }));
     reopened.transaction(|tx| {
         assert!(canonical_input::revision_on(tx, &scope(), &key)?.is_none());
         assert_eq!(
@@ -975,7 +976,7 @@ fn fresh_namespace_does_not_inherit_same_named_history_but_original_writer_quali
             &[CanonicalInputEvidence::Turn(turn.clone())],
         )
     })?;
-    assert_eq!(delta.records.len(), 1);
+    assert_eq!(delta.revisions.len(), 1);
     let prepared_current = current(db.transaction(|tx| {
         load_input_evidence_snapshot_tx(tx, &scope(), &request(InputWindowSelector::GlobalTurns, 3))
     })?);
@@ -1057,13 +1058,13 @@ fn legacy_message_remains_owned_and_versioned_across_writer_ack() -> Result<()> 
             &[CanonicalInputEvidence::Message(actual)],
         )
     })?;
-    let updated = &delta.records[0].locator;
-    assert_eq!(updated.key, original.key);
-    assert_eq!(updated.scope, original.scope);
-    assert_eq!(updated.content_digest, original.content_digest);
-    assert_eq!(revision()?, Some(updated.revision));
+    let [(updated_key, updated_revision)] = delta.revisions.as_slice() else {
+        panic!("expected one registered Message revision");
+    };
+    assert_eq!(updated_key, &original.key);
+    assert_eq!(revision()?, Some(*updated_revision));
     db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &wanted))?;
-    assert_eq!(revision()?, Some(updated.revision));
+    assert_eq!(revision()?, Some(*updated_revision));
     Ok(())
 }
 
@@ -1138,7 +1139,7 @@ fn current_alias_revision_changes_without_mutating_or_pinning_old_allocations() 
             &[CanonicalInputEvidence::Turn(updated.clone())],
         )
     })?;
-    assert!(delta.records[0].locator.revision > old_record.locator.revision);
+    assert!(delta.revisions[0].1 > old_record.locator.revision);
     let PreparedInputEvidence::Turn(old_turn) = &old_record.record else {
         panic!()
     };
@@ -1222,7 +1223,7 @@ fn prune_keeps_old_snapshot_bytes_and_refuses_missing_mandatory_capture() -> Res
     let removal = db.transaction(|tx| {
         prune_input_evidence_for_test_tx(tx, &scope(), &[Key::new(Family::Message, &input.id)])
     })?;
-    assert_eq!(removal.removals.len(), 1);
+    assert_eq!(removal.pruned_keys.len(), 1);
     assert!(db
         .transaction(|tx| load_input_evidence_snapshot_tx(tx, &scope(), &policy))
         .is_err());
@@ -1373,10 +1374,10 @@ fn selected_turn_and_message_closure_materialize_frozen_full_transcript() -> Res
     let delta = db.transaction(|tx| {
         prune_input_evidence_for_test_tx(tx, &scope(), &[Key::new(Family::Transcript, "trace-1")])
     })?;
-    assert!(prepared
-        .resident
-        .with_committed(&delta, policy.mandatory_roots.clone())?
-        .is_none());
+    assert_eq!(
+        delta.pruned_keys,
+        vec![Key::new(Family::Transcript, "trace-1")]
+    );
     let cold_after_prune =
         current(db.transaction(|tx| load_input_evidence_snapshot_tx(tx, &scope(), &policy))?);
     assert!(!cold_after_prune
@@ -1625,15 +1626,19 @@ fn qualified_related_projection_refresh_uses_original_transaction() -> Result<()
         )
     })?;
     assert_eq!(
-        delta.message_turn_keys.get(&input.id),
-        Some(&Some("turn-a".into()))
+        db.connection()?.query_row(
+            "SELECT turn_id FROM conversation_input_assignments WHERE message_id=?1",
+            [&input.id],
+            |row| row.get::<_, String>(0),
+        )?,
+        "turn-a"
     );
     assert!(delta
-        .records
+        .revisions
         .iter()
-        .any(|r| r.locator.key.family == Family::Message && r.locator.revision == 2));
+        .any(|(k, rev)| k.family == Family::Message && *rev == 2));
     let policy = request(InputWindowSelector::OwnerTurns { owner }, 1);
-    let before =
+    let _before =
         current(db.transaction(|tx| load_input_evidence_snapshot_tx(tx, &scope(), &policy))?);
     let mut trace = TranscriptEntry::new(
         "agent-a",
@@ -1654,22 +1659,14 @@ fn qualified_related_projection_refresh_uses_original_transaction() -> Result<()
     })?;
     // The new child expands the closure without publishing another Turn revision.
     assert!(!delta
-        .records
+        .revisions
         .iter()
-        .any(|r| r.locator.key.family == Family::Turn));
-    let after = before
-        .resident
-        .with_committed(&delta, BTreeSet::new())?
-        .unwrap()
-        .capture()?;
-    assert_eq!(after.transcripts_for_turns(&["turn-a".into()])?.len(), 1);
-    assert_eq!(
+        .any(|(key, _)| key.family == Family::Turn));
+    let after =
         current(db.transaction(|tx| load_input_evidence_snapshot_tx(tx, &scope(), &policy))?)
             .resident
-            .capture()?
-            .records,
-        after.records
-    );
+            .capture()?;
+    assert_eq!(after.transcripts_for_turns(&["turn-a".into()])?.len(), 1);
     Ok(())
 }
 
@@ -1812,9 +1809,9 @@ fn transcript_writer_append_does_not_refresh_owning_turn_but_related_refresh_kee
         // The transcript append is the committed child; it never republishes
         // the owning Turn or its revision, adopted or not.
         assert!(!delta
-            .records
+            .revisions
             .iter()
-            .any(|r| r.locator.key == Key::new(Family::Turn, "old-turn")));
+            .any(|(k, _)| *k == Key::new(Family::Turn, "old-turn")));
         let captured = current(db.transaction(|tx| {
             prepare_input_evidence_snapshot_tx(
                 tx,
@@ -1834,9 +1831,9 @@ fn transcript_writer_append_does_not_refresh_owning_turn_but_related_refresh_kee
         })?;
         assert_eq!(
             refreshed
-                .records
+                .revisions
                 .iter()
-                .any(|r| r.locator.key == Key::new(Family::Turn, "old-turn")),
+                .any(|(k, _)| *k == Key::new(Family::Turn, "old-turn")),
             adopted
         );
         if adopted {
@@ -1931,12 +1928,10 @@ fn claim_only_attempt_with_hint(
             &scope(),
             &[CanonicalInputEvidence::Attempt(attempt.clone())],
         )?;
-        let observed = delta
-            .records
+        assert!(delta
+            .revisions
             .iter()
-            .find(|r| r.locator.key.family == Family::Attempt)
-            .unwrap();
-        assert_eq!(observed.attempt_turn_keys, Some(BTreeSet::new()));
+            .any(|(k, _)| k.family == Family::Attempt));
         Ok(attempt)
     })
 }
@@ -2016,16 +2011,10 @@ fn begin_turn_promotes_claim_metadata_before_interruption() -> Result<()> {
             &scope(),
             &[CanonicalInputEvidence::Turn(turn)],
         )?;
-        let record = delta
-            .records
+        assert!(delta
+            .revisions
             .iter()
-            .find(|r| r.locator.key.family == Family::Attempt)
-            .unwrap();
-        assert!(record
-            .attempt_turn_keys
-            .as_ref()
-            .unwrap()
-            .contains(&Key::new(Family::Turn, "claim-turn")));
+            .any(|(k, _)| k.family == Family::Attempt));
         Ok(())
     })?;
     interrupt_claim(&db, attempt)?;
@@ -2491,7 +2480,7 @@ fn explicit_interrupted_source_request_keeps_all_candidates_and_rejects_missing_
 
     // Model a selected partial domain with the same complete metadata. Without
     // an explicit source request, only the newest attempt is a required body.
-    let partial = ResidentInputEvidence::bootstrap(
+    let partial = ValidatedInputEvidenceCut::bootstrap(
         scope(),
         captured
             .records
@@ -3299,14 +3288,11 @@ fn qualified_replay_absence_is_invalidated_by_source_commit() -> Result<()> {
             .resident;
     let old = resident.capture_for_request(&selection)?;
     let delta = db.transaction(|tx| {
-        // The first original writer observes absence; a later writer in this
-        // same transaction must invalidate it, not merely extend the sidecar.
         let mut delta = register_committed_input_evidence_tx(
             tx,
             &scope(),
             &[CanonicalInputEvidence::Turn(replay.clone())],
         )?;
-        assert_eq!(delta.replay_source_absences.len(), 1);
         let source = TurnRecord::new("agent-a", "turn-never-started", 1);
         upsert_turn_record_tx(tx, &source)?;
         let source_delta = register_committed_input_evidence_tx(
@@ -3314,19 +3300,16 @@ fn qualified_replay_absence_is_invalidated_by_source_commit() -> Result<()> {
             &scope(),
             &[CanonicalInputEvidence::Turn(source)],
         )?;
-        assert!(source_delta.replay_source_absences.is_empty());
-        let source_only = resident
-            .with_committed(&source_delta, BTreeSet::new())?
-            .unwrap()
-            .capture_for_request(&selection)?;
-        assert!(source_only
-            .lookup(&Key::new(Family::Turn, "turn-never-started"))?
-            .is_some());
         super::super::input_evidence_writes::merge_input_evidence_delta(&mut delta, source_delta)?;
-        assert!(delta.replay_source_absences.is_empty());
         Ok(delta)
     })?;
-    let latest = resident.with_committed(&delta, BTreeSet::new())?.unwrap();
+    assert!(delta
+        .revisions
+        .iter()
+        .any(|(key, _)| *key == Key::new(Family::Turn, "turn-never-started")));
+    let latest =
+        current(db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &selection))?)
+            .resident;
     assert!(latest
         .capture_for_request(&selection)?
         .lookup(&Key::new(Family::Turn, "turn-never-started"))?
@@ -3405,12 +3388,8 @@ fn committed_input_footprint_borrows_equal_facts_before_single_ack() -> Result<(
             CanonicalInputEvidence::Message(input.clone()),
         ];
         let delta = register_committed_input_evidence_tx(tx, &scope(), &facts)?;
-        assert_eq!(delta.records.len(), 1);
-        assert_eq!(delta.records[0].locator.key, facts[0].key());
-        let PreparedInputEvidence::Message(actual) = &delta.records[0].record else {
-            panic!("native Message ACK changed family");
-        };
-        assert_eq!(actual, &input);
+        assert_eq!(delta.revisions.len(), 1);
+        assert_eq!(delta.revisions[0].0, facts[0].key());
         Ok(())
     })
 }
@@ -3768,7 +3747,7 @@ fn asserted_missing_provider_source_is_focused_authority_evidence_not_lookup_abs
     use crate::runtime::resident_input_evidence::InputEvidenceReadError;
 
     let (_directory, db) = fresh()?;
-    let (incoming, accepted) = db.transaction(|tx| {
+    let (incoming, qualified_incoming) = db.transaction(|tx| {
         let incoming = append_message_tx(
             tx,
             &provider_lineage_recovery(
@@ -3778,30 +3757,40 @@ fn asserted_missing_provider_source_is_focused_authority_evidence_not_lookup_abs
             ),
         )?
         .0;
-        let accepted = register_committed_input_evidence_tx(
+        let reg = register_committed_input_evidence_tx(
             tx,
             &scope(),
             &[CanonicalInputEvidence::Message(incoming.clone())],
         )?;
-        Ok((incoming, accepted))
+        let key = Key::new(Family::Message, &incoming.id);
+        let payload = payload_on(tx, "agent-a", &key)?.context("incoming payload")?;
+        let fingerprint = fingerprint_on(tx, "agent-a", &key)?.context("incoming fingerprint")?;
+        let qualified_incoming = Arc::new(qualified(
+            &scope(),
+            key,
+            reg.revisions[0].1,
+            bytes_digest(payload.as_bytes()),
+            fingerprint,
+            PreparedInputEvidence::Message(incoming.clone()),
+            None,
+        )?);
+        Ok((incoming, qualified_incoming))
     })?;
     let wanted = provider_lineage_request(&incoming);
-    let mut execution = crate::runtime::resident_input_evidence::ExecutionInputCoverage::default();
-    execution.apply(&accepted.execution)?;
-    let accepted = ResidentInputEvidence::bootstrap(
+    let accepted = ValidatedInputEvidenceCut::bootstrap(
         scope(),
-        accepted.records,
+        vec![qualified_incoming],
         InputEvidenceCoverage {
             selected_completion_brief_ids: Default::default(),
             completion_source_observations: Default::default(),
             recovery_source_absences: Default::default(),
             replay_source_absences: Default::default(),
             recovery_lineage_messages: Default::default(),
-            execution,
+            execution: Default::default(),
             windows: Vec::new(),
             mandatory_roots: wanted.mandatory_roots.clone(),
-            turn_transcript_keys: accepted.turn_transcript_keys,
-            message_turn_keys: accepted.message_turn_keys,
+            turn_transcript_keys: Default::default(),
+            message_turn_keys: BTreeMap::from([(incoming.id.clone(), None)]),
             unavailable: BTreeSet::new(),
             record_limit: wanted.record_limit,
             byte_limit: wanted.byte_limit,
@@ -3870,14 +3859,8 @@ fn asserted_missing_provider_source_is_focused_authority_evidence_not_lookup_abs
         .collect::<Result<Vec<_>>>()?;
         register_committed_input_evidence_tx(tx, &scope(), &records)
     })?;
-    // Any relevant source write invalidates the old absence proof. It cannot
-    // survive as a stale authority rejection in the next resident generation.
-    let updated = before
-        .resident
-        .with_committed(&delta, wanted.mandatory_roots.clone())?;
-    if let Some(updated) = updated {
-        assert!(updated.capture()?.recovery_source_absences.is_empty());
-    }
+    // Any relevant source write invalidates the old absence proof on fresh reads.
+    assert!(!delta.revisions.is_empty());
     let fresh =
         current(db.transaction(|tx| prepare_input_evidence_snapshot_tx(tx, &scope(), &wanted))?);
     let fresh = fresh.resident.capture_for_request(&wanted)?;

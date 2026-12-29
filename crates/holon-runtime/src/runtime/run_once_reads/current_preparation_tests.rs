@@ -20,7 +20,7 @@ async fn explicit_run_once_current_preparation_keeps_pure_reads_and_live_selecti
     reservation.committed_prepared_with_scheduling_domains(
         root.state.clone(),
         root.episodes.clone(),
-        root.input_evidence.clone(),
+        root.scheduler_observer.clone(),
         root.work.clone(),
         root.tasks.clone(),
         root.scheduling.clone(),

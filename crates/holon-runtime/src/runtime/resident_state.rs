@@ -5,11 +5,157 @@ use std::{collections::BTreeMap, sync::Arc};
 use anyhow::{ensure, Result};
 
 use super::mutation_owner::PublicationToken;
-use super::resident_input_evidence::{CapturedInputEvidence, ResidentInputEvidence};
+use super::resident_input_evidence::{InputEvidenceFamily, InputEvidenceKey, InputEvidenceScope};
 use super::resident_scheduling::{CapturedScheduling, ResidentSchedulingDomain};
 use super::resident_task::{CapturedTasks, ResidentTaskDomain};
 use super::resident_work::{CapturedWork, ResidentWorkDomain};
-use crate::types::{AgentIdentityRecord, AgentState, ContextEpisodeRecord};
+use crate::domain::execution_protocol::{ExecutionProtocolState, WorkItemExecutionRecord};
+use crate::types::{AgentIdentityRecord, AgentState, BriefRecord, ContextEpisodeRecord};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum SchedulerObserverReadError {
+    #[error("scheduler observer facts require publication")]
+    Unpublished,
+}
+
+/// Lightweight in-memory observer facts retained on [`AgentSnapshot`] after
+/// retiring closed-world `ResidentInputEvidence` (`#6049`, Stage 7):
+/// - chronological (oldest-to-newest) top `<= SCHEDULER_BRIEF_LIMIT` (64)
+///   qualified `BriefRecord`s for `latest_success` and child observability (16);
+/// - canonical `WorkItemExecutionRecord` states (`Some` when
+///   `execution_protocol_partitions` is initialized for `scope.agent_id`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SchedulerObserverFacts {
+    pub scope: InputEvidenceScope,
+    pub recent_briefs: Vec<Arc<BriefRecord>>,
+    pub execution_work_items: Option<BTreeMap<String, WorkItemExecutionRecord>>,
+}
+
+impl SchedulerObserverFacts {
+    pub(crate) fn new(
+        scope: InputEvidenceScope,
+        recent_briefs: Vec<Arc<BriefRecord>>,
+        execution_work_items: Option<BTreeMap<String, WorkItemExecutionRecord>>,
+    ) -> Self {
+        let mut by_id = BTreeMap::<String, Arc<BriefRecord>>::new();
+        for brief in recent_briefs {
+            by_id.insert(brief.id.clone(), brief);
+        }
+        let mut sorted: Vec<Arc<BriefRecord>> = by_id.into_values().collect();
+        sorted.sort_by(|left, right| {
+            holon_storage::codec::timestamp(left.created_at)
+                .cmp(&holon_storage::codec::timestamp(right.created_at))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        let limit = super::scheduler::SCHEDULER_BRIEF_LIMIT;
+        if sorted.len() > limit {
+            let drop_count = sorted.len() - limit;
+            sorted.drain(..drop_count);
+        }
+        Self {
+            scope,
+            recent_briefs: sorted,
+            execution_work_items,
+        }
+    }
+
+    pub(crate) fn empty(scope: InputEvidenceScope) -> Self {
+        Self {
+            scope,
+            recent_briefs: Vec::new(),
+            execution_work_items: None,
+        }
+    }
+
+    pub(crate) fn belongs_to(&self, scope: &InputEvidenceScope) -> bool {
+        &self.scope == scope
+    }
+
+    pub(crate) fn with_committed(
+        &self,
+        scope: &InputEvidenceScope,
+        briefs: &[BriefRecord],
+        execution_protocol: Option<&ExecutionProtocolState>,
+        pruned_keys: &[InputEvidenceKey],
+    ) -> Result<Option<Self>> {
+        ensure!(
+            self.belongs_to(scope),
+            "scheduler observer facts belong to a different scope"
+        );
+        for brief in briefs {
+            ensure!(
+                brief.agent_id == scope.agent_id,
+                "committed Brief crossed agent scope"
+            );
+        }
+        if let Some(protocol) = execution_protocol {
+            ensure!(
+                protocol.agent_id == scope.agent_id,
+                "committed ExecutionProtocolState crossed agent scope"
+            );
+        }
+        let pruned_brief_ids: std::collections::BTreeSet<&str> = pruned_keys
+            .iter()
+            .filter(|key| key.family == InputEvidenceFamily::Brief)
+            .map(|key| key.id.as_str())
+            .collect();
+        let had_full_window = self.recent_briefs.len() >= super::scheduler::SCHEDULER_BRIEF_LIMIT;
+        if had_full_window
+            && self
+                .recent_briefs
+                .iter()
+                .any(|brief| pruned_brief_ids.contains(brief.id.as_str()))
+        {
+            // A full top-17 window lost a member; mark unpublished so the next
+            // observer/scheduler preparation refills the exact top-17 tail.
+            return Ok(None);
+        }
+        if briefs.is_empty() && execution_protocol.is_none() && pruned_brief_ids.is_empty() {
+            return Ok(Some(self.clone()));
+        }
+        let mut merged: Vec<Arc<BriefRecord>> = self
+            .recent_briefs
+            .iter()
+            .filter(|brief| !pruned_brief_ids.contains(brief.id.as_str()))
+            .cloned()
+            .collect();
+        for brief in briefs {
+            if !pruned_brief_ids.contains(brief.id.as_str()) {
+                merged.push(Arc::new(brief.clone()));
+            }
+        }
+        let execution_work_items = match execution_protocol {
+            Some(protocol) => Some(protocol.work_items.clone()),
+            None => self.execution_work_items.clone(),
+        };
+        Ok(Some(Self::new(scope.clone(), merged, execution_work_items)))
+    }
+
+    pub(crate) fn latest_success_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.recent_briefs
+            .iter()
+            .filter(|brief| brief.kind.is_success())
+            .map(|brief| brief.created_at)
+            .max()
+    }
+
+    pub(crate) fn observability_briefs(&self) -> Vec<Arc<BriefRecord>> {
+        let keep = 16usize;
+        let start = self.recent_briefs.len().saturating_sub(keep);
+        self.recent_briefs[start..].to_vec()
+    }
+
+    pub(crate) fn execution_snapshot(&self) -> Option<ExecutionProtocolState> {
+        self.execution_work_items
+            .as_ref()
+            .map(|work_items| ExecutionProtocolState {
+                agent_id: self.scope.agent_id.clone(),
+                attempts: BTreeMap::new(),
+                work_items: work_items.clone(),
+                outcomes: BTreeMap::new(),
+            })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AgentSnapshot {
@@ -20,7 +166,7 @@ pub struct AgentSnapshot {
     pub(crate) scheduler_events: Option<crate::runtime_db::current_query::SchedulerEventFacts>,
     // None is an unprepared domain, never a ready empty collection.
     pub(crate) episodes: Option<Arc<ResidentEpisodes>>,
-    pub(crate) input_evidence: Option<Arc<ResidentInputEvidence>>,
+    pub(crate) scheduler_observer: Option<Arc<SchedulerObserverFacts>>,
     pub(crate) work: Option<Arc<ResidentWorkDomain>>,
     pub(crate) tasks: Option<Arc<ResidentTaskDomain>>,
     pub(crate) scheduling: Option<Arc<ResidentSchedulingDomain>>,
@@ -37,7 +183,6 @@ pub(crate) struct CapturedAgentContext {
     pub identity: Option<Arc<AgentIdentityRecord>>,
     pub episode_candidate_limit: usize,
     pub episodes: Vec<Arc<ContextEpisodeRecord>>,
-    pub input_evidence: Option<CapturedInputEvidence>,
     pub work: Option<CapturedWork>,
     pub tasks: Option<CapturedTasks>,
     pub scheduling: Option<CapturedScheduling>,
@@ -56,7 +201,6 @@ impl AgentSnapshot {
             identity: self.identity.clone(),
             episode_candidate_limit: episode_limit,
             episodes,
-            input_evidence: None,
             work: None,
             tasks: None,
             scheduling: None,
