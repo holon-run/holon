@@ -11,7 +11,10 @@ use holon_config::{OAuthCredentialState, OAuthTokenAuthMethod as AuthMethod};
 use reqwest::{Client, Response, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
 
 const MAX_RESPONSE: usize = 128 * 1024;
 const CLIENT_NAME: &str = "Holon";
@@ -73,6 +76,8 @@ struct ServerMetadata {
     device_authorization_endpoint: Option<String>,
     code_challenge_methods_supported: Option<Vec<String>>,
     token_endpoint_auth_methods_supported: Option<Vec<String>>,
+    response_types_supported: Option<Vec<String>>,
+    grant_types_supported: Option<Vec<String>>,
     scopes_supported: Option<Vec<String>>,
     #[serde(default)]
     authorization_response_iss_parameter_supported: bool,
@@ -80,6 +85,8 @@ struct ServerMetadata {
 
 pub struct OAuthProvider {
     pub issuer: Option<String>,
+    /// Issuer verified against a fetched authorization server metadata document.
+    pub verified_issuer: Option<String>,
     pub resource: Url,
     pub authorize: Option<Url>,
     pub token: Url,
@@ -87,6 +94,8 @@ pub struct OAuthProvider {
     pub device: Option<Url>,
     pub require_issuer: bool,
     pub scopes_supported: Option<Vec<String>>,
+    pub response_types_supported: Option<Vec<String>>,
+    pub grant_types_supported: Option<Vec<String>>,
     auth_methods: Option<Vec<String>>,
 }
 
@@ -189,6 +198,256 @@ pub fn validate_registration_redirect_uri(value: &str) -> Result<Url> {
         bail!("OAuth registration redirect URI must not include a query");
     }
     Ok(redirect)
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let is_cgnat = a == 100 && (b & 0b1100_0000) == 64;
+    let is_ietf_protocol = a == 192 && b == 0 && c == 0;
+    let is_benchmarking = a == 198 && (b == 18 || b == 19);
+    let is_reserved = a >= 240;
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || a == 0
+        || is_cgnat
+        || is_ietf_protocol
+        || is_benchmarking
+        || is_reserved)
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(mapped);
+    }
+    let seg0 = ip.segments()[0];
+    let seg1 = ip.segments()[1];
+    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    let is_site_local = (seg0 & 0xffc0) == 0xfec0;
+    let is_documentation = seg0 == 0x2001 && seg1 == 0x0db8;
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_ula
+        || is_link_local
+        || is_site_local
+        || is_documentation)
+}
+
+/// Returns `true` only for globally routable public IP addresses.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+/// Strict public-HTTPS validator for package-declared OAuth fallback endpoints
+/// and issuers: rejects non-HTTPS schemes, userinfo, query, fragment,
+/// whitespace/control characters, local/internal hostnames, and non-public IPs.
+pub fn validate_public_https_oauth_url(value: &str, label: &'static str) -> Result<Url> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
+        bail!("invalid {label} URL");
+    }
+    let url = Url::parse(value).map_err(|_| anyhow!("invalid {label} URL"))?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("{label} must use public HTTPS without userinfo, query, or fragment");
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            if !is_public_ipv4(ip) {
+                bail!("{label} must not target loopback, private, or non-public IP addresses");
+            }
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            if !is_public_ipv6(ip) {
+                bail!("{label} must not target loopback, private, or non-public IP addresses");
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            if normalized.is_empty()
+                || !normalized.contains('.')
+                || normalized == "localhost"
+                || normalized.ends_with(".localhost")
+                || normalized.ends_with(".local")
+                || normalized.ends_with(".internal")
+            {
+                bail!("{label} must target a public HTTPS domain");
+            }
+        }
+        None => bail!("invalid {label} URL"),
+    }
+    Ok(url)
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+mod test_support {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Mutex, OnceLock};
+
+    fn loopback_allowlist() -> &'static Mutex<HashSet<String>> {
+        static ALLOWLIST: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        ALLOWLIST.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    fn dns_overrides() -> &'static Mutex<HashMap<String, Vec<IpAddr>>> {
+        static OVERRIDES: OnceLock<Mutex<HashMap<String, Vec<IpAddr>>>> = OnceLock::new();
+        OVERRIDES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Scoped RAII guard allowing exact loopback HTTP URLs to be used as
+    /// package-declared `auth.deviceCode` fixtures in tests without weakening
+    /// production public-HTTPS enforcement.
+    pub struct TestLoopbackDeviceCodeGuard {
+        urls: Vec<String>,
+    }
+
+    impl TestLoopbackDeviceCodeGuard {
+        pub fn allow(urls: impl IntoIterator<Item = String>) -> Self {
+            let urls: Vec<String> = urls.into_iter().collect();
+            let mut guard = loopback_allowlist().lock().expect("loopback allowlist");
+            for url in &urls {
+                guard.insert(url.clone());
+            }
+            Self { urls }
+        }
+    }
+
+    impl Drop for TestLoopbackDeviceCodeGuard {
+        fn drop(&mut self) {
+            let mut guard = loopback_allowlist().lock().expect("loopback allowlist");
+            for url in &self.urls {
+                guard.remove(url);
+            }
+        }
+    }
+
+    /// Scoped RAII guard overriding connect-time DNS resolution for a hostname
+    /// in tests to verify non-public IP rejection.
+    pub struct TestDnsOverrideGuard {
+        host: String,
+    }
+
+    impl TestDnsOverrideGuard {
+        pub fn new(host: impl Into<String>, ips: Vec<IpAddr>) -> Self {
+            let host = host.into().to_ascii_lowercase();
+            dns_overrides()
+                .lock()
+                .expect("dns overrides")
+                .insert(host.clone(), ips);
+            Self { host }
+        }
+    }
+
+    impl Drop for TestDnsOverrideGuard {
+        fn drop(&mut self) {
+            dns_overrides()
+                .lock()
+                .expect("dns overrides")
+                .remove(&self.host);
+        }
+    }
+
+    pub(super) fn is_allowed_test_loopback(value: &str) -> bool {
+        loopback_allowlist()
+            .lock()
+            .expect("loopback allowlist")
+            .contains(value)
+    }
+
+    pub(super) fn lookup_test_dns(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+        dns_overrides()
+            .lock()
+            .expect("dns overrides")
+            .get(&host.to_ascii_lowercase())
+            .map(|ips| ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect())
+    }
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+pub use test_support::{TestDnsOverrideGuard, TestLoopbackDeviceCodeGuard};
+
+/// Validate a package-declared `auth.deviceCode` URL (`issuer` or
+/// `deviceAuthorizationEndpoint`). Always enforces public HTTPS in production.
+pub fn validate_package_device_code_url(value: &str, label: &'static str) -> Result<Url> {
+    #[cfg(any(test, feature = "http-test-support"))]
+    if test_support::is_allowed_test_loopback(value) {
+        let url = validate_url(value, label)?;
+        if url.query().is_some() || url.fragment().is_some() {
+            bail!("{label} must not include a query or fragment");
+        }
+        return Ok(url);
+    }
+    validate_public_https_oauth_url(value, label)
+}
+
+/// Build an outbound HTTP client pinned to validated public IP addresses for
+/// a package-declared fallback `deviceAuthorizationEndpoint`. Rejects non-HTTPS,
+/// userinfo/query/fragment, redirects, and any loopback/private/local DNS answer
+/// before dialing.
+pub async fn public_https_client_for_url(url: &Url) -> Result<Client> {
+    #[cfg(any(test, feature = "http-test-support"))]
+    if test_support::is_allowed_test_loopback(url.as_str()) {
+        return http_client();
+    }
+    let validated = validate_public_https_oauth_url(url.as_str(), "device authorization endpoint")?;
+    let port = validated.port_or_known_default().unwrap_or(443);
+    let mut builder = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    match validated.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            if !is_public_ipv4(ip) {
+                bail!("device authorization endpoint resolved to a non-public IP address");
+            }
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            if !is_public_ipv6(ip) {
+                bail!("device authorization endpoint resolved to a non-public IP address");
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            let resolved: Vec<SocketAddr> = {
+                #[cfg(any(test, feature = "http-test-support"))]
+                let injected = test_support::lookup_test_dns(domain, port);
+                #[cfg(not(any(test, feature = "http-test-support")))]
+                let injected: Option<Vec<SocketAddr>> = None;
+                match injected {
+                    Some(addrs) => addrs,
+                    None => tokio::net::lookup_host((domain, port))
+                        .await
+                        .map_err(|_| {
+                            anyhow!("could not resolve device authorization endpoint host")
+                        })?
+                        .collect(),
+                }
+            };
+            if resolved.is_empty() {
+                bail!("device authorization endpoint host resolved to no addresses");
+            }
+            if resolved.iter().any(|addr| !is_public_ip(addr.ip())) {
+                bail!("device authorization endpoint resolved to a loopback, private, or non-public IP address");
+            }
+            builder = builder.resolve_to_addrs(domain, &resolved);
+        }
+        None => bail!("invalid device authorization endpoint URL"),
+    }
+    builder
+        .build()
+        .map_err(|_| anyhow!("could not initialize OAuth HTTP client"))
 }
 
 pub fn parse_scopes(values: &[String]) -> Result<Vec<String>> {
@@ -420,7 +679,7 @@ pub async fn discover(
         (None, None)
     };
     let issuer = options.issuer.as_ref().or(advertised_issuer.as_ref());
-    let server = if let Some(issuer) = &issuer {
+    let (server, verified_issuer) = if let Some(issuer) = &issuer {
         let issuer_url = issuer_url(issuer)?;
         let mut metadata: Option<ServerMetadata> = None;
         for (name, suffix) in [
@@ -435,14 +694,17 @@ pub async fn discover(
                 break;
             }
         }
-        if let Some(metadata) = &metadata {
+        if let Some(metadata) = metadata {
             if metadata.issuer != issuer.as_str() {
                 bail!("OAuth authorization server metadata issuer does not match discovery");
             }
+            let verified = metadata.issuer.clone();
+            (metadata, Some(verified))
+        } else {
+            (ServerMetadata::default(), None)
         }
-        metadata.unwrap_or_default()
     } else {
-        ServerMetadata::default()
+        (ServerMetadata::default(), None)
     };
     if flow == OAuthFlow::AuthorizationCode
         && server
@@ -469,6 +731,7 @@ pub async fn discover(
     Ok(OAuthProvider {
         require_issuer: server.authorization_response_iss_parameter_supported,
         issuer: issuer.cloned(),
+        verified_issuer,
         resource,
         authorize: endpoint(
             &options.authorization_endpoint,
@@ -494,6 +757,8 @@ pub async fn discover(
             "device authorization endpoint",
         )?,
         scopes_supported,
+        response_types_supported: server.response_types_supported,
+        grant_types_supported: server.grant_types_supported,
         auth_methods: server.token_endpoint_auth_methods_supported,
     })
 }
@@ -501,6 +766,20 @@ pub async fn discover(
 impl OAuthProvider {
     pub fn supports_device_code(&self) -> bool {
         self.device.is_some()
+    }
+
+    pub fn supports_response_type(&self, response_type: &str) -> bool {
+        self.response_types_supported
+            .as_ref()
+            .is_some_and(|types| types.iter().any(|item| item == response_type))
+    }
+
+    pub fn metadata_excludes_device_code(&self) -> bool {
+        self.grant_types_supported.as_ref().is_some_and(|grants| {
+            !grants
+                .iter()
+                .any(|grant| grant == "urn:ietf:params:oauth:grant-type:device_code")
+        })
     }
 
     /// `redirect` is registration metadata only: the flow's callback for
@@ -555,11 +834,23 @@ impl OAuthProvider {
         if method == AuthMethod::None && !supports("none") {
             bail!("OAuth authorization server does not advertise public clients; supply --client-id and client secret");
         }
+        if flow == OAuthFlow::DeviceCode {
+            if let Some(uri) = redirect {
+                validate_registration_redirect_uri(uri.as_str())?;
+            }
+        }
+        let response_types = match flow {
+            OAuthFlow::AuthorizationCode => vec!["code"],
+            OAuthFlow::DeviceCode if redirect.is_some() && self.supports_response_type("code") => {
+                vec!["code"]
+            }
+            OAuthFlow::DeviceCode | OAuthFlow::ClientCredentials => vec![],
+        };
         let mut request = json!({
             "client_name": CLIENT_NAME,
             "grant_types": if flow == OAuthFlow::ClientCredentials { vec![grant] } else { vec![grant, "refresh_token"] },
             "token_endpoint_auth_method": method,
-            "response_types": if flow == OAuthFlow::AuthorizationCode { vec!["code"] } else { vec![] },
+            "response_types": response_types,
         });
         if let Some(redirect) = redirect {
             request["redirect_uris"] = json!([redirect.as_str()]);
@@ -719,3 +1010,6 @@ pub fn build_token_state(
             .map(|seconds| Utc::now().timestamp().saturating_add(seconds)),
     })
 }
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod tests;

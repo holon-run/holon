@@ -2515,11 +2515,66 @@ pub enum InstallOutcome {
     AlreadyPresent,
 }
 
+/// Optional OAuth 2.0 Device Code fallback metadata declared by an official
+/// Remote MCP (`mcp` + `streamable_http`) `auth: oauth` manifest.
+///
+/// Verified against `connector.yaml`'s SHA-256 lock on every package load and
+/// never persisted in `index.json` so older clients remain compatible.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemoteMcpOAuthDeviceCodeConfig {
+    pub issuer: String,
+    pub device_authorization_endpoint: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+enum RemoteMcpManifestAuth {
+    None {},
+    Bearer {},
+    OAuth {
+        #[serde(default, rename = "deviceCode")]
+        device_code: Option<RemoteMcpOAuthDeviceCodeConfig>,
+    },
+}
+
+impl RemoteMcpManifestAuth {
+    fn as_simple_auth(&self) -> HttpConnectorAuth {
+        match self {
+            Self::None {} => HttpConnectorAuth::None {},
+            Self::Bearer {} => HttpConnectorAuth::Bearer {},
+            Self::OAuth { .. } => HttpConnectorAuth::OAuth {},
+        }
+    }
+
+    fn device_code(&self) -> Option<&RemoteMcpOAuthDeviceCodeConfig> {
+        match self {
+            Self::OAuth { device_code } => device_code.as_ref(),
+            Self::None {} | Self::Bearer {} => None,
+        }
+    }
+}
+
+fn validate_remote_mcp_device_code(config: &RemoteMcpOAuthDeviceCodeConfig) -> Result<()> {
+    crate::mcp::oauth::validate_package_device_code_url(
+        &config.issuer,
+        "package auth.deviceCode.issuer",
+    )?;
+    crate::mcp::oauth::validate_package_device_code_url(
+        &config.device_authorization_endpoint,
+        "package auth.deviceCode.deviceAuthorizationEndpoint",
+    )?;
+    Ok(())
+}
+
 /// An installed package verified against its local lock.
 #[derive(Debug, Clone)]
 pub struct VerifiedPackage {
     pub dir: PathBuf,
     pub lock: PackageLock,
+    /// Verified `auth.deviceCode` fallback metadata from `connector.yaml`,
+    /// populated only for official Remote MCP OAuth packages.
+    pub oauth_device_code: Option<RemoteMcpOAuthDeviceCodeConfig>,
 }
 
 impl VerifiedPackage {
@@ -2949,6 +3004,7 @@ pub fn load_package(
         .map_err(mcp_error)?;
     verify_lock_files(&dir, &lock).map_err(|error| mcp_error(error))?;
     let manifest = checked_manifest(&dir, &lock).map_err(mcp_error)?;
+    let mut oauth_device_code = None;
     match manifest {
         CheckedManifest::OpenApi { .. } => {}
         CheckedManifest::McpStdio(spec) => {
@@ -2959,13 +3015,14 @@ pub fn load_package(
             }
             validate_mcp_spec_shape(&spec).map_err(mcp_error)?;
         }
-        CheckedManifest::RemoteMcp(spec) => {
+        CheckedManifest::RemoteMcp { spec, device_code } => {
             if lock.source != ConnectorPackageSource::Official {
                 return Err(mcp_error(
                     "custom packages support OpenAPI 3 definitions only",
                 ));
             }
             validate_remote_mcp_spec_shape(&spec).map_err(mcp_error)?;
+            oauth_device_code = device_code;
         }
         CheckedManifest::Graphql => {
             if lock.source != ConnectorPackageSource::Official {
@@ -2983,11 +3040,16 @@ pub fn load_package(
             let verified = VerifiedPackage {
                 dir: dir.clone(),
                 lock: lock.clone(),
+                oauth_device_code: None,
             };
             read_package_openrpc_document(&verified).map_err(mcp_error)?;
         }
     }
-    Ok(VerifiedPackage { dir, lock })
+    Ok(VerifiedPackage {
+        dir,
+        lock,
+        oauth_device_code,
+    })
 }
 
 /// Re-hash every declared file and require an exact file set.
@@ -3202,7 +3264,10 @@ enum CheckedManifest {
         auth: HttpConnectorAuth,
     },
     McpStdio(McpPackageSpec),
-    RemoteMcp(RemoteMcpPackageSpec),
+    RemoteMcp {
+        spec: RemoteMcpPackageSpec,
+        device_code: Option<RemoteMcpOAuthDeviceCodeConfig>,
+    },
     Graphql,
     Jsonrpc {
         api_schema: String,
@@ -3283,7 +3348,7 @@ struct RemoteMcpManifest {
     protocol: String,
     transport: String,
     base_url: String,
-    auth: HttpConnectorAuth,
+    auth: RemoteMcpManifestAuth,
     permissions: Vec<McpPermission>,
     requires: ManifestRequires,
 }
@@ -3458,17 +3523,27 @@ fn check_manifest_against(
                 &manifest.description,
                 &manifest.icon,
             );
+            let simple_auth = manifest.auth.as_simple_auth();
             if manifest.format_version != 1
                 || manifest.id != lock.id
                 || manifest.version != lock.version
                 || manifest.protocol != "mcp"
                 || manifest.protocol != lock.protocol
                 || manifest.base_url != lock.base_url
-                || &manifest.auth != lock.declaration()?
+                || &simple_auth != lock.declaration()?
             {
                 bail!("Remote MCP package manifest does not match the locked identity, target, or auth");
             }
-            validate_simple_http_auth(&manifest.auth)?;
+            validate_simple_http_auth(&simple_auth)?;
+            let device_code = if let Some(device_code) = manifest.auth.device_code() {
+                if lock.source != ConnectorPackageSource::Official {
+                    bail!("auth.deviceCode is only allowed for official Remote MCP OAuth packages");
+                }
+                validate_remote_mcp_device_code(device_code)?;
+                Some(device_code.clone())
+            } else {
+                None
+            };
             validate_branch_capabilities(
                 "mcp",
                 Some("streamable_http"),
@@ -3485,7 +3560,7 @@ fn check_manifest_against(
             if &spec != locked_spec {
                 bail!("Remote MCP package manifest does not match the locked transport or permissions");
             }
-            Ok(CheckedManifest::RemoteMcp(spec))
+            Ok(CheckedManifest::RemoteMcp { spec, device_code })
         }
         "graphql" => {
             validate_package_target(&lock.base_url)?;
@@ -4552,7 +4627,7 @@ pub async fn stage_version(
             validate_mcp_spec_shape(&spec)?;
             (Value::Null, BTreeMap::new())
         }
-        CheckedManifest::RemoteMcp(spec) => {
+        CheckedManifest::RemoteMcp { spec, .. } => {
             validate_remote_mcp_spec_shape(&spec)?;
             (Value::Null, BTreeMap::new())
         }

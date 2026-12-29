@@ -143,7 +143,14 @@ keeping the existing index URL and structure (no dual index):
 - **Closed fields, auth, and identity**: all three new branches support only
   `auth.type: none | bearer | oauth` in v1 (`none` forbids a credential profile;
   `bearer` binds a token-only `bearer_token` profile on the instance; `oauth`
-  binds a host-managed OAuth credential profile refreshed by the host). `baseUrl`
+  binds a host-managed OAuth credential profile refreshed by the host). Official
+  Remote MCP (`mcp` + `streamable_http`) `auth.type: oauth` manifests may also
+  declare optional `auth.deviceCode: { issuer, deviceAuthorizationEndpoint }`
+  (both strict public HTTPS URLs without userinfo, query, fragment, or
+  local/private IP targets) in `connector.yaml` (#6058); `/connectors/index.json`
+  projects `auth` back to `{ "type": "oauth" }` so older index consumers do not
+  break while new clients verify the full declaration from the digest-pinned
+  manifest. `baseUrl`
   is the full service endpoint preserving its path. Required capabilities must
   match the branch set exactly without duplicates. A connector `id` keeps one
   `protocol` across all versions, and an `mcp` `id` also keeps one `transport`

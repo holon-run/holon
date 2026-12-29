@@ -188,6 +188,8 @@ export function ConnectorPackageConfigureModal({
   const [deviceCodeCopied, setDeviceCodeCopied] = useState(false);
   const [deviceScopes, setDeviceScopes] = useState("");
   const [deviceRegistrationRedirectUri, setDeviceRegistrationRedirectUri] = useState("");
+  const deviceScopesEditedRef = useRef(false);
+  const deviceRedirectEditedRef = useRef(false);
 
   const activeDeviceSessionRef = useRef<ActiveDeviceLoginSession | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null);
@@ -214,6 +216,10 @@ export function ConnectorPackageConfigureModal({
   }, [clearPollTimer, client]);
 
   useEffect(() => {
+    deviceScopesEditedRef.current = false;
+    deviceRedirectEditedRef.current = false;
+    setDeviceScopes("");
+    setDeviceRegistrationRedirectUri("");
     if (!canProbeOAuthDevice || !client) {
       setDeviceCapability("unsupported");
       return;
@@ -228,6 +234,14 @@ export function ConnectorPackageConfigureModal({
       .then((result) => {
         if (!active) return;
         setDeviceCapability(result.supported ? "supported" : "unsupported");
+        if (result.supported) {
+          if (!deviceScopesEditedRef.current && result.defaultScopes?.length) {
+            setDeviceScopes(result.defaultScopes.join(" "));
+          }
+          if (!deviceRedirectEditedRef.current && result.defaultRegistrationRedirectUri) {
+            setDeviceRegistrationRedirectUri(result.defaultRegistrationRedirectUri);
+          }
+        }
       })
       .catch(() => {
         if (!active) return;
@@ -967,7 +981,10 @@ export function ConnectorPackageConfigureModal({
                                   placeholder={t(
                                     "settings.connectors.package.oauthDeviceScopesPlaceholder",
                                   )}
-                                  onChange={(event) => setDeviceScopes(event.target.value)}
+                                  onChange={(event) => {
+                                    deviceScopesEditedRef.current = true;
+                                    setDeviceScopes(event.target.value);
+                                  }}
                                 />
                               </label>
                               <label>
@@ -983,9 +1000,10 @@ export function ConnectorPackageConfigureModal({
                                   placeholder={t(
                                     "settings.connectors.package.oauthDeviceRegistrationRedirectPlaceholder",
                                   )}
-                                  onChange={(event) =>
-                                    setDeviceRegistrationRedirectUri(event.target.value)
-                                  }
+                                  onChange={(event) => {
+                                    deviceRedirectEditedRef.current = true;
+                                    setDeviceRegistrationRedirectUri(event.target.value);
+                                  }}
                                 />
                               </label>
                             </div>

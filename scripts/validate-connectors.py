@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import ipaddress
 import json
 import re
 import struct
@@ -198,9 +199,76 @@ def validate_public_header(name: str, value: str, location: str) -> None:
         fail(location, "invalid public auth header value")
 
 
-def validate_auth(auth, location: str, *, allowed_types=AUTH_TYPES) -> None:
+def validate_public_https_url(value, location: str, field: str) -> str:
+    text = require_text(value, location, field)
+    if not BASE_URL.match(text):
+        fail(location, f"{field} must be a public https:// URL without userinfo, query, or fragment")
+    parsed = urlsplit(text)
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or not parsed.hostname
+    ):
+        fail(location, f"{field} must be a public https:// URL without userinfo, query, or fragment")
+    try:
+        _ = parsed.port
+    except ValueError:
+        fail(location, f"{field} has an invalid port")
+    host = parsed.hostname.rstrip(".").lower()
+    if not host:
+        fail(location, f"{field} must declare a public hostname")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if (
+            "." not in host
+            or host == "localhost"
+            or host.endswith((".localhost", ".local", ".internal"))
+        ):
+            fail(location, f"{field} must target a public HTTPS domain, not a local/internal host")
+    else:
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            fail(location, f"{field} must not target a loopback, private, or non-public IP address")
+    return text
+
+
+def validate_auth(
+    auth,
+    location: str,
+    *,
+    allowed_types=AUTH_TYPES,
+    allow_oauth_device_code: bool = False,
+) -> None:
     if not isinstance(auth, dict) or not isinstance(auth.get("type"), str) or auth["type"] not in allowed_types:
         fail(location, f"unsupported auth type (allowed: {sorted(allowed_types)})")
+    if auth["type"] == "oauth" and "deviceCode" in auth:
+        if not allow_oauth_device_code:
+            fail(location, "auth.deviceCode is only allowed for remote MCP oauth packages")
+        if set(auth) != {"type", "deviceCode"}:
+            fail(location, "unexpected auth field")
+        device_code = auth["deviceCode"]
+        if not isinstance(device_code, dict) or set(device_code) != {"issuer", "deviceAuthorizationEndpoint"}:
+            fail(location, "auth.deviceCode must contain only issuer and deviceAuthorizationEndpoint")
+        validate_public_https_url(device_code["issuer"], location, "auth.deviceCode.issuer")
+        validate_public_https_url(
+            device_code["deviceAuthorizationEndpoint"],
+            location,
+            "auth.deviceCode.deviceAuthorizationEndpoint",
+        )
+        return
     if auth["type"] != "headers":
         if set(auth) != {"type"}:
             fail(location, "unexpected auth field")
@@ -688,7 +756,12 @@ def validate_manifest(
         require_text(manifest["baseUrl"], location, "baseUrl")
         if not BASE_URL.match(manifest["baseUrl"]):
             fail(location, "baseUrl must be an https:// URL restricted to the catalog character set")
-        validate_auth(manifest["auth"], location, allowed_types=SIMPLE_AUTH_TYPES)
+        validate_auth(
+            manifest["auth"],
+            location,
+            allowed_types=SIMPLE_AUTH_TYPES,
+            allow_oauth_device_code=True,
+        )
         validate_permissions(
             manifest["permissions"],
             location,

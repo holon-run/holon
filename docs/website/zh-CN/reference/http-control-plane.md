@@ -1452,7 +1452,7 @@ HTTP 绑定凭据 profile，且不会启动子进程。撤销（`allow_launch: f
 
 **`GET /api/control/connector-packages/:source/:id/:version/oauth/device`** — 检查 OAuth Device Code 支持
 
-检查已安装的 `auth: oauth` 包（不包含 MCP stdio 包）的授权服务器是否声明 `device_authorization_endpoint`。该路由只读，返回 `{ supported, issuer?, scopes_supported? }`，不会创建凭据，也不会修改连接器配置。
+检查已安装的 `auth: oauth` 包（不包含 MCP stdio 包）是否支持 OAuth Device Code 登录：优先使用授权服务器发现到的合法 `device_authorization_endpoint`；仅在其缺失、发现成功且已验证 issuer 与官方远程 MCP OAuth 包声明的 `auth.deviceCode.issuer` 精确一致且元数据未排除 `device_code` 时，才允许使用包声明的补缺设备端点。该路由只读，返回 `{ supported, issuer?, scopes_supported?, default_scopes?, default_registration_redirect_uri? }`，不会注册客户端、不会向补缺端点发请求、不会创建凭据，也不会修改连接器配置。`default_scopes` 与 `default_registration_redirect_uri` 仅针对匹配 `auth.deviceCode` 的已校验官方包返回。
 
 **`POST /api/control/connector-packages/:source/:id/:version/oauth/device/start`** — 发起 OAuth Device Code 登录
 
@@ -1466,7 +1466,7 @@ HTTP 绑定凭据 profile，且不会启动子进程。撤销（`allow_launch: f
 }
 ```
 
-`profile` 必填，且必须是尚未存在的 OAuth 凭据配置 ID。`scopes` 与 `registration_redirect_uri` 可选；`registration_redirect_uri` 仅在动态客户端注册时使用，不会启动回调监听。宿主会完成 OAuth 元数据发现、注册公共 device-code 客户端并申请设备码，然后返回 `202` 及 `ok`、`login_id`、`profile`、`verification_uri`、可选的 `verification_uri_complete`、`user_code`、`interval`、`expires_at` 与后台 `job`。凭据配置已存在时返回 `409 credential_profile_exists`，同一配置已有登录在途时返回 `409 device_login_in_progress`。通过 `GET /api/jobs/:job_id` 查询状态。后台任务只在授权成功后把 OAuth 凭据配置写入 `$HOLON_HOME/credentials.json` 并调度配置重载。响应使用 `Cache-Control: no-store`。
+`profile` 必填，且必须是尚未存在的 OAuth 凭据配置 ID。`scopes` 与 `registration_redirect_uri` 可选；`registration_redirect_uri` 仅在动态客户端注册时使用，不会启动回调监听。仅当存在有效的 `registration_redirect_uri` 且发现到的 `response_types_supported` 明确包含 `"code"` 时，Device Code 动态注册才发送 `response_types: ["code"]`（其他情况保持 `[]`），同时保留公开客户端与 `device_code` + `refresh_token` grant。宿主会重新校验包完整性、OAuth 元数据发现及官方 `auth.deviceCode` 补缺规则（对补缺端点执行公开 HTTPS、连接时非内网 IP 固定与禁止重定向校验），仅对匹配的 `auth.deviceCode` 包在缺省时补齐受限默认值，执行单次动态客户端注册并申请设备码，然后返回 `202` 及 `ok`、`login_id`、`profile`、`verification_uri`、可选的 `verification_uri_complete`、`user_code`、`interval`、`expires_at` 与后台 `job`。凭据配置已存在时返回 `409 credential_profile_exists`，同一配置已有登录在途时返回 `409 device_login_in_progress`。通过 `GET /api/jobs/:job_id` 查询状态。后台任务只在授权成功后把 OAuth 凭据配置写入 `$HOLON_HOME/credentials.json` 并调度配置重载。响应使用 `Cache-Control: no-store`。
 
 **`POST /api/control/connector-packages/oauth/device/:job_id/cancel`** — 取消 OAuth Device Code 登录
 

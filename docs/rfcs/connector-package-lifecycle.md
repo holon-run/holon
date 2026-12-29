@@ -309,13 +309,44 @@ while keeping custom import OpenAPI-only:
   than checking `protocol == mcp` alone.
 - **Remote MCP (`mcp` + `streamable_http`).** Targets the locked `baseUrl`
   through the shared Streamable HTTP MCP client, preserving the endpoint path.
-  Declares `permissions: [tools]`, `auth.type: none | bearer`, and exact
+  Declares `permissions: [tools]`, `auth.type: none | bearer | oauth`, and exact
   `{mcp, mcp-streamable-http}` capabilities. Forbids `command`, `args`, `env`,
   `config`, `credentials` slots, local subprocess launch, and the `allow_launch`
   / `approve-launch` workflow. Event subscriptions remain excluded for Remote
   MCP packages (`permissions: [tools]` only). `bearer` requires a token-only
   `bearer_token` profile and preserves MCP's rejection of HTTP-bound
   (`http_binding`) credential profiles.
+- **Official Remote MCP OAuth Device Code fallback (#6058).** Installed
+  `official` Remote MCP (`mcp` + `streamable_http`) packages with `auth.type:
+  oauth` may optionally declare `auth.deviceCode: { issuer,
+  deviceAuthorizationEndpoint }` inside the digest-pinned `connector.yaml`
+  manifest (projected back to `{ "type": "oauth" }` in `/connectors/index.json`
+  so older index consumers remain compatible). Both URLs must be public HTTPS
+  without userinfo, query, fragment, or local/internal/non-public IP targets,
+  and custom packages can never claim this capability. At login time:
+  - A valid discovered `device_authorization_endpoint` always takes precedence.
+  - Package fallback is used only when discovery succeeds with a verified
+    `issuer` matching `auth.deviceCode.issuer` exactly, server metadata omits
+    `device_authorization_endpoint` and does not exclude
+    `urn:ietf:params:oauth:grant-type:device_code`, and the package lock/source
+    integrity verifies. `GET .../oauth/device` is discovery-only (never
+    registers or contacts the fallback endpoint); `POST .../oauth/device/start`
+    re-validates the exact same rules and enforces connect-time public-IP DNS
+    resolution, IP pinning, and no redirects before client registration or
+    contacting the fallback endpoint. Token, registration, and resource
+    endpoints are never overridden or guessed by hostname.
+  - Shared dynamic client registration (`Provider::identity`) sends
+    `response_types: ["code"]` for Device Code only when a valid
+    registration-only `registration_redirect_uri` is supplied and discovered
+    `response_types_supported` explicitly includes `"code"` (keeping `[]`
+    otherwise, with public client `none` auth, `device_code` + `refresh_token`
+    grants, single attempt, no callback listener, and redacted errors).
+  - Scoped defaults (`mcp` scope when advertised and registration-only loopback
+    URI `http://127.0.0.1:8765/callback` when `"code"` is advertised) apply
+    only to verified official Remote MCP OAuth packages matching their
+    `auth.deviceCode` declaration, without widening scopes or changing
+    registration behavior for other packages and without adding `client_id`,
+    secret, or arbitrary endpoint inputs to the GUI or start API.
 - **GraphQL (`graphql`).** Targets the locked `baseUrl` through the shared
   GraphQL HTTP adapter with structured variable enforcement (raw `_select`
   overrides remain rejected). Declares `auth.type: none | bearer` and exact

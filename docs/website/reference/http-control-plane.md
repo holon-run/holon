@@ -1688,10 +1688,16 @@ profiles.
 **`GET /api/control/connector-packages/:source/:id/:version/oauth/device`** — Check OAuth Device Code support
 
 Checks whether an installed package with `auth: oauth` (MCP stdio packages
-excluded) has an authorization server advertising
-`device_authorization_endpoint`. This route is read-only and returns
-`{ supported, issuer?, scopes_supported? }`; it never creates credentials or
-changes connector configuration.
+excluded) supports OAuth Device Code login, preferring a discovered
+`device_authorization_endpoint` and falling back to a verified official Remote
+MCP package's `auth.deviceCode` declaration only when discovery succeeds with
+an exact issuer match, omits `device_authorization_endpoint`, and does not
+exclude `device_code`. This route is read-only and returns `{ supported,
+issuer?, scopes_supported?, default_scopes?,
+default_registration_redirect_uri? }`; it never registers clients, contacts
+fallback endpoints, creates credentials, or changes connector configuration.
+Scoped `default_scopes` and `default_registration_redirect_uri` are returned
+only for verified official packages matching `auth.deviceCode`.
 
 **`POST /api/control/connector-packages/:source/:id/:version/oauth/device/start`** — Start OAuth Device Code login
 
@@ -1707,16 +1713,24 @@ Starts a Device Code login for an installed `auth: oauth` package. Request body:
 
 `profile` is required and must name a new OAuth credential profile. `scopes` and
 `registration_redirect_uri` are optional. `registration_redirect_uri` is used
-only during dynamic client registration and never starts a callback listener.
-The host discovers OAuth metadata, registers a public device-code client, and
-requests a device code. It returns `202` with `ok`, `login_id`, `profile`,
-`verification_uri`, optional `verification_uri_complete`, `user_code`,
-`interval`, `expires_at`, and a background `job`. The request fails with `409`
-and `credential_profile_exists` when the profile exists, or `409` and
-`device_login_in_progress` when another login has reserved it. Poll
-`GET /api/jobs/:job_id` for status. The background job writes the OAuth profile
-to `$HOLON_HOME/credentials.json` and schedules a configuration reload only
-after authorization succeeds. The response uses `Cache-Control: no-store`.
+only during dynamic client registration and never starts a callback listener;
+when present and the server's discovered `response_types_supported` explicitly
+includes `"code"`, Device Code dynamic client registration sends
+`response_types: ["code"]` (otherwise `[]`) with public `none` auth and
+`device_code` + `refresh_token` grants.
+The host re-validates package integrity, OAuth discovery, and any official
+`auth.deviceCode` fallback (enforcing public HTTPS, connect-time non-private IP
+pinning, and no redirects before registration), applies scoped defaults only
+for verified matching `auth.deviceCode` packages when omitted, registers a
+public device-code client once, and requests a device code. It returns `202`
+with `ok`, `login_id`, `profile`, `verification_uri`, optional
+`verification_uri_complete`, `user_code`, `interval`, `expires_at`, and a
+background `job`. The request fails with `409` and `credential_profile_exists`
+when the profile exists, or `409` and `device_login_in_progress` when another
+login has reserved it. Poll `GET /api/jobs/:job_id` for status. The background
+job writes the OAuth profile to `$HOLON_HOME/credentials.json` and schedules a
+configuration reload only after authorization succeeds. The response uses
+`Cache-Control: no-store`.
 
 **`POST /api/control/connector-packages/oauth/device/:job_id/cancel`** — Cancel OAuth Device Code login
 

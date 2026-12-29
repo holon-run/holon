@@ -2392,6 +2392,8 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         supported: Boolean(response.supported),
         issuer: response.issuer ?? null,
         scopesSupported: response.scopes_supported ?? undefined,
+        defaultScopes: response.default_scopes ?? undefined,
+        defaultRegistrationRedirectUri: response.default_registration_redirect_uri ?? null,
       };
     },
     async startConnectorPackageOAuthDeviceLogin(

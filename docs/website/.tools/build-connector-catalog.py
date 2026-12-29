@@ -259,7 +259,10 @@ def read_catalog(repo: Path, sha: str) -> dict:
             elif protocol == "mcp" and manifest["transport"] == "streamable_http":
                 entry["transport"] = manifest["transport"]
                 entry["baseUrl"] = manifest["baseUrl"]
-                entry["auth"] = manifest["auth"]
+                # Keep v1 index entries compatible with older clients that
+                # only accept { "type": "none" | "bearer" | "oauth" }.
+                # Optional auth.deviceCode lives in the digest-pinned manifest.
+                entry["auth"] = {"type": manifest["auth"]["type"]}
                 entry["permissions"] = manifest["permissions"]
             elif protocol == "graphql":
                 entry["baseUrl"] = manifest["baseUrl"]

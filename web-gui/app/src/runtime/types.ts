@@ -1030,6 +1030,8 @@ export interface ConnectorPackageOAuthDeviceCapabilities {
   supported: boolean;
   issuer?: string | null;
   scopesSupported?: string[];
+  defaultScopes?: string[];
+  defaultRegistrationRedirectUri?: string | null;
 }
 
 export interface ConnectorPackageOAuthDeviceStartInput {
