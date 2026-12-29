@@ -1,7 +1,8 @@
 //! Read-only admission and backup planning. Never use current_schema_version
 //! here: it creates ledger tables even when admission should fail.
 use super::{
-    history, max_known_migration_version, table_exists_tx_on_connection, Migration, MIGRATIONS,
+    history, max_known_migration_version, table_exists_tx_on_connection, Migration,
+    INPUT_TRUSTED_OPERATOR_INDEX_NAME, INPUT_TRUSTED_OPERATOR_INDEX_VERSION, MIGRATIONS,
     MIGRATION_COMPATIBILITY_VERSION, QUEUE_INJECTION_REQUESTS, QUEUE_INJECTION_REQUESTS_NAME,
     QUEUE_INJECTION_REQUESTS_VERSION, RECENT_EVIDENCE_INDEXES_NAME,
     RECENT_EVIDENCE_INDEXES_VERSION, STORAGE_DOMAINS_RETIREMENT_VERSION,
@@ -30,6 +31,9 @@ impl Migration {
             ) | (
                 RECENT_EVIDENCE_INDEXES_VERSION,
                 RECENT_EVIDENCE_INDEXES_NAME
+            ) | (
+                INPUT_TRUSTED_OPERATOR_INDEX_VERSION,
+                INPUT_TRUSTED_OPERATOR_INDEX_NAME
             )
         )
     }

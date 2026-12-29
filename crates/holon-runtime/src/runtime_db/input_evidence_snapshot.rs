@@ -1256,7 +1256,6 @@ fn register_committed_input_evidence_inner_tx(
             )?),
         );
     }
-    let mut turn_transcript_keys = BTreeMap::new();
     let mut message_turn_keys = BTreeMap::new();
     for record in final_records.values() {
         if let PreparedInputEvidence::Message(message) = &record.record {
@@ -1268,10 +1267,7 @@ fn register_committed_input_evidence_inner_tx(
     }
     // Prepare new work-owned Turns for the resident owner history window.
     // A newly registered Turn ID can already have qualified Transcript relations.
-    for turn_id in new_turns {
-        let keys = qualified_turn_transcript_keys(tx, scope, &binding, &turn_id, MAX_RECORDS)?;
-        turn_transcript_keys.insert(turn_id, keys);
-    }
+    let turn_transcript_keys = qualified_turn_transcript_keys(tx, scope, new_turns.iter())?;
     let mut replay_source_absences = BTreeMap::new();
     for record in final_records.values() {
         if let Some(proof) = replay_source_absence_tx(tx, scope, record)? {
@@ -1905,6 +1901,36 @@ fn prepare_input_records_inner_tx(
             && fence_mutation == mutation_cursor
             && fence_birth == birth_cursor
     });
+    // Only selector membership can cross an advance. Bodies, negative proofs,
+    // protocol and query coverage still require the exact fence above.
+    let advanced = match (base_inputs, mutation_cursor, birth_cursor) {
+        (Some(base), Some(mutation), Some(birth))
+            if verified_base.is_none() && base.belongs_to(scope) =>
+        {
+            let (old_mutation, old_birth) = base.incremental_fence();
+            match (
+                old_mutation.and_then(|old| mutation.checked_sub(old)),
+                old_birth,
+            ) {
+                (Some(delta), Some(after)) => {
+                    query_source::birth_only_families_tx(tx, scope, after, birth, delta)?
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let selector_base = |family| {
+        verified_base.or_else(|| {
+            base_inputs.filter(|_| {
+                // Queue disposition is a separate source of message visibility.
+                family != Family::Message
+                    && advanced
+                        .as_ref()
+                        .is_some_and(|changed| !changed.contains(&family))
+            })
+        })
+    };
     // At bootstrap an unverifiable required source prevents safe construction.
     // For a running agent the scheduler can reject the individual input
     // against this same fenced negative observation.
@@ -1962,12 +1988,14 @@ fn prepare_input_records_inner_tx(
             }
             .into());
         }
-        if let Some(prepared) = verified_base.and_then(|base| {
-            base.coverage().windows.iter().find(|window| {
-                window.selector == requested.selector
-                    && (requested.limit <= window.limit || window.is_exhaustive)
+        if let Some(prepared) =
+            selector_base(window_query(&requested.selector).0).and_then(|base| {
+                base.coverage().windows.iter().find(|window| {
+                    window.selector == requested.selector
+                        && (requested.limit <= window.limit || window.is_exhaustive)
+                })
             })
-        }) {
+        {
             let keys: Vec<Key> = prepared
                 .keys
                 .iter()
@@ -2139,23 +2167,22 @@ fn prepare_input_records_inner_tx(
             }
             // Recovery can name a Turn that the history windows already loaded.
             // Expand demanded relations only after their Turn bodies qualify.
-            for (key, depth) in std::mem::take(&mut transcript_turns) {
-                if !records.contains_key(&key) || turn_transcript_keys.contains_key(&key.id) {
-                    continue;
-                }
-                let keys = if let Some(existing) =
-                    verified_base.and_then(|base| base.coverage().turn_transcript_keys.get(&key.id))
-                {
-                    existing.clone()
-                } else {
-                    qualified_turn_transcript_keys(
-                        tx,
-                        scope,
-                        &binding,
-                        &key.id,
-                        request.record_limit.min(MAX_RECORDS),
-                    )?
-                };
+            let mut demanded = std::mem::take(&mut transcript_turns);
+            demanded.retain(|key, _| {
+                records.contains_key(key) && !turn_transcript_keys.contains_key(&key.id)
+            });
+            let cached =
+                selector_base(Family::Transcript).map(|base| &base.coverage().turn_transcript_keys);
+            let missing = demanded
+                .keys()
+                .map(|key| &key.id)
+                .filter(|id| !cached.is_some_and(|map| map.contains_key(*id)));
+            let mut queried = qualified_turn_transcript_keys(tx, scope, missing)?;
+            for (key, depth) in demanded {
+                let keys = queried
+                    .remove(&key.id)
+                    .or_else(|| cached?.get(&key.id).cloned())
+                    .context("missing demanded turn transcript set")?;
                 pending.extend(
                     keys.iter()
                         .cloned()
@@ -3667,7 +3694,11 @@ fn window_query(
  InputWindowSelector::RecentBriefs=>(Family::Brief,"1".into(),"r.created_at DESC,r.evidence_id DESC"),
  InputWindowSelector::RecentTools=>(Family::ToolExecution,"1".into(),"r.created_at DESC,r.evidence_id DESC"),
  InputWindowSelector::RecentTranscript=>(Family::Transcript,"1".into(),"COALESCE(r.transcript_seq,9223372036854775807) DESC,r.created_at DESC,r.evidence_id ASC"),
- InputWindowSelector::TrustedOperator=>(Family::Message,"r.message_seq IS NOT NULL AND json_extract(r.payload_json,'$.authority_class') IN ('operator_instruction','trusted_operator') AND json_extract(r.payload_json,'$.origin.kind')='operator'".into(),"r.message_seq DESC,r.created_at DESC,r.evidence_id DESC"),
+ InputWindowSelector::TrustedOperator=>(Family::Message,"r.message_seq IS NOT NULL
+     AND CASE WHEN json_valid(r.payload_json) THEN
+       json_extract(r.payload_json,'$.authority_class') IN ('operator_instruction','trusted_operator')
+       AND json_extract(r.payload_json,'$.origin.kind')='operator'
+     ELSE 0 END".into(),"r.message_seq DESC,r.created_at DESC,r.evidence_id DESC"),
  };
     (family, filter, order.into(), values)
 }
@@ -3700,18 +3731,28 @@ fn qualified_window_keys(
     selector: &InputWindowSelector,
     limit: usize,
 ) -> Result<Vec<Key>> {
+    let (family, sql, values) = qualified_window_query(scope, selector, limit)?;
+    let mut statement = tx.prepare(&sql)?;
+    let rows = statement.query_map(rusqlite::params_from_iter(values), |r| {
+        r.get::<_, String>(0)
+    })?;
+    rows.map(|row| Ok(Key::new(family, row?))).collect()
+}
+
+fn qualified_window_query(
+    scope: &InputEvidenceScope,
+    selector: &InputWindowSelector,
+    limit: usize,
+) -> Result<(Family, String, Vec<rusqlite::types::Value>)> {
     let (family, filter, order, extra) = window_query(selector);
-    // History is not an implicit claim. Do not evaluate envelope JSON for
-    // pending or rejected queue sources through the operator window. Exact
-    // selected input and independent recovery roots still load by ID.
+    // Keep the guarded partial-index predicate visible. History is not an
+    // implicit claim; pending and rejected sources still require exact roots.
     let filter = if matches!(selector, InputWindowSelector::TrustedOperator) {
-        // Expose the partial sequence index predicate outside the CASE so
-        // SQLite can walk newest first and stop at the window limit.
         format!(
-            "r.message_seq IS NOT NULL AND CASE WHEN EXISTS(
+            "{filter} AND NOT EXISTS(
                SELECT 1 FROM queue_entries q WHERE q.message_id=r.evidence_id
                  AND q.status IN ('queued','interrupted','quarantined','withdrawn')
-             ) THEN 0 ELSE ({filter}) END"
+             )"
         )
     } else {
         filter
@@ -3735,11 +3776,7 @@ fn qualified_window_keys(
                AND t.family='{family_name}' AND t.record_id=r.{id})
          ORDER BY {order} LIMIT ?2"
     );
-    let mut statement = tx.prepare(&sql)?;
-    let rows = statement.query_map(rusqlite::params_from_iter(values), |r| {
-        r.get::<_, String>(0)
-    })?;
-    rows.map(|row| Ok(Key::new(family, row?))).collect()
+    Ok((family, sql, values))
 }
 
 /// Canonical attachment address; this observation does not grant membership.
@@ -3784,27 +3821,41 @@ fn task_reply_reference_on(tx: &Transaction<'_>, agent: &str, id: &str) -> Resul
         AND json_extract(payload_json,'$.metadata.task_detail.reply_content_source')='original_message'",
         params![agent,id,crate::types::AGENT_MESSAGE_WAIT_TASK_KIND],|row|row.get(0)).optional()?.flatten())
 }
-fn qualified_turn_transcript_keys(
+fn qualified_turn_transcript_keys<'a>(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,
-    _binding: &Binding,
-    turn_id: &str,
-    _limit: usize,
-) -> Result<BTreeSet<Key>> {
-    let mut statement = tx.prepare(
-        "SELECT e.evidence_id FROM transcript_entries e
-         WHERE e.agent_id=?1 AND e.identity_incarnation=?2 AND e.turn_id=?3
+    turns: impl Iterator<Item = &'a String>,
+) -> Result<BTreeMap<String, BTreeSet<Key>>> {
+    let ids: Vec<_> = turns.collect();
+    // Empty sets are positive coverage, not missing relations.
+    let mut result: BTreeMap<_, _> = ids
+        .iter()
+        .map(|id| ((*id).clone(), BTreeSet::new()))
+        .collect();
+    for chunk in ids.chunks(INPUT_PREPARE_PREFETCH_BATCH_SIZE) {
+        let placeholders = build_placeholders(3, chunk.len());
+        let mut statement = tx.prepare(&format!(
+            "SELECT e.turn_id,e.evidence_id FROM transcript_entries e
+         WHERE e.agent_id=?1 AND e.identity_incarnation=?2 AND e.turn_id IN ({placeholders})
            AND NOT EXISTS(SELECT 1 FROM input_evidence_prune_tombstones t
              WHERE t.agent_id=e.agent_id AND t.identity_incarnation=e.identity_incarnation
-               AND t.family='transcript' AND t.record_id=e.evidence_id)
-         ORDER BY e.evidence_id",
-    )?;
-    let rows = statement.query_map(
-        params![scope.agent_id, scope.identity_incarnation, turn_id],
-        |r| r.get::<_, String>(0),
-    )?;
-    rows.map(|row| Ok(Key::new(Family::Transcript, row?)))
-        .collect()
+               AND t.family='transcript' AND t.record_id=e.evidence_id)"
+        ))?;
+        statement.raw_bind_parameter(1, &scope.agent_id)?;
+        statement.raw_bind_parameter(2, scope.identity_incarnation)?;
+        for (i, id) in chunk.iter().enumerate() {
+            statement.raw_bind_parameter(i + 3, id)?;
+        }
+        let mut rows = statement.raw_query();
+        while let Some(row) = rows.next()? {
+            let turn: String = row.get(0)?;
+            result
+                .get_mut(&turn)
+                .context("unexpected transcript turn")?
+                .insert(Key::new(Family::Transcript, row.get::<_, String>(1)?));
+        }
+    }
+    Ok(result)
 }
 
 /// Check the original operator admission evidence in the recovery writer's
@@ -3821,16 +3872,11 @@ pub(crate) fn validate_live_recovery_operator_evidence_tx<'a>(
     if keys.is_empty() {
         return Ok(());
     }
-    let binding = binding_on(tx, scope)?;
-    for turn in attachment_turns {
-        keys.extend(qualified_turn_transcript_keys(
-            tx,
-            scope,
-            &binding,
-            turn,
-            MAX_RECORDS,
-        )?);
-    }
+    keys.extend(
+        qualified_turn_transcript_keys(tx, scope, attachment_turns.iter())?
+            .into_values()
+            .flatten(),
+    );
     for key in keys {
         let revision = canonical_input::revision_on(tx, scope, &key)?;
         let tombstone = canonical_input::prune_revision_on(tx, scope, &key)?;
