@@ -1835,9 +1835,35 @@ impl RuntimeHandle {
         let audit = self
             .append_original_audit_event(AuditEvent::legacy("timer_created", to_json_value(&timer)))
             .await;
-        // Once creation committed, audit failure must not strand its live timer.
-        self.spawn_timer_loop(timer.clone()).await?;
-        audit?;
+        #[cfg(any(test, feature = "http-test-support"))]
+        let audit = if self.take_timer_creation_fault(TimerCreationFault::CreatedAudit) {
+            Err(anyhow::anyhow!("injected timer_created audit failure"))
+        } else {
+            audit
+        };
+        if let Err(error) = &audit {
+            // Observation-only: creation is committed and stays live.
+            tracing::warn!(
+                timer_id = %timer.id,
+                error = %error,
+                "timer created but the timer_created audit append failed"
+            );
+        }
+        // Once creation committed, a failure here reports a committed timer
+        // instead of an uncommitted request.
+        #[cfg(any(test, feature = "http-test-support"))]
+        let spawn = if self.take_timer_creation_fault(TimerCreationFault::SpawnLoop) {
+            Err(anyhow::anyhow!("injected timer loop spawn failure"))
+        } else {
+            self.spawn_timer_loop(timer.clone()).await
+        };
+        #[cfg(not(any(test, feature = "http-test-support")))]
+        let spawn = self.spawn_timer_loop(timer.clone()).await;
+        spawn.map_err(|error| TimerCreationPostCommitError {
+            timer_id: timer.id.clone(),
+            stage: TimerCreationPostCommitStage::SpawnTimerLoop,
+            source: error,
+        })?;
         Ok(timer)
     }
 
@@ -2888,12 +2914,68 @@ fn task_expectation(task: &TaskRecord) -> crate::runtime_db::transitions::TaskEx
 }
 
 fn advance_time(base: chrono::DateTime<Utc>, delta_ms: u64) -> Result<chrono::DateTime<Utc>> {
-    let delta_ms = i64::try_from(delta_ms).context("duration_ms exceeds supported timer range")?;
-    let delta = chrono::Duration::try_milliseconds(delta_ms)
-        .ok_or_else(|| anyhow!("duration_ms exceeds supported timer range"))?;
+    let delta_ms = i64::try_from(delta_ms).map_err(|_| TIMER_RANGE_DURATION)?;
+    let delta = chrono::Duration::try_milliseconds(delta_ms).ok_or_else(|| TIMER_RANGE_DURATION)?;
     base.checked_add_signed(delta)
-        .ok_or_else(|| anyhow!("timer deadline exceeds supported date range"))
+        .ok_or_else(|| TIMER_RANGE_DEADLINE)
+        .map_err(anyhow::Error::from)
 }
+
+/// One-shot test faults for the post-commit steps of timer creation.
+#[cfg(any(test, feature = "http-test-support"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerCreationFault {
+    /// The runtime `timer_created` audit append fails after the commit.
+    CreatedAudit,
+    /// The timer loop cannot start after the commit.
+    SpawnLoop,
+    /// The interface request audit (`timer_create_requested`) fails.
+    RequestAudit,
+}
+
+/// Post-commit stage of timer creation that failed after the timer row committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerCreationPostCommitStage {
+    SpawnTimerLoop,
+}
+
+impl TimerCreationPostCommitStage {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SpawnTimerLoop => "spawn_timer_loop",
+        }
+    }
+}
+
+/// The timer row is committed; only a later step failed.
+#[derive(Debug)]
+pub struct TimerCreationPostCommitError {
+    pub timer_id: String,
+    pub stage: TimerCreationPostCommitStage,
+    source: anyhow::Error,
+}
+
+impl std::fmt::Display for TimerCreationPostCommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "timer {} was committed but {} failed after commit",
+            self.timer_id,
+            self.stage.as_str()
+        )
+    }
+}
+
+impl std::error::Error for TimerCreationPostCommitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+const TIMER_RANGE_DURATION: holon_domain::TimerRangeError =
+    holon_domain::TimerRangeError("duration_ms exceeds supported timer range");
+const TIMER_RANGE_DEADLINE: holon_domain::TimerRangeError =
+    holon_domain::TimerRangeError("timer deadline exceeds supported date range");
 
 fn next_repeating_fire_at(
     scheduled_fire_at: DateTime<Utc>,

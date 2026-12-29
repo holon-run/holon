@@ -922,30 +922,65 @@ pub async fn create_timer(
                     RuntimeError::validation("invalid_timer_content", error.to_string()).into(),
                 )
             })?;
+    if request.interval_ms == Some(0) {
+        return Err(error_response(
+            RuntimeError::validation(
+                "timer_interval_invalid",
+                "interval_ms must be greater than zero",
+            )
+            .into(),
+        ));
+    }
     let timer = match (request.calendar_expression, request.timezone) {
         (Some(expression), Some(timezone)) => runtime
             .schedule_calendar_timer_with_content(expression, timezone, content)
             .await
-            .map_err(error_response)?,
+            .map_err(|error| {
+                error_response_with_context(
+                    error,
+                    "timer_create",
+                    None,
+                    Some(&agent_id),
+                    None,
+                    None,
+                )
+            })?,
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(error_response(
+                RuntimeError::validation(
+                    "timer_schedule_fields_unpaired",
+                    "calendar_expression and timezone must be provided together",
+                )
+                .into(),
+            ))
+        }
         (None, None) => runtime
             .schedule_timer_with_content(
                 request.duration_ms.ok_or_else(|| {
-                    error_response(anyhow::anyhow!(
-                        "duration_ms is required when calendar_expression is absent"
-                    ))
+                    error_response(
+                        RuntimeError::validation(
+                            "timer_duration_required",
+                            "duration_ms is required when calendar_expression is absent",
+                        )
+                        .into(),
+                    )
                 })?,
                 request.interval_ms,
                 content,
             )
             .await
-            .map_err(error_response)?,
-        (Some(_), None) | (None, Some(_)) => {
-            return Err(error_response(anyhow::anyhow!(
-                "calendar_expression and timezone must be provided together"
-            )))
-        }
+            .map_err(|error| {
+                error_response_with_context(
+                    error,
+                    "timer_create",
+                    None,
+                    Some(&agent_id),
+                    None,
+                    None,
+                )
+            })?,
     };
-    runtime
+    let request_audit = runtime
         .append_audit_event(
             "timer_create_requested",
             json!({
@@ -956,8 +991,25 @@ pub async fn create_timer(
                 "boundary": boundary,
             }),
         )
-        .await
-        .map_err(error_response)?;
+        .await;
+    #[cfg(test)]
+    let request_audit = if runtime.take_timer_request_audit_fault_for_test() {
+        Err(anyhow::anyhow!(
+            "injected timer_create_requested audit failure"
+        ))
+    } else {
+        request_audit
+    };
+    // The timer is committed; this request audit is observation-only.
+    if let Err(error) = request_audit {
+        tracing::warn!(
+            target: "holon::http",
+            timer_id = %timer.id,
+            agent_id = %agent_id,
+            error = %error,
+            "timer created but the timer_create_requested audit append failed"
+        );
+    }
     Ok(Json(timer))
 }
 
@@ -1120,6 +1172,9 @@ pub(super) fn task_query_error(error: anyhow::Error, task_id: &str) -> (StatusCo
 
 #[cfg(test)]
 mod task_query_error_tests;
+
+#[cfg(test)]
+mod create_timer_tests;
 
 #[cfg(test)]
 #[path = "task_active_list_tests.rs"]

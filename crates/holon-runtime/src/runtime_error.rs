@@ -355,6 +355,67 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
             source_chain: Vec::new(),
         };
     }
+    if let Some(post_commit) = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<crate::runtime::TimerCreationPostCommitError>())
+    {
+        // The timer row is committed; a resent create request would add a
+        // second timer, so the failure is reported as non-retryable.
+        let report = RuntimeError::new(
+            RuntimeErrorDomain::Runtime,
+            "timer_create_post_commit_failed",
+            "timer was created but a post-commit step failed",
+        )
+        .with_retryable(false)
+        .with_recovery_hint(
+            "Do not resend the create request; look up the timer by timer_id before any retry",
+        )
+        .with_safe_context("commit_state", "committed")
+        .with_safe_context("stage", post_commit.stage.as_str())
+        .with_safe_context("timer_id", post_commit.timer_id.clone());
+        let mut descriptor = report.descriptor().clone();
+        descriptor.source_chain = collect_runtime_error_source_chain(error);
+        return descriptor;
+    }
+    if let Some(calendar) = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<holon_domain::calendar::CalendarInputError>())
+    {
+        let (code, message) = match calendar.kind() {
+            holon_domain::calendar::CalendarInputErrorKind::EmptyExpression => (
+                "timer_calendar_expression_empty",
+                "calendar_expression must not be empty",
+            ),
+            holon_domain::calendar::CalendarInputErrorKind::ExpressionTooLong => (
+                "timer_calendar_expression_too_long",
+                "calendar_expression exceeds the supported length",
+            ),
+            holon_domain::calendar::CalendarInputErrorKind::InvalidExpression => (
+                "timer_calendar_expression_invalid",
+                "calendar_expression must be a valid five-field expression",
+            ),
+            holon_domain::calendar::CalendarInputErrorKind::InvalidTimezone => (
+                "timer_timezone_invalid",
+                "timezone must be a valid IANA timezone",
+            ),
+            holon_domain::calendar::CalendarInputErrorKind::NoFutureOccurrence => (
+                "timer_calendar_no_future_occurrence",
+                "calendar_expression has no future occurrence",
+            ),
+        };
+        return RuntimeError::validation(code, message).descriptor().clone();
+    }
+    if error
+        .chain()
+        .any(|source| source.is::<holon_domain::TimerRangeError>())
+    {
+        return RuntimeError::validation(
+            "timer_duration_out_of_range",
+            "duration_ms leaves the supported timer range",
+        )
+        .descriptor()
+        .clone();
+    }
     let source_chain = collect_runtime_error_source_chain(error);
 
     if let Some(report) = error

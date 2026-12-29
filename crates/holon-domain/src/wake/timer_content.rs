@@ -2,6 +2,19 @@ use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Cow;
 
+/// A timer delay whose value or resulting deadline leaves the supported range.
+/// Carries static text only so callers can classify it without parsing errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimerRangeError(pub &'static str);
+
+impl std::fmt::Display for TimerRangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for TimerRangeError {}
+
 /// The only editable fields of a timer. Title is never used to build a wake.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TimerContent {
