@@ -213,6 +213,7 @@ class CatalogValidationTests(unittest.TestCase):
                             "slack",
                             "todoist-mcp",
                             "upbit-public",
+                            "weibo",
             ],
         )
         self.assertEqual(sorted(connectors["billing"]), ["1.0.0", "2.0.0"])
