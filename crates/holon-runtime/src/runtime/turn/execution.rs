@@ -2422,10 +2422,22 @@ impl RuntimeHandle {
         &self,
         provider: std::sync::Arc<dyn AgentProvider>,
         mut request: ProviderTurnRequest,
+        deletion_fence: Option<
+            &crate::runtime_db::cached_scoped_evidence_reader::PreviewDeletionFence,
+        >,
     ) -> Result<(ProviderTurnResponse, Option<ProviderAttemptTimeline>)> {
         let admission = self.active_provider_admission()?;
-        request.dispatch_guard =
-            admission.map(|admission| admission as Arc<dyn crate::provider::ProviderDispatchGuard>);
+        let inner_guard = admission
+            .map(|admission| admission as Arc<dyn crate::provider::ProviderDispatchGuard>)
+            .or_else(|| request.dispatch_guard.take());
+        request.dispatch_guard = match deletion_fence {
+            Some(deletion_fence) => Some(Arc::new(PromptDeletionDispatchGuard {
+                runtime_db: self.inner.runtime_db.clone(),
+                deletion_fence: deletion_fence.clone(),
+                inner: inner_guard,
+            })),
+            None => inner_guard,
+        };
         if let Some(snapshot) = self.current_run_abort_token().await {
             let result = tokio::select! {
                 result = provider.complete_turn_with_diagnostics(request) => result,
@@ -2559,8 +2571,28 @@ impl RuntimeHandle {
                     break ProviderRoundDispatch::Completed(Err(error));
                 }
             }
+            #[cfg(test)]
+            self.inner
+                .runtime_db
+                .await_provider_before_send_checkpoint_for_tests()
+                .await;
+            let deletion_fence = input.prompt.deletion_fence.as_ref();
+            if let Some(deletion_fence) = deletion_fence {
+                if let Err(error) = verify_prompt_deletion_fence_for_dispatch(
+                    &self.inner.runtime_db,
+                    deletion_fence,
+                ) {
+                    let error = attach_carried_provider_attempts(retained_attempts.as_ref(), error);
+                    break ProviderRoundDispatch::Completed(Err(error));
+                }
+            }
             let result = self
-                .complete_turn_with_timing(provider.clone(), request.clone(), side_effect_boundary)
+                .complete_turn_with_timing(
+                    provider.clone(),
+                    request.clone(),
+                    side_effect_boundary,
+                    deletion_fence,
+                )
                 .await;
             let result = merge_reselected_provider_attempts(retained_attempts.as_ref(), result);
             let error = match result {
@@ -2611,6 +2643,9 @@ impl RuntimeHandle {
         provider: std::sync::Arc<dyn AgentProvider>,
         request: ProviderTurnRequest,
         side_effect_boundary: bool,
+        deletion_fence: Option<
+            &crate::runtime_db::cached_scoped_evidence_reader::PreviewDeletionFence,
+        >,
     ) -> Result<(ProviderTurnResponse, Option<ProviderAttemptTimeline>)> {
         let started_at = Utc::now();
         let started = Instant::now();
@@ -2620,7 +2655,10 @@ impl RuntimeHandle {
             })
         });
         let result = match boundary {
-            Ok(()) => self.complete_turn_with_abort(provider, request).await,
+            Ok(()) => {
+                self.complete_turn_with_abort(provider, request, deletion_fence)
+                    .await
+            }
             Err(error) => Err(error),
         };
         let result = match result {
@@ -6875,7 +6913,7 @@ impl<'a> TurnExecution<'a> {
                         ProviderRoundDispatch::Completed(Err(error))
                             if super::super::provider_admission::is_continuation_input_changed(
                                 error,
-                            ) =>
+                            ) || is_prompt_deletion_fence_rejected(error) =>
                         {
                             ProviderRequestOutcome::Aborted
                         }
@@ -7100,6 +7138,19 @@ impl<'a> TurnExecution<'a> {
                             if crate::provider::is_dispatch_guard_rejected(&err) {
                                 if let Some(timeline) = provider_attempt_timeline(&err) {
                                     runtime.append_provider_attempt_failure_events(agent_id, round, timeline).await?;
+                                }
+                                if is_prompt_deletion_fence_rejected(&err) {
+                                    runtime
+                                        .persist_turn_terminal_record(
+                                            TurnTerminalKind::Aborted,
+                                            last_assistant_message.clone(),
+                                            Some(TurnNoBriefReason::Aborted),
+                                            turn_started_at.elapsed().as_millis() as u64,
+                                            None,
+                                            persist_terminal,
+                                        )
+                                        .await?;
+                                    return Err(err);
                                 }
                                 if let Some(rejection) = context_retry_rejection.as_ref() {
                                     let outcome = runtime.maybe_handle_context_length_exceeded(
@@ -7926,7 +7977,7 @@ impl<'a> TurnExecution<'a> {
                         ProviderRoundDispatch::Completed(Err(error))
                             if super::super::provider_admission::is_continuation_input_changed(
                                 error,
-                            ) =>
+                            ) || is_prompt_deletion_fence_rejected(error) =>
                         {
                             ProviderRequestOutcome::Aborted
                         }
@@ -8164,6 +8215,19 @@ impl<'a> TurnExecution<'a> {
                             if crate::provider::is_dispatch_guard_rejected(&err) {
                                 if let Some(timeline) = provider_attempt_timeline(&err) {
                                     runtime.append_provider_attempt_failure_events(agent_id, round, timeline).await?;
+                                }
+                                if is_prompt_deletion_fence_rejected(&err) {
+                                    runtime
+                                        .persist_turn_terminal_record(
+                                            TurnTerminalKind::Aborted,
+                                            last_assistant_message.clone(),
+                                            Some(TurnNoBriefReason::Aborted),
+                                            turn_started_at.elapsed().as_millis() as u64,
+                                            None,
+                                            persist_terminal,
+                                        )
+                                        .await?;
+                                    return Err(err);
                                 }
                                 if let Some(rejection) = context_retry_rejection.as_ref() {
                                     let outcome = runtime.maybe_handle_context_length_exceeded(
@@ -8553,6 +8617,132 @@ fn quota_incident_key(identity: &ProviderQuotaIdentity, model_ref: &str) -> Stri
     } else {
         serde_json::to_string(identity).expect("quota identity is serializable")
     }
+}
+
+struct PromptDeletionDispatchGuard {
+    runtime_db: crate::runtime_db::RuntimeDb,
+    deletion_fence: crate::runtime_db::cached_scoped_evidence_reader::PreviewDeletionFence,
+    inner: Option<Arc<dyn crate::provider::ProviderDispatchGuard>>,
+}
+
+impl std::fmt::Debug for PromptDeletionDispatchGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromptDeletionDispatchGuard")
+            .field("scope", self.deletion_fence.scope())
+            .field("has_inner", &self.inner.is_some())
+            .finish()
+    }
+}
+
+impl crate::provider::ProviderDispatchGuard for PromptDeletionDispatchGuard {
+    fn before_dispatch(&self) -> anyhow::Result<()> {
+        #[cfg(test)]
+        self.runtime_db
+            .run_transport_before_dispatch_hook_for_tests();
+        verify_prompt_deletion_fence_for_dispatch(&self.runtime_db, &self.deletion_fence)?;
+        if let Some(inner) = self.inner.as_ref() {
+            inner.before_dispatch()?;
+        }
+        Ok(())
+    }
+
+    fn before_auxiliary_dispatch(&self) -> anyhow::Result<bool> {
+        #[cfg(test)]
+        self.runtime_db
+            .run_transport_before_dispatch_hook_for_tests();
+        verify_prompt_deletion_fence_for_dispatch(&self.runtime_db, &self.deletion_fence)?;
+        match self.inner.as_ref() {
+            Some(inner) => inner.before_auxiliary_dispatch(),
+            None => Ok(true),
+        }
+    }
+
+    fn declare_adapter_correctable_dispatch(&self) {
+        if let Some(inner) = self.inner.as_ref() {
+            inner.declare_adapter_correctable_dispatch();
+        }
+    }
+
+    fn declare_auth_refreshable_dispatch(&self) {
+        if let Some(inner) = self.inner.as_ref() {
+            inner.declare_auth_refreshable_dispatch();
+        }
+    }
+
+    fn after_request(
+        &self,
+        result: std::result::Result<Option<&ProviderTurnResponse>, &anyhow::Error>,
+    ) -> anyhow::Result<()> {
+        match self.inner.as_ref() {
+            Some(inner) => inner.after_request(result),
+            None => Ok(()),
+        }
+    }
+
+    fn allows_auxiliary_dispatch(&self) -> anyhow::Result<bool> {
+        verify_prompt_deletion_fence_for_dispatch(&self.runtime_db, &self.deletion_fence)?;
+        match self.inner.as_ref() {
+            Some(inner) => inner.allows_auxiliary_dispatch(),
+            None => Ok(true),
+        }
+    }
+
+    fn manages_shared_recovery(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|inner| inner.manages_shared_recovery())
+    }
+
+    fn after_response(&self, result: &anyhow::Result<ProviderTurnResponse>) -> anyhow::Result<()> {
+        match self.inner.as_ref() {
+            Some(inner) => inner.after_response(result),
+            None => Ok(()),
+        }
+    }
+}
+
+fn verify_prompt_deletion_fence_for_dispatch(
+    runtime_db: &crate::runtime_db::RuntimeDb,
+    deletion_fence: &crate::runtime_db::cached_scoped_evidence_reader::PreviewDeletionFence,
+) -> Result<()> {
+    use crate::runtime_db::cached_scoped_evidence_reader::{
+        PreviewAgentDeletingOrRetiredError, PreviewDeletionVerdict,
+        PromptInvalidatedBeforeProviderDispatchError,
+    };
+
+    match deletion_fence.verify_before_return(runtime_db, true)? {
+        PreviewDeletionVerdict::Valid => Ok(()),
+        PreviewDeletionVerdict::AgentDeletingOrRetired {
+            status,
+            deleting_in_progress,
+        } => Err(PreviewAgentDeletingOrRetiredError {
+            scope: deletion_fence.scope().clone(),
+            status,
+            deleting_in_progress,
+        }
+        .into()),
+        PreviewDeletionVerdict::TurnOrEvidenceDeletedConcurrently => {
+            Err(PromptInvalidatedBeforeProviderDispatchError {
+                scope: deletion_fence.scope().clone(),
+            }
+            .into())
+        }
+    }
+}
+
+fn is_prompt_deletion_fence_rejected(error: &anyhow::Error) -> bool {
+    use crate::runtime_db::cached_scoped_evidence_reader::{
+        PreviewAgentDeletingOrRetiredError, PromptInvalidatedBeforeProviderDispatchError,
+    };
+
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<PreviewAgentDeletingOrRetiredError>()
+            .is_some()
+            || cause
+                .downcast_ref::<PromptInvalidatedBeforeProviderDispatchError>()
+                .is_some()
+    })
 }
 
 #[cfg(holon_lib_test_shard = "a")]

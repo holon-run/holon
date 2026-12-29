@@ -116,6 +116,16 @@ pub(crate) struct PreviewAgentDeletingOrRetiredError {
     pub deleting_in_progress: bool,
 }
 
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[error(
+    "turn content or input evidence for {}#{} was deleted or pruned before provider dispatch",
+    scope.agent_id,
+    scope.identity_incarnation
+)]
+pub(crate) struct PromptInvalidatedBeforeProviderDispatchError {
+    pub scope: InputEvidenceScope,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PreviewDeletionVerdict {
     Valid,
@@ -126,16 +136,18 @@ pub(crate) enum PreviewDeletionVerdict {
     TurnOrEvidenceDeletedConcurrently,
 }
 
-/// Serializes prompt `Preview` delivery against concurrent whole-agent deletion,
-/// turn-content deletion (`delete_turn_content`), and evidence retention prunes.
+pub(crate) const TURN_CONTENT_DELETION_SEQUENCE_DOMAIN: &str = "turn_content_deletion";
+
+/// Serializes prompt `Preview` and irrevocable provider dispatch against
+/// concurrent whole-agent deletion, turn-content deletion
+/// (`delete_turn_content`), and evidence retention prunes.
 ///
 /// Cache eviction alone cannot invalidate an already-captured `ContextSnapshot`
-/// or rendered `EffectivePrompt` held in local variables (`#6049`, Stage 3).
+/// or rendered `EffectivePrompt` held in local variables (`#6049`, Stages 3 & 6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreviewDeletionFence {
     scope: InputEvidenceScope,
-    deleted_turn_count: u64,
-    max_deleted_turn_summary_revision: u64,
+    deleted_turn_watermark: u64,
     prune_tombstone_count: u64,
     max_prune_revision: u64,
 }
@@ -155,16 +167,18 @@ impl PreviewDeletionFence {
             }
             .into());
         }
-        let (deleted_turn_count, max_deleted_turn_summary_revision) =
-            deleted_turn_watermark_tx(tx, scope)?;
+        let deleted_turn_watermark = deleted_turn_watermark_tx(tx, scope)?;
         let (prune_tombstone_count, max_prune_revision) = prune_tombstone_watermark_tx(tx, scope)?;
         Ok(Self {
             scope: scope.clone(),
-            deleted_turn_count,
-            max_deleted_turn_summary_revision,
+            deleted_turn_watermark,
             prune_tombstone_count,
             max_prune_revision,
         })
+    }
+
+    pub(crate) fn scope(&self) -> &InputEvidenceScope {
+        &self.scope
     }
 
     pub(crate) fn verify_before_return(
@@ -198,12 +212,10 @@ impl PreviewDeletionFence {
                 deleting_in_progress,
             });
         }
-        let (deleted_turn_count, max_deleted_turn_summary_revision) =
-            deleted_turn_watermark_tx(tx, &self.scope)?;
+        let deleted_turn_watermark = deleted_turn_watermark_tx(tx, &self.scope)?;
         let (prune_tombstone_count, max_prune_revision) =
             prune_tombstone_watermark_tx(tx, &self.scope)?;
-        if deleted_turn_count != self.deleted_turn_count
-            || max_deleted_turn_summary_revision != self.max_deleted_turn_summary_revision
+        if deleted_turn_watermark != self.deleted_turn_watermark
             || prune_tombstone_count != self.prune_tombstone_count
             || max_prune_revision != self.max_prune_revision
         {
@@ -246,23 +258,17 @@ fn inspect_preview_identity_liveness_tx(
     ))
 }
 
-fn deleted_turn_watermark_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-) -> Result<(u64, u64)> {
-    let incarnation = i64::try_from(scope.identity_incarnation)?;
-    let (count, max_rev): (i64, i64) = tx.query_row(
-        "SELECT COUNT(*), COALESCE(MAX(COALESCE(r.summary_revision, 1)), 0)
-           FROM turn_records t
-           LEFT JOIN conversation_turn_revisions r
-             ON r.agent_id = t.agent_id AND r.turn_id = t.turn_id
-          WHERE t.agent_id = ?1
-            AND COALESCE(t.identity_incarnation, ?2) = ?2
-            AND t.content_deleted_at IS NOT NULL",
-        params![scope.agent_id, incarnation],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+fn deleted_turn_watermark_tx(tx: &Transaction<'_>, scope: &InputEvidenceScope) -> Result<u64> {
+    let scope_key = holon_storage::sequences::agent_sequence_scope(&scope.agent_id);
+    let watermark: i64 = tx.query_row(
+        "SELECT COALESCE(
+             (SELECT last_value FROM runtime_sequences WHERE domain = ?1 AND scope_key = ?2),
+             0
+         )",
+        params![TURN_CONTENT_DELETION_SEQUENCE_DOMAIN, scope_key],
+        |row| row.get(0),
     )?;
-    Ok((u64::try_from(count)?, u64::try_from(max_rev)?))
+    Ok(u64::try_from(watermark)?)
 }
 
 fn prune_tombstone_watermark_tx(
@@ -303,11 +309,13 @@ pub(crate) struct CachedScopedEvidenceReader<'a> {
     tx: &'a Transaction<'a>,
     scope: InputEvidenceScope,
     scope_read: &'a ContextScopeRead<'a>,
+    liveness: ScopeLiveness,
     binding: ScopedContinuityBinding,
     active_cache: Option<ActiveEvidenceCacheContext>,
     transcript_history_mode: TranscriptHistoryMode,
     attached_work: Option<AttachedWorkDomain<'a>>,
     attached_tasks: Option<&'a CapturedTasks>,
+    input_budget: Option<&'a crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
     reference_warning_deduper: Option<&'a crate::context::RecentTurnReferenceWarningDeduper>,
     records_memo: RefCell<BTreeMap<Key, ScopedRecordLoadOutcome>>,
     present_turns_memo: RefCell<BTreeMap<String, bool>>,
@@ -358,15 +366,35 @@ impl<'a> CachedScopedEvidenceReader<'a> {
             tx,
             scope,
             scope_read,
+            liveness,
             binding,
             active_cache,
             transcript_history_mode: TranscriptHistoryMode::LoadedAssistantAndToolsOnly,
             attached_work: None,
             attached_tasks: None,
+            input_budget: None,
             reference_warning_deduper: None,
             records_memo: RefCell::new(BTreeMap::new()),
             present_turns_memo: RefCell::new(BTreeMap::new()),
         })
+    }
+
+    pub(crate) fn with_input_budget(
+        mut self,
+        budget: &'a crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+    ) -> Self {
+        self.input_budget = Some(budget);
+        self
+    }
+
+    pub(crate) fn input_budget(
+        &self,
+    ) -> Option<(
+        crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+        InputEvidenceScope,
+    )> {
+        self.input_budget
+            .map(|budget| (budget.clone(), self.scope.clone()))
     }
 
     pub(crate) fn with_transcript_history_mode(mut self, mode: TranscriptHistoryMode) -> Self {
@@ -1109,6 +1137,59 @@ impl<'a> CachedScopedEvidenceReader<'a> {
         Ok(Some(state))
     }
 
+    pub(crate) fn recovery_source(
+        &self,
+        message: &MessageEnvelope,
+    ) -> Result<Option<crate::runtime::provider_recovery::ProviderRecoverySource>> {
+        if !holon_domain::message_has_provider_recovery_provenance(message) {
+            return Ok(None);
+        }
+        self.check_agent_scope(&message.agent_id)?;
+        let mut mandatory_roots = BTreeSet::from([Key::new(Family::Message, &message.id)]);
+        if let Some((turn_id, message_id, _)) =
+            crate::runtime::provider_recovery::continuity_sources(message)?
+        {
+            mandatory_roots.insert(Key::new(Family::Turn, turn_id));
+            mandatory_roots.insert(Key::new(Family::Message, message_id));
+        }
+        let default_budget;
+        let budget = match self.input_budget {
+            Some(budget) => budget,
+            None => {
+                default_budget =
+                    crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger::default();
+                &default_budget
+            }
+        };
+        let limits = budget.limits();
+        let byte_limit = usize::try_from(
+            limits
+                .history_per_agent_bytes
+                .checked_add(limits.pending_per_agent_bytes)
+                .ok_or_else(|| anyhow::anyhow!("recovery input evidence byte limit overflow"))?,
+        )?;
+        let record_limit = usize::try_from(limits.record_limit)?;
+        let request = super::input_evidence_snapshot::InputEvidenceLoadRequest {
+            query: None,
+            selected_completion_brief_ids: Default::default(),
+            interrupted_sources: Default::default(),
+            windows: Vec::new(),
+            mandatory_roots,
+            record_limit,
+            byte_limit,
+        };
+        let captured = super::input_evidence_snapshot::prepare_scoped_input_roots_tx(
+            self.tx,
+            &self.scope,
+            &request,
+            self.liveness,
+            self.scope_read,
+            true,
+            budget,
+        )?;
+        crate::runtime::provider_recovery::resolve_for_context_from_captured(&captured, message)
+    }
+
     pub(crate) fn latest_completion_brief_for_work_item(
         &self,
         work_item_id: &str,
@@ -1117,81 +1198,86 @@ impl<'a> CachedScopedEvidenceReader<'a> {
             let Some(head) = attached.work.latest_result(work_item_id)? else {
                 return Ok(None);
             };
-            let brief_ev = self
-                .qualified_by_key(&Key::new(Family::Brief, &head.brief_id))?
-                .ok_or_else(|| {
+            let brief_key = Key::new(Family::Brief, &head.brief_id);
+            if !self.is_tombstoned(&brief_key)? {
+                let brief_ev = self.qualified_by_key(&brief_key)?.ok_or_else(|| {
                     anyhow::anyhow!(
-                        "completion Brief {} missing or pruned in scope",
+                        "completion Brief {} missing without tombstone in scope",
                         head.brief_id
                     )
                 })?;
-            let PreparedInputEvidence::Brief(brief) = &brief_ev.record else {
-                anyhow::bail!("completion Brief family mismatch");
-            };
-            ensure!(
-                brief.agent_id == self.scope.agent_id
-                    && brief.work_item_id.as_deref() == Some(work_item_id)
-                    && brief.kind == BriefKind::Result
-                    && !brief.text.is_empty(),
-                "completion report scope/head mismatch"
-            );
-            let content_source = head
-                .transcript_entry_id
-                .as_ref()
-                .map(|entry_id| {
-                    ensure!(
-                        brief.content_source.transcript_entry_id() == Some(entry_id.as_str()),
-                        "completion Transcript differs from the frozen head"
-                    );
-                    let tr_ev = self
-                        .qualified_by_key(&Key::new(Family::Transcript, entry_id))?
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "completion Transcript {entry_id} missing or pruned in scope"
-                            )
-                        })?;
-                    match &tr_ev.record {
-                        PreparedInputEvidence::Transcript(entry)
-                            if entry.agent_id == self.scope.agent_id =>
-                        {
-                            Ok(Cow::<TranscriptEntry>::Owned(entry.clone()))
+                let PreparedInputEvidence::Brief(brief) = &brief_ev.record else {
+                    anyhow::bail!("completion Brief family mismatch");
+                };
+                ensure!(
+                    brief.agent_id == self.scope.agent_id
+                        && brief.work_item_id.as_deref() == Some(work_item_id)
+                        && brief.kind == BriefKind::Result
+                        && !brief.text.is_empty(),
+                    "completion report scope/head mismatch"
+                );
+                let content_source = match head.transcript_entry_id.as_ref() {
+                    Some(entry_id) => {
+                        ensure!(
+                            brief.content_source.transcript_entry_id() == Some(entry_id.as_str()),
+                            "completion Transcript differs from the frozen head"
+                        );
+                        let tr_key = Key::new(Family::Transcript, entry_id);
+                        if self.is_tombstoned(&tr_key)? {
+                            None
+                        } else {
+                            let tr_ev = self.qualified_by_key(&tr_key)?.ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "completion Transcript {entry_id} missing without tombstone in scope"
+                                )
+                            })?;
+                            match &tr_ev.record {
+                                PreparedInputEvidence::Transcript(entry)
+                                    if entry.agent_id == self.scope.agent_id =>
+                                {
+                                    Some(Cow::<TranscriptEntry>::Owned(entry.clone()))
+                                }
+                                _ => anyhow::bail!("completion Transcript family/scope mismatch"),
+                            }
                         }
-                        _ => anyhow::bail!("completion Transcript family/scope mismatch"),
                     }
-                })
-                .transpose()?;
-            let source_message = head
-                .source_message_id
-                .as_ref()
-                .map(|msg_id| {
-                    ensure!(
-                        content_source.as_ref().is_some_and(|entry| entry.kind
-                            == TranscriptEntryKind::IncomingMessage
-                            && entry.related_message_id.as_deref() == Some(msg_id.as_str())),
-                        "completion Message differs from the frozen Transcript head"
-                    );
-                    let msg_ev = self
-                        .qualified_by_key(&Key::new(Family::Message, msg_id))?
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "completion Message {msg_id} missing or pruned in scope"
-                            )
-                        })?;
-                    match &msg_ev.record {
-                        PreparedInputEvidence::Message(msg)
-                            if msg.agent_id == self.scope.agent_id =>
-                        {
-                            Ok(Cow::<MessageEnvelope>::Owned(msg.clone()))
+                    None => None,
+                };
+                let source_message = match head.source_message_id.as_ref() {
+                    Some(msg_id) if content_source.is_some() => {
+                        ensure!(
+                            content_source.as_ref().is_some_and(|entry| entry.kind
+                                == TranscriptEntryKind::IncomingMessage
+                                && entry.related_message_id.as_deref() == Some(msg_id.as_str())),
+                            "completion Message differs from the frozen Transcript head"
+                        );
+                        let msg_key = Key::new(Family::Message, msg_id);
+                        if self.is_tombstoned(&msg_key)? {
+                            None
+                        } else {
+                            let msg_ev = self.qualified_by_key(&msg_key)?.ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "completion Message {msg_id} missing without tombstone in scope"
+                                )
+                            })?;
+                            match &msg_ev.record {
+                                PreparedInputEvidence::Message(msg)
+                                    if msg.agent_id == self.scope.agent_id =>
+                                {
+                                    Some(Cow::<MessageEnvelope>::Owned(msg.clone()))
+                                }
+                                _ => anyhow::bail!("completion Message family/scope mismatch"),
+                            }
                         }
-                        _ => anyhow::bail!("completion Message family/scope mismatch"),
                     }
-                })
-                .transpose()?;
-            return Ok(Some(CompletionBriefInput {
-                brief: Cow::Owned(brief.clone()),
-                content_source,
-                source_message,
-            }));
+                    _ => None,
+                };
+                return Ok(Some(CompletionBriefInput {
+                    brief: Cow::Owned(brief.clone()),
+                    content_source,
+                    source_message,
+                }));
+            }
         }
 
         // Unattached (cold) mode: select the newest scoped, non-tombstoned

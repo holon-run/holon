@@ -12,7 +12,17 @@ impl RuntimeMutation {
         &self,
         id: &str,
     ) -> Result<crate::runtime::input_consumption::read::QualifiedTurnRead> {
-        let captured = self.capture_input_evidence()?;
+        use crate::runtime::resident_input_evidence::{
+            InputEvidenceFamily as Family, InputEvidenceKey as Key,
+        };
+        let captured = self.capture_scoped_input_roots_read(
+            "idle_input.installed_turn",
+            std::collections::BTreeSet::from([Key::new(Family::Turn, id)]),
+            Default::default(),
+            false,
+            None,
+            None,
+        )?;
         anyhow::ensure!(
             captured.scope == self.input_evidence_scope(),
             "idle installed ACK belongs to another scope"

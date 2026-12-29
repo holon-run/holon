@@ -245,6 +245,7 @@ async fn ready_admission_uses_the_published_message_without_owner_or_sqlite() ->
     let writes = writer.write_channel_admissions_for_tests()?;
     let ordinary = db.reader_pool_stats_for_tests().checkout_attempts;
     let preparation = db.preparation_pool_stats_for_tests().checkout_attempts;
+    let cache_misses = db.evidence_cache().stats().misses;
     let denied = crate::diagnostics::io_probe::DenyResourceReaders::new();
     let mut modified = message.clone();
     modified.body = MessageBody::Text {
@@ -268,10 +269,15 @@ async fn ready_admission_uses_the_published_message_without_owner_or_sqlite() ->
     assert_eq!(denied.attempts(), 0);
     drop(denied);
     assert_eq!(db.reader_pool_stats_for_tests().checkout_attempts, ordinary);
+    // `#6049` Stage 6: Ready Admission bypasses `MutationOwner::reserve()`,
+    // writer admissions, filesystem resource reads, and `ordinary` readers,
+    // performing one short `DEFERRED` checkout on `preparation_readers` per
+    // projection check with zero `VersionedEvidenceCache` body misses.
     assert_eq!(
         db.preparation_pool_stats_for_tests().checkout_attempts,
-        preparation
+        preparation + 2
     );
+    assert_eq!(db.evidence_cache().stats().misses, cache_misses);
     assert_eq!(writer.write_channel_admissions_for_tests()?, writes);
     assert!(Arc::ptr_eq(
         &owner.capture_ready_snapshot()?.unwrap(),
@@ -337,6 +343,7 @@ async fn ready_execution_uses_the_started_turn_without_owner_or_sqlite() -> Resu
     let writes = writer.write_channel_admissions_for_tests()?;
     let ordinary = db.reader_pool_stats_for_tests().checkout_attempts;
     let preparation = db.preparation_pool_stats_for_tests().checkout_attempts;
+    let cache_misses = db.evidence_cache().stats().misses;
     let denied = crate::diagnostics::io_probe::DenyResourceReaders::new();
     let captured = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -356,10 +363,16 @@ async fn ready_execution_uses_the_started_turn_without_owner_or_sqlite() -> Resu
     assert_eq!(denied.attempts(), 0);
     drop(denied);
     assert_eq!(db.reader_pool_stats_for_tests().checkout_attempts, ordinary);
+    // `#6049` Stage 6: Ready Execution bypasses `MutationOwner::reserve()`,
+    // writer admissions, filesystem resource reads, and `ordinary` readers,
+    // using bounded `preparation_readers` checkouts (1 context cut + 1 deletion
+    // fence verification on success, plus 1 context cut rejected before fence
+    // on mismatched `dispatch_turn_id`) with zero `VersionedEvidenceCache` misses.
     assert_eq!(
         db.preparation_pool_stats_for_tests().checkout_attempts,
-        preparation
+        preparation + 3
     );
+    assert_eq!(db.evidence_cache().stats().misses, cache_misses);
     assert_eq!(writer.write_channel_admissions_for_tests()?, writes);
     assert!(Arc::ptr_eq(
         &owner.capture_ready_snapshot()?.unwrap(),

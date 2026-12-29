@@ -4,11 +4,8 @@ use super::*;
 use crate::diagnostics::io_probe::{ContextCaptureMode, ContextCaptureStage as Stage};
 use crate::{
     context::{
-        acquire_durable_context_with_work_queue, completion_work_item_ids,
-        inputs::{
-            captured_work_item, pending_task_input_roots, selected_completion_brief_ids,
-            ContextInputs, ResidentContextInputs,
-        },
+        acquire_scoped_context_records, completion_work_item_ids,
+        inputs::{captured_work_item, pending_task_input_roots, ContextInputs},
         ContextAdmissionPlan, ContextConfig, ContextHistoryPreparation, ContextSnapshot,
     },
     domain::execution_protocol::ExecutionAttemptState,
@@ -21,14 +18,28 @@ use crate::{
         resident_task::CapturedTasks,
         task_reads::{active_task_request, context_task_request, TaskReadSnapshot},
     },
-    runtime_db::input_evidence_snapshot::{
-        InputEvidenceLoadRequest, InputEvidenceSnapshotError, InputWindowRequest,
+    runtime_db::{
+        cached_scoped_evidence_reader::{
+            CachedScopedEvidenceReader, PreviewAgentDeletingOrRetiredError, PreviewDeletionFence,
+            PreviewDeletionVerdict,
+        },
+        context_inputs::ContextDurableRead,
+        episode_snapshot::{
+            load_episode_memory_snapshot_in, verify_resident_episodes_current_in,
+            EpisodeMemoryLoadScope,
+        },
+        input_evidence_snapshot::{
+            InputEvidenceLoadRequest, InputEvidenceSnapshotError, InputWindowRequest,
+        },
     },
     types::TurnOwner,
 };
 
 mod preview;
-use preview::{ready_capture_outcome, ready_context_requires_preparation};
+use preview::{
+    map_scoped_preview_read_error, ready_capture_outcome, ready_context_requires_preparation,
+    resolve_preview_effective_state,
+};
 pub(super) use preview::{ContextToolFamilies, ContextToolPolicy};
 pub(in crate::runtime) fn preview_durable_state_matches_publication(
     persisted: &Arc<AgentState>,
@@ -55,6 +66,7 @@ struct PreparedLoadedContext {
     material: crate::prompt::ResourcePromptMaterial,
     tools: Option<(Vec<crate::tool::ToolSpec>, crate::tool::ApplyPatchSurface)>,
     admission_source_matches: bool,
+    deletion_fence: Option<PreviewDeletionFence>,
 }
 
 enum ContextPublication<'a> {
@@ -146,7 +158,7 @@ impl RuntimeHandle {
         dispatch_turn_id: &str,
         current_input_notice: Option<holon_context::assembly::CurrentInputNotice>,
     ) -> Result<EffectivePrompt> {
-        let mut prepared = match ContextCaptureMode::Execution
+        let retries = match ContextCaptureMode::Execution
             .measure_ready(
                 Stage::ReadyTurnCapture,
                 Box::pin(self.capture_ready_turn_context(
@@ -160,26 +172,78 @@ impl RuntimeHandle {
             )
             .await
         {
-            Ok(prepared) => prepared,
+            Ok(mut prepared) => {
+                anyhow::ensure!(
+                    prepared.snapshot.agent().current_turn_id.as_deref() == Some(dispatch_turn_id),
+                    "context execution differs from the original dispatch Turn"
+                );
+                prepared.snapshot.current_input_notice = current_input_notice.clone();
+                let prompt = self.project_loaded_context_prompt(prepared)?;
+                match self.verify_prompt_deletion_fence(prompt.deletion_fence.as_ref())? {
+                    PreviewDeletionVerdict::Valid => return Ok(prompt),
+                    PreviewDeletionVerdict::AgentDeletingOrRetired {
+                        status,
+                        deleting_in_progress,
+                    } => {
+                        return Err(PreviewAgentDeletingOrRetiredError {
+                            scope: self.inner.resources.scope.clone(),
+                            status,
+                            deleting_in_progress,
+                        }
+                        .into());
+                    }
+                    PreviewDeletionVerdict::TurnOrEvidenceDeletedConcurrently => {
+                        ContextPreparationRetries {
+                            unstable_acquisitions: 1,
+                            ..Default::default()
+                        }
+                    }
+                }
+            }
             Err(error) if ready_context_requires_preparation(&error) => {
-                self.prepare_loaded_context_snapshot(
-                    message,
-                    continuation,
-                    fallback_model,
-                    true,
-                    None,
-                    ContextPreparationRetries::after(&error),
-                )
-                .await?
+                ContextPreparationRetries::after(&error)
             }
             Err(error) => return Err(error),
         };
+        let mut prepared = self
+            .prepare_loaded_context_snapshot(
+                message,
+                continuation,
+                fallback_model,
+                true,
+                None,
+                retries,
+            )
+            .await?;
         anyhow::ensure!(
             prepared.snapshot.agent().current_turn_id.as_deref() == Some(dispatch_turn_id),
             "context execution differs from the original dispatch Turn"
         );
         prepared.snapshot.current_input_notice = current_input_notice;
-        self.project_loaded_context_prompt(prepared)
+        let prompt = self.project_loaded_context_prompt(prepared)?;
+        match self.verify_prompt_deletion_fence(prompt.deletion_fence.as_ref())? {
+            PreviewDeletionVerdict::Valid => Ok(prompt),
+            PreviewDeletionVerdict::AgentDeletingOrRetired {
+                status,
+                deleting_in_progress,
+            } => Err(PreviewAgentDeletingOrRetiredError {
+                scope: self.inner.resources.scope.clone(),
+                status,
+                deleting_in_progress,
+            }
+            .into()),
+            PreviewDeletionVerdict::TurnOrEvidenceDeletedConcurrently => Err(anyhow::Error::new(
+                ContextPreparationRetryExhausted,
+            )
+            .context(
+                crate::runtime_error::RuntimeError::new(
+                    crate::runtime_error::RuntimeErrorDomain::Conflict,
+                    "context_preparation_retry_exhausted",
+                    "Context preparation is waiting for stable configuration and dependencies",
+                )
+                .with_retryable(true),
+            )),
+        }
     }
 
     pub(super) async fn prepare_input_admission_tokens(
@@ -397,16 +461,33 @@ impl RuntimeHandle {
         let mut mutation = capture_mode
             .measure(Stage::OwnerAcquisition, self.begin_context_capture())
             .await?;
-        self.capture_loaded_context(
-            ContextPublication::Reserved(&mut mutation),
-            capture_mode,
-            message,
-            continuation,
-            fallback_model,
-            require_execution,
-            admission,
-        )
-        .await
+        let prepared = self
+            .capture_loaded_context(
+                ContextPublication::Reserved(&mut mutation),
+                capture_mode,
+                message,
+                continuation,
+                fallback_model,
+                require_execution,
+                admission,
+            )
+            .await?;
+        drop(mutation);
+        match self.verify_prompt_deletion_fence(prepared.deletion_fence.as_ref())? {
+            PreviewDeletionVerdict::Valid => Ok(prepared),
+            PreviewDeletionVerdict::AgentDeletingOrRetired {
+                status,
+                deleting_in_progress,
+            } => Err(PreviewAgentDeletingOrRetiredError {
+                scope: self.inner.resources.scope.clone(),
+                status,
+                deleting_in_progress,
+            }
+            .into()),
+            PreviewDeletionVerdict::TurnOrEvidenceDeletedConcurrently => {
+                Err(ContextDependencyChanged.into())
+            }
+        }
     }
 
     async fn capture_loaded_context(
@@ -428,6 +509,14 @@ impl RuntimeHandle {
         // retry eligibility must not exclude still-Open CallerAdmitted facts.
         let (mandatory_roots, record_limit, byte_limit) = self.context_input_evidence_policy()?;
         let scope = &self.inner.resources.scope;
+        if let Some(failure) = self.inner.runtime_db.last_input_preparation_failure(scope) {
+            return Err(InputEvidenceSnapshotError::PreparationFailed {
+                scope: scope.clone(),
+                detail: "loaded context input domain",
+                failure,
+            }
+            .into());
+        }
         let metadata_request = active_task_request();
         if let ContextPublication::Reserved(owner) = &mut publication {
             capture_mode
@@ -539,13 +628,20 @@ impl RuntimeHandle {
             capture_mode
                 .measure(
                     Stage::SchedulingPreparation,
-                    owner.prepare_owner_scheduling_request(
+                    owner.prepare_owner_scheduling_only_request(
                         &super::resident_scheduling::SchedulingCaptureRequest::current(),
                     ),
                 )
                 .await?;
         }
         let root = publication.root()?;
+        if root.token != resource_token {
+            let source =
+                self.context_resource_source_with_root(&root.state, &config_version, &root)?;
+            if &source != observation.source() {
+                return Err(ContextDependencyChanged.into());
+            }
+        }
         let planned_scheduling = match &publication {
             ContextPublication::Ready(_) => root.capture_context_scheduling_plan(scope)?,
             ContextPublication::Reserved(owner) => owner.capture_context_scheduling_plan()?,
@@ -582,7 +678,9 @@ impl RuntimeHandle {
             "planned context owner is missing from the qualified Work capture"
         );
         let completion_work_ids = completion_work_item_ids(bound_work.as_ref(), &projection)?;
-        let mut input_request = context_input_evidence_request_for_plan(
+        // Validate policy window bounds and task settlement coverage up front
+        // without hydrating closed-world ResidentInputEvidence (#6049 Stage 6).
+        let _ = context_input_evidence_request_for_plan(
             state,
             (require_execution || admission.is_some()).then_some(message),
             &config,
@@ -592,16 +690,9 @@ impl RuntimeHandle {
             byte_limit,
             admission,
         )?;
-        let pending_task_sources = pending_task_input_roots(&planned_tasks, state, &message.id)?;
-        input_request
-            .mandatory_roots
-            .extend(pending_task_sources.roots);
-        // Completion is its own owning path. Ordinary mandatory roots retain
-        // their strict meaning even when they name the same Brief or source.
-        input_request.selected_completion_brief_ids =
-            selected_completion_brief_ids(&planned_work, &completion_work_ids)?;
-        let completion_deliveries = if let ContextPublication::Reserved(owner) = &mut publication {
-            let deliveries =
+        let _ = pending_task_input_roots(&planned_tasks, state, &message.id)?;
+        let completion_deliveries =
+            if let ContextPublication::Reserved(owner) = &mut publication {
                 capture_mode
                     .measure(
                         Stage::CompletionDeliveryPreparation,
@@ -610,42 +701,15 @@ impl RuntimeHandle {
                             &completion_work_ids,
                         )),
                     )
-                    .await?;
-            // The owner adds the scheduler policy without changing the prompt selection.
-            capture_mode
-                .measure(
-                    Stage::InputPreparation,
-                    owner.prepare_owner_input_request(
-                        &input_request,
-                        config.recent_episode_candidates,
-                    ),
-                )
-                .await?;
-            deliveries
-        } else {
-            self.ready_completion_deliveries(
-                publication.root()?.as_ref(),
-                &planned_work,
-                &completion_work_ids,
-            )?
-        };
+                    .await?
+            } else {
+                self.ready_completion_deliveries(
+                    publication.root()?.as_ref(),
+                    &planned_work,
+                    &completion_work_ids,
+                )?
+            };
         let root = publication.root()?;
-        if matches!(&publication, ContextPublication::Ready(_))
-            && root
-                .episodes
-                .as_ref()
-                .is_none_or(|episodes| !episodes.covers(config.recent_episode_candidates))
-        {
-            return Err(ContextNeedsPreparation::Episodes.into());
-        }
-        let captured = root.capture_context_with_inputs_and_work_and_tasks(
-            &self.inner.runtime_db,
-            config.recent_episode_candidates,
-            &input_request,
-            &work_request,
-            &task_request,
-            planned_scheduling,
-        )?;
         if root.token != resource_token {
             // Preparation can publish a different Work selection after resources
             // were pinned. Revalidate only the inputs to the physical observation.
@@ -655,118 +719,200 @@ impl RuntimeHandle {
                 return Err(ContextDependencyChanged.into());
             }
         }
-        drop(root);
-        let work = captured
+        let current_work = root
             .work
             .as_ref()
-            .ok_or_else(|| crate::runtime::resident_work::WorkReadError::IncompleteLive)?;
-        validate_work_selection(&planned_work, work)?;
-        let tasks = captured
-            .tasks
+            .ok_or_else(|| crate::runtime::resident_work::WorkReadError::IncompleteLive)?
+            .capture(&work_request)?;
+        validate_work_selection(&planned_work, &current_work)?;
+        let current_tasks = capture_context_tasks(root.as_ref(), &task_request, scope)?.tasks;
+        validate_task_selection(&planned_tasks, &current_tasks)?;
+        let current_scheduling = root
+            .scheduling
             .as_ref()
-            .ok_or(crate::runtime::resident_task::TaskReadError::IncompleteActive)?;
-        validate_task_selection(&planned_tasks, tasks)?;
-        let state = captured.state.as_ref();
-        let identity_record = captured
+            .ok_or(super::resident_scheduling::SchedulingReadError::IncompleteLive)?;
+        if current_scheduling.scope() != &planned_work.scope
+            || current_scheduling.coverage().revision != planned_scheduling_revision
+        {
+            return Err(ContextDependencyChanged.into());
+        }
+        let identity_record = root
             .identity
-            .as_ref()
-            .context("context identity is not published")?;
+            .as_deref()
+            .context("context identity is not published")?
+            .clone();
         anyhow::ensure!(
-            identity_record.agent_id == state.id
-                && identity_record.incarnation == captured.token.identity_incarnation
+            identity_record.agent_id == root.state.id
+                && identity_record.incarnation == root.token.identity_incarnation
                 && identity_record.status == crate::types::AgentRegistryStatus::Active,
             "context identity is outside the active publication scope"
         );
+        let published_state = root.state.clone();
+        let resident_episodes = root.episodes.clone();
+        let captured_token = root.token;
+        drop(root);
+
         let identity =
-            AgentIdentityView::from_record(identity_record, &self.inner.default_agent_id);
-        let resident = captured.input_evidence.as_ref().ok_or_else(|| {
-            self.inner
-                .runtime_db
-                .unprepared_input_domain_error(scope, "loaded context input domain")
-        })?;
+            AgentIdentityView::from_record(&identity_record, &self.inner.default_agent_id);
 
         let tools = if admission.is_none() {
             let policy = match &publication {
                 ContextPublication::Ready(_) => self
-                    .ready_context_tool_policy(identity_record)
+                    .ready_context_tool_policy(&identity_record)
                     .ok_or(ContextNeedsPreparation::ToolPolicy)?,
                 ContextPublication::Reserved(_) => capture_mode
                     .measure_sync(Stage::ContextToolPolicyPreparation, || {
-                        self.prepare_context_tool_policy(identity_record)
+                        self.prepare_context_tool_policy(&identity_record)
                     })?,
             };
             Some(
-                self.captured_context_tools(state, fallback_model, policy)
+                self.captured_context_tools(&published_state, fallback_model, policy)
                     .await?,
             )
         } else {
             None
         };
-        anyhow::ensure!(
-            resident.scope == planned_tasks.scope,
-            "context request scope differs"
-        );
 
         let execution = capture_mode.measure_sync(Stage::WorkspacePublication, || {
             self.inner.runtime_db.with_workspace_context(|context| {
                 workspace::execution_snapshot_from_workspace_context(
-                    &state.execution_profile,
+                    &published_state.execution_profile,
                     &workspace,
-                    &state.attached_workspaces,
+                    &published_state.attached_workspaces,
                     context,
                 )
             })
         })?;
 
-        let admission_source_matches = if admission.is_some() {
-            if let Some(original) = resident.lookup_borrowed(Family::Message, &message.id)? {
-                let super::resident_input_evidence::PreparedInputEvidence::Message(original) =
-                    &original.record
-                else {
-                    anyhow::bail!("admission source differs from its captured Message key");
-                };
-                super::input_consumption::projection::input_projection_source_matches(
-                    original, message,
-                )
-            } else {
-                false
-            }
-        } else {
-            false
+        let read_label = match capture_mode {
+            ContextCaptureMode::Admission => "context.admission",
+            ContextCaptureMode::Execution => "context.execution",
+            ContextCaptureMode::Preview => "context.preview_loaded",
         };
         let acquisition_timer = crate::diagnostics::attribution::CONTEXT_ACQUIRE.start();
-        let acquired = capture_mode.measure_sync(Stage::ResidentCapture, || {
-            let scheduling = captured
-                .scheduling
-                .as_ref()
-                .ok_or(super::resident_scheduling::SchedulingReadError::IncompleteLive)?;
-            anyhow::ensure!(
-                scheduling.scope == planned_work.scope
-                    && scheduling.revision == planned_scheduling_revision,
-                "context Scheduling revision differs from its same-root plan"
-            );
-            let inputs = ResidentContextInputs::new(resident, work, state, triggers)?
-                .with_completion_deliveries(completion_deliveries.as_deref())
-                .with_tasks(tasks)?
-                .with_reference_warning_deduper(&self.inner.recent_turn_reference_warning_deduper);
-            if require_execution {
-                validate_context_execution(&inputs, state, message)?;
-            }
-            acquire_durable_context_with_work_queue(
-                &inputs,
-                state,
-                std::borrow::Cow::Owned(execution),
-                crate::context::ContextSnapshotSkills::Observed(observation.clone()),
-                message,
-                continuation,
-                &config,
-                history_policy,
-                &captured,
-                Some(projection),
-                admission,
-            )
-        })?;
+        let (records, admission_source_matches, deletion_fence) = capture_mode
+            .measure_sync(Stage::ResidentCapture, || {
+                self.inner
+                    .runtime_db
+                    .read_for_preparation_labelled(read_label, |tx| {
+                        let deletion_fence = if admission.is_none() {
+                            Some(PreviewDeletionFence::observe_tx(tx, scope)?)
+                        } else {
+                            None
+                        };
+                        let scope_read =
+                            ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
+                        if scope_read.facts().identity.as_ref() != Some(&identity_record) {
+                            return Err(ContextDependencyChanged.into());
+                        }
+                        let actual_control_revision = scope_read
+                            .facts()
+                            .control_revision
+                            .ok_or(ContextDependencyChanged)?;
+                        let persisted_state = scope_read
+                            .facts()
+                            .state
+                            .as_ref()
+                            .ok_or(ContextDependencyChanged)?;
+                        let effective_state =
+                            resolve_preview_effective_state(persisted_state, &published_state)?;
 
+                        let reader = CachedScopedEvidenceReader::new(
+                            tx,
+                            scope.clone(),
+                            &scope_read,
+                            super::versioned_domain::ScopeLiveness::ActiveOnly,
+                            Some(actual_control_revision),
+                        )
+                        .and_then(|reader| {
+                            reader.with_captured_work(
+                                &current_work,
+                                &effective_state,
+                                triggers,
+                                completion_deliveries.as_deref(),
+                            )
+                        })
+                        .and_then(|reader| reader.with_captured_tasks(&current_tasks))
+                        .and_then(|reader| {
+                            reader.with_scheduling_revision(scope, planned_scheduling_revision)
+                        })
+                        .map_err(map_scoped_preview_read_error)?
+                        .with_input_budget(&self.inner.input_evidence_budget)
+                        .with_reference_warning_deduper(
+                            &self.inner.recent_turn_reference_warning_deduper,
+                        );
+
+                        let admission_source_matches = if admission.is_some() {
+                            match reader.message_by_id(&message.id)? {
+                                Some(original) => {
+                                    super::input_consumption::projection::input_projection_source_matches(
+                                        &original, message,
+                                    )
+                                }
+                                None => false,
+                            }
+                        } else {
+                            false
+                        };
+
+                        if require_execution {
+                            validate_context_execution(&reader, &effective_state, message)?;
+                        }
+
+                        let episode_scope = EpisodeMemoryLoadScope {
+                            agent_id: scope.agent_id.clone(),
+                            identity_incarnation: scope.identity_incarnation,
+                        };
+                        let verified_episodes = resident_episodes
+                            .as_deref()
+                            .map(|episodes| {
+                                verify_resident_episodes_current_in(
+                                    tx,
+                                    &episode_scope,
+                                    &effective_state,
+                                    episodes,
+                                    config.recent_episode_candidates,
+                                )
+                            })
+                            .transpose()?
+                            .flatten();
+                        let episodes = match verified_episodes {
+                            Some(episodes) => {
+                                episodes.selected(config.recent_episode_candidates)?
+                            }
+                            None => load_episode_memory_snapshot_in(
+                                tx,
+                                &episode_scope,
+                                config.recent_episode_candidates,
+                                None,
+                            )?
+                            .require_current()?
+                            .episodes
+                            .into_iter()
+                            .map(Arc::new)
+                            .collect(),
+                        };
+
+                        let records = acquire_scoped_context_records(
+                            &reader,
+                            Arc::clone(&effective_state),
+                            message,
+                            continuation,
+                            &config,
+                            history_policy,
+                            episodes,
+                            crate::context::ContextAcquisitionReport::default(),
+                            Some(projection),
+                            admission,
+                        )?;
+                        Ok((records, admission_source_matches, deletion_fence))
+                    })
+            })?;
+
+        let acquired = records.into_durable_inputs(
+            std::borrow::Cow::Owned(execution),
+            crate::context::ContextSnapshotSkills::Observed(observation.clone()),
+        );
         let snapshot = acquired.observe_loaded(observation.clone())?;
         drop(acquisition_timer);
         #[cfg(test)]
@@ -784,21 +930,21 @@ impl RuntimeHandle {
                 .await;
         }
         anyhow::ensure!(
-            publication.root()?.token == captured.token,
+            publication.root()?.token == captured_token,
             "context publication changed during acquisition"
         );
         if !Arc::ptr_eq(&config_version, &self.inner.config_snapshot.load_full()) {
             return Err(ContextConfigurationChanged.into());
         }
         tracing::debug!(
-            agent_id = %state.id,
+            agent_id = %published_state.id,
             snapshot_id = snapshot.id(),
-            publication_generation = captured.token.generation,
+            publication_generation = captured_token.generation,
             resource_observation = snapshot.resources().generation,
             resource_generation = observation.generation(),
             resource_freshness = ?self.inner.resources.registry.freshness()?,
             resource_digest = %snapshot.resources().digest,
-            "captured context from the resident publication"
+            "captured context from single-layer scoped reader"
         );
         Ok(PreparedLoadedContext {
             snapshot,
@@ -809,7 +955,18 @@ impl RuntimeHandle {
             },
             tools,
             admission_source_matches,
+            deletion_fence,
         })
+    }
+
+    fn verify_prompt_deletion_fence(
+        &self,
+        fence: Option<&PreviewDeletionFence>,
+    ) -> Result<PreviewDeletionVerdict> {
+        let Some(fence) = fence else {
+            return Ok(PreviewDeletionVerdict::Valid);
+        };
+        fence.verify_before_return(&self.inner.runtime_db, true)
     }
 
     fn project_loaded_context_prompt(
@@ -821,6 +978,7 @@ impl RuntimeHandle {
             identity,
             material,
             tools,
+            deletion_fence,
             ..
         } = prepared;
         let observation = &material.observation;
@@ -850,6 +1008,7 @@ impl RuntimeHandle {
         )?
         .with_media_tool_defaults(&prompt_tools);
         prompt._resource_read_material = Some(material);
+        prompt.deletion_fence = deletion_fence;
         Ok(prompt)
     }
 }
@@ -1057,6 +1216,13 @@ fn validate_context_execution(
             && state.current_turn_id.as_deref() == Some(binding.turn_id.as_str()),
         "context execution input or turn changed"
     );
+    let source = inputs
+        .message_by_id(&binding.source_message_id)?
+        .ok_or_else(|| anyhow!("context execution source Message missing"))?;
+    anyhow::ensure!(
+        source.agent_id == state.id && source.id == message.id,
+        "context execution source Message differs from the captured binding"
+    );
     let activation_id = binding
         .activation_id
         .as_ref()
@@ -1097,3 +1263,6 @@ mod resource_read_tests;
 
 #[cfg(all(test, holon_lib_test_shard = "a"))]
 mod preview_stage3_tests;
+
+#[cfg(all(test, holon_lib_test_shard = "a"))]
+mod hot_context_stage6_tests;

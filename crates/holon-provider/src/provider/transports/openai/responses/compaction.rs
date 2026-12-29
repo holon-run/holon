@@ -99,6 +99,10 @@ impl ProviderDispatchGuard for AuxiliaryDispatchGuard<'_> {
             Err(AuxiliaryDispatchSkipped.into())
         }
     }
+
+    fn manages_shared_recovery(&self) -> bool {
+        self.0.manages_shared_recovery()
+    }
 }
 
 #[derive(Debug)]
@@ -541,7 +545,7 @@ pub async fn maybe_compact_openai_request_plan(
                     Some(error.to_string()),
                 )));
             }
-            if dispatch_guard.is_some()
+            if dispatch_guard.is_some_and(|guard| guard.manages_shared_recovery())
                 && matches!(
                     classify_provider_error(&error).kind,
                     ProviderFailureKind::Timeout

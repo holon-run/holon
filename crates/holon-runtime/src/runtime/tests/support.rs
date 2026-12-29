@@ -550,6 +550,7 @@ pub(crate) fn test_effective_prompt() -> EffectivePrompt {
         frozen_projection_budget: None,
         frozen_recent_message_limit: None,
         _resource_read_material: None,
+        deletion_fence: None,
         rendered: holon_context::effective_prompt::RenderedPrompt {
             cache_identity: crate::prompt::PromptCacheIdentity {
                 agent_id: "default".into(),

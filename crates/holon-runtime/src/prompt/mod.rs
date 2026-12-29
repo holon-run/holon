@@ -63,6 +63,8 @@ pub struct EffectivePrompt {
     pub(crate) frozen_projection_budget: Option<usize>,
     pub(crate) frozen_recent_message_limit: Option<usize>,
     pub(crate) _resource_read_material: Option<ResourcePromptMaterial>,
+    pub(crate) deletion_fence:
+        Option<crate::runtime_db::cached_scoped_evidence_reader::PreviewDeletionFence>,
 }
 
 impl std::ops::Deref for EffectivePrompt {
@@ -95,6 +97,7 @@ impl Clone for EffectivePrompt {
             frozen_projection_budget: self.frozen_projection_budget,
             frozen_recent_message_limit: self.frozen_recent_message_limit,
             _resource_read_material: material,
+            deletion_fence: self.deletion_fence.clone(),
         }
     }
 }
@@ -423,6 +426,7 @@ fn assemble_effective_prompt(
         frozen_projection_budget: Some(built_context.projection_budget),
         frozen_recent_message_limit: Some(built_context.recent_message_limit),
         _resource_read_material: None,
+        deletion_fence: None,
     })
 }
 

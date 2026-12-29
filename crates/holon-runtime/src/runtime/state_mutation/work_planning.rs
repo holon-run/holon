@@ -238,6 +238,10 @@ impl RuntimeMutation {
         }
         self.prepare_owner_scheduling_only_request(&SchedulingCaptureRequest::current())
             .await?;
+        if self.input_evidence.is_none() {
+            self.prepare_narrow_observer_inputs(Default::default())
+                .await?;
+        }
         {
             let tasks = super::super::task_reads::scheduler_task_request(
                 &request,
@@ -1002,7 +1006,7 @@ impl RuntimeMutation {
                 .recent_episode_candidates;
             self.prepare_owner_input_request(&request, limit).await?;
         } else {
-            self.prepare_owner_inputs(Default::default(), Default::default())
+            self.prepare_narrow_observer_inputs(Default::default())
                 .await?;
         }
         self.prepare_owner_scheduling_request(&SchedulingCaptureRequest::current())

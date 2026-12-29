@@ -81,6 +81,12 @@ pub trait ProviderDispatchGuard: Send + Sync + std::fmt::Debug {
         Ok(true)
     }
 
+    /// Whether this guard manages shared provider recovery/cooldown admission
+    /// across attempts (as opposed to a pure pre-send prompt validation fence).
+    fn manages_shared_recovery(&self) -> bool {
+        true
+    }
+
     fn after_response(&self, result: &anyhow::Result<ProviderTurnResponse>) -> anyhow::Result<()> {
         self.after_request(result.as_ref().map(Some))
     }

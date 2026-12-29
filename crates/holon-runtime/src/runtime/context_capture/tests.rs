@@ -1022,27 +1022,37 @@ async fn input_evidence_preparation_write_failure_surfaces_root_cause_in_context
         mutation.unprepare_input_evidence_fixture().await?;
     }
 
-    let message = MessageEnvelope::new(
-        &scope.agent_id,
-        MessageKind::OperatorPrompt,
-        MessageOrigin::Operator {
-            actor_id: None,
-            actor_display_name: None,
-        },
-        AuthorityClass::OperatorInstruction,
-        Priority::Normal,
-        MessageBody::Text {
-            text: "check input evidence error reporting".into(),
-        },
-    );
+    let message = runtime
+        .enqueue(MessageEnvelope::new(
+            &scope.agent_id,
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "check input evidence error reporting".into(),
+            },
+        ))
+        .await?;
+    {
+        let mut mutation = runtime.begin_mutation().await?;
+        mutation.unprepare_input_evidence_fixture().await?;
+    }
 
-    // 1. Genuinely unprepared domain (no prior failure recorded) reports NotPreparedYet
-    //    with agent/scope identifiers and retryable Interrupted settlement.
-    let not_prepared_err = runtime
-        .capture_ready_turn_context(&message, None, None, None, None)
-        .await
-        .err()
-        .expect("unprepared input domain must fail ready context capture");
+    // 1. Direct resident domain capture (no prior failure recorded) reports
+    //    NotPreparedYet with agent/scope identifiers and retryable Interrupted
+    //    settlement, while Stage 6 single-layer `capture_ready_turn_context`
+    //    succeeds directly from SQLite + `VersionedEvidenceCache` without
+    //    needing `AgentSnapshot.input_evidence`.
+    let not_prepared_err = {
+        let mutation = runtime.begin_mutation().await?;
+        mutation
+            .capture_input_evidence()
+            .expect_err("unprepared resident input domain must report NotPreparedYet")
+    };
     assert!(
         matches!(
             not_prepared_err.downcast_ref::<InputEvidenceSnapshotError>(),
@@ -1073,6 +1083,14 @@ async fn input_evidence_preparation_write_failure_surfaces_root_cause_in_context
         ),
         (QueueEntryStatus::Interrupted, "input_evidence_not_prepared")
     );
+    let admission_plan = ContextAdmissionPlan {
+        work_item_id: None,
+        token_budget: context_config().prompt_budget_estimated_tokens,
+    };
+    runtime
+        .capture_ready_turn_context(&message, None, None, Some(admission_plan), None)
+        .await
+        .expect("Stage 6 single-layer Admission capture succeeds without resident input_evidence");
 
     // 2. Inject a real SQLite storage write failure on `audit_events` so
     //    `runtime_db.prepared_input.audit` fails across multiple attempts.
@@ -1228,11 +1246,12 @@ async fn input_evidence_preparation_write_failure_surfaces_root_cause_in_context
         );
         mutation.unprepare_input_evidence_fixture().await?;
     }
-    let after_recovery_err = runtime
-        .capture_ready_turn_context(&message, None, None, None, None)
-        .await
-        .err()
-        .expect("unprepared after recovery should report NotPreparedYet");
+    let after_recovery_err = {
+        let mutation = runtime.begin_mutation().await?;
+        mutation
+            .capture_input_evidence()
+            .expect_err("unprepared resident domain after recovery should report NotPreparedYet")
+    };
     assert!(
         matches!(
             after_recovery_err.downcast_ref::<InputEvidenceSnapshotError>(),
@@ -1240,6 +1259,10 @@ async fn input_evidence_preparation_write_failure_surfaces_root_cause_in_context
         ),
         "stale failure leaked after recovery: {after_recovery_err:#}"
     );
+    runtime
+        .capture_ready_turn_context(&message, None, None, Some(admission_plan), None)
+        .await
+        .expect("single-layer context capture recovers once recorded storage write failure clears");
 
     Ok(())
 }

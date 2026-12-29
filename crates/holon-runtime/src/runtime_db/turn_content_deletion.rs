@@ -294,6 +294,11 @@ pub fn delete_turn_content(
         let deleted_at = holon_storage::codec::timestamp(now);
         let revision =
             bump_turn_revision_tx(tx, agent_id, &target.turn_id, true, true, now)?.summary;
+        let _ = holon_storage::sequences::allocate_runtime_sequence_tx(
+            tx,
+            super::cached_scoped_evidence_reader::TURN_CONTENT_DELETION_SEQUENCE_DOMAIN,
+            &holon_storage::sequences::agent_sequence_scope(agent_id),
+        )?;
         tx.execute(
             "UPDATE turn_records
                 SET content_deleted_at = ?3,

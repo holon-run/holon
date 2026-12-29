@@ -307,17 +307,23 @@ impl crate::runtime::RuntimeHandle {
                     {
                         return Ok(None);
                     }
-                    if crate::runtime_db::cached_scoped_evidence_reader::CachedScopedEvidenceReader::new(
-                        tx,
-                        domain.scope().clone(),
-                        &scope_read,
-                        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
-                        scope_read.facts().control_revision,
-                    )?
-                    .with_task_revision(domain.scope(), domain.coverage().revision)
-                    .is_err()
+                    if let Err(error) =
+                        crate::runtime_db::cached_scoped_evidence_reader::CachedScopedEvidenceReader::new(
+                            tx,
+                            domain.scope().clone(),
+                            &scope_read,
+                            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+                            scope_read.facts().control_revision,
+                        )?
+                        .with_task_revision(domain.scope(), domain.coverage().revision)
                     {
-                        return Ok(None);
+                        if matches!(
+                            error.downcast_ref::<crate::runtime_db::cached_scoped_evidence_reader::ScopedEvidenceReadError>(),
+                            Some(crate::runtime_db::cached_scoped_evidence_reader::ScopedEvidenceReadError::TaskPublicationMismatch { .. })
+                        ) {
+                            return Ok(None);
+                        }
+                        return Err(error);
                     }
                     let inputs =
                         crate::runtime_db::input_evidence_snapshot::prepare_captured_birth_inputs_tx(

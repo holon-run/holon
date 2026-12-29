@@ -776,6 +776,7 @@ impl RuntimeHandle {
                 },
                 tools,
                 admission_source_matches: false,
+                deletion_fence: Some(deletion_fence.clone()),
             },
             deletion_fence,
         ))
@@ -954,7 +955,7 @@ pub(super) fn ready_context_requires_preparation(error: &anyhow::Error) -> bool 
         )
 }
 
-fn map_scoped_preview_read_error(error: anyhow::Error) -> anyhow::Error {
+pub(super) fn map_scoped_preview_read_error(error: anyhow::Error) -> anyhow::Error {
     use crate::runtime_db::cached_scoped_evidence_reader::ScopedEvidenceReadError;
 
     match error.downcast_ref::<ScopedEvidenceReadError>() {
