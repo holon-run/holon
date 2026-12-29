@@ -73,11 +73,21 @@ impl ProjectionKey {
 pub(crate) struct ProjectionFailure {
     status: StatusCode,
     body: Value,
+    pub(super) state_diagnostic: Option<super::state::StateDiagnostic>,
 }
 
 impl ProjectionFailure {
-    fn leader_cancelled() -> Self {
+    pub(super) fn with_state_diagnostic(
+        mut self,
+        diagnostic: super::state::StateDiagnostic,
+    ) -> Self {
+        self.state_diagnostic = Some(diagnostic);
+        self
+    }
+
+    pub(super) fn leader_cancelled() -> Self {
         Self {
+            state_diagnostic: None,
             status: StatusCode::SERVICE_UNAVAILABLE,
             body: json!({
                 "ok": false,
@@ -107,7 +117,11 @@ impl ProjectionFailure {
 
 impl From<(StatusCode, Json<Value>)> for ProjectionFailure {
     fn from((status, Json(body)): (StatusCode, Json<Value>)) -> Self {
-        Self { status, body }
+        Self {
+            status,
+            body,
+            state_diagnostic: None,
+        }
     }
 }
 

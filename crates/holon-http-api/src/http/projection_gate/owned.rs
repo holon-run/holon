@@ -55,6 +55,7 @@ impl ProjectionBuildContext {
             });
         }
         receiver.await.map_err(|_| ProjectionFailure {
+            state_diagnostic: None,
             status: StatusCode::INTERNAL_SERVER_ERROR,
             body: json!({
                 "ok": false,
@@ -69,6 +70,7 @@ impl ProjectionBuildContext {
 impl ProjectionFailure {
     pub(super) fn deadline_exhausted() -> Self {
         Self {
+            state_diagnostic: None,
             status: StatusCode::SERVICE_UNAVAILABLE,
             body: json!({
                 "ok": false,

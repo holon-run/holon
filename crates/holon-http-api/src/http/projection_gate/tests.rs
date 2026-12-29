@@ -431,6 +431,7 @@ async fn failed_leader_releases_the_key_for_retry() {
                 started.notify_one();
                 release.notified().await;
                 Err(ProjectionFailure {
+                    state_diagnostic: None,
                     status: StatusCode::INTERNAL_SERVER_ERROR,
                     body: json!({ "error": "failed" }),
                 })
@@ -472,6 +473,7 @@ async fn failed_leader_releases_the_key_for_retry() {
 
 fn service_unavailable_failure() -> ProjectionFailure {
     ProjectionFailure {
+        state_diagnostic: None,
         status: StatusCode::SERVICE_UNAVAILABLE,
         body: json!({
             "error": "roster snapshot assembly exceeded the budget",
@@ -560,6 +562,7 @@ async fn non_retryable_or_non_503_failures_surface_instead_of_stale_fallback() {
         (
             "internal_server_error",
             ProjectionFailure {
+                state_diagnostic: None,
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 body: json!({ "error": "failed" }),
             },
@@ -569,6 +572,7 @@ async fn non_retryable_or_non_503_failures_surface_instead_of_stale_fallback() {
         (
             "non_retryable_quarantine_503",
             ProjectionFailure {
+                state_diagnostic: None,
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 body: json!({
                     "error": "runtime database is quarantined",
@@ -801,6 +805,7 @@ async fn agent_state_and_runtime_status_serve_bounded_stale_without_caching_read
 
         // Transient runtime_db_busy falls back to bounded stale bytes.
         let busy = ProjectionFailure {
+            state_diagnostic: None,
             status: StatusCode::SERVICE_UNAVAILABLE,
             body: json!({
                 "error": "runtime db busy",
@@ -817,6 +822,7 @@ async fn agent_state_and_runtime_status_serve_bounded_stale_without_caching_read
 
         // Identity-change/rename reconciliation must never be masked by stale bytes.
         let reconciling = ProjectionFailure {
+            state_diagnostic: None,
             status: StatusCode::SERVICE_UNAVAILABLE,
             body: json!({
                 "error": "reconciling",

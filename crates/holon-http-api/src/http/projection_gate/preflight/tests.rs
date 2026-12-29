@@ -510,6 +510,7 @@ async fn settled_protection_failure_precedes_an_expired_caller_deadline() {
         let _ = started_tx.send(());
         release_rx.blocking_recv().unwrap();
         Err(ProjectionFailure {
+            state_diagnostic: None,
             status: StatusCode::SERVICE_UNAVAILABLE,
             body: json!({"code": "runtime_db_quarantined", "retryable": false}),
         })
@@ -575,6 +576,7 @@ async fn protection_failure_is_observed_before_sent_result_is_consumed_or_droppe
         gate.preflight::<(), _>(deadline(), move |_| {
             released.blocking_recv().unwrap();
             Err(ProjectionFailure {
+                state_diagnostic: None,
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 body: json!({
                     "code": "runtime_db_quarantined",
