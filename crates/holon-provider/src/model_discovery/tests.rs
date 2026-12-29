@@ -960,7 +960,7 @@ fn opencode_go_listing_rejects_blank_or_duplicate_ids_and_accepts_empty() {
 fn maps_only_current_tencent_tokenhub_turn_models() {
     let payload: TencentTokenHubModelsResponse = serde_json::from_str(
         r#"{"data":[
-                {"id":"hy3"},
+                {"id":"hy4"},
                 {"id":"glm-5v-turbo"},
                 {"id":"deepseek-v4.1-flash"},
                 {"id":"deepseek-r1-0528"},
@@ -977,7 +977,7 @@ fn maps_only_current_tencent_tokenhub_turn_models() {
             .iter()
             .map(|model| model.model_ref.model.as_str())
             .collect::<Vec<_>>(),
-        ["deepseek-v4.1-flash", "hy3"]
+        ["deepseek-v4.1-flash", "hy4"]
     );
     assert!(models.iter().all(|model| {
         model.endpoint.is_none()
