@@ -224,6 +224,18 @@ class CatalogValidationTests(unittest.TestCase):
         self.assertEqual(sorted(connectors["agentinbox-feishu-mcp"]), ["0.2.0", "0.3.0"])
         self.assertEqual(sorted(connectors["agentinbox-wecom-mcp"]), ["0.1.0"])
         self.assertEqual(sorted(connectors["agentinbox-gitea-mcp"]), ["0.1.0"])
+        self.assertEqual(sorted(connectors["weibo"]), ["0.1.0", "0.1.1"])
+        self.assertEqual(connectors["weibo"]["0.1.0"]["auth"], {"type": "oauth"})
+        self.assertEqual(
+            connectors["weibo"]["0.1.1"]["auth"],
+            {
+                "type": "oauth",
+                "deviceCode": {
+                    "issuer": "https://cli.weibo.com",
+                    "deviceAuthorizationEndpoint": "https://open.weibo.com/cli/api/oauth/device/code",
+                },
+            },
+        )
 
         github = connectors["agentinbox-github-mcp"]["0.2.0"]
         self.assertEqual(github["protocol"], "mcp")

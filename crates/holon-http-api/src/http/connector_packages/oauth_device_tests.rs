@@ -12,7 +12,7 @@ use axum::{
     Json, Router,
 };
 use holon_runtime::mcp::oauth::{TestDnsOverrideGuard, TestLoopbackDeviceCodeGuard};
-use holon_runtime::mcp::packages::package_dir;
+use holon_runtime::mcp::packages::{load_package, package_dir, RemoteMcpOAuthDeviceCodeConfig};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -1405,4 +1405,316 @@ async fn package_device_code_security_rejections_send_zero_fallback_requests() {
         "custom spoof: {custom_err}"
     );
     assert_eq!(fallback_hits.load(Ordering::SeqCst), 0);
+}
+
+const CHECKED_IN_WEIBO_0_1_0_MANIFEST: &str =
+    include_str!("../../../../../connectors/weibo/0.1.0/connector.yaml");
+const CHECKED_IN_WEIBO_0_1_0_README: &str =
+    include_str!("../../../../../connectors/weibo/0.1.0/README.md");
+const CHECKED_IN_WEIBO_0_1_1_MANIFEST: &str =
+    include_str!("../../../../../connectors/weibo/0.1.1/connector.yaml");
+const CHECKED_IN_WEIBO_0_1_1_README: &str =
+    include_str!("../../../../../connectors/weibo/0.1.1/README.md");
+
+async fn install_weibo_official_versions(
+    app: &Router,
+    base_url: &str,
+    v010_manifest: &str,
+    v011_manifest: &str,
+) {
+    let files = vec![
+        (
+            "weibo/0.1.0/connector.yaml",
+            v010_manifest.as_bytes().to_vec(),
+        ),
+        (
+            "weibo/0.1.0/README.md",
+            CHECKED_IN_WEIBO_0_1_0_README.as_bytes().to_vec(),
+        ),
+        (
+            "weibo/0.1.1/connector.yaml",
+            v011_manifest.as_bytes().to_vec(),
+        ),
+        (
+            "weibo/0.1.1/README.md",
+            CHECKED_IN_WEIBO_0_1_1_README.as_bytes().to_vec(),
+        ),
+    ];
+    let version_entry = |version: &str, start: usize| {
+        json!({
+            "version": version,
+            "transport": "streamable_http",
+            "baseUrl": base_url,
+            "auth": { "type": "oauth" },
+            "permissions": ["tools"],
+            "requires": { "capabilities": ["mcp", "mcp-streamable-http"] },
+            "description": "README.md",
+            "files": files[start..start + 2].iter().map(|(path, bytes)| json!({
+                "path": path,
+                "bytes": bytes.len(),
+                "sha256": sha256_hex(bytes),
+            })).collect::<Vec<_>>(),
+        })
+    };
+    let index = json!({
+        "schema": 1,
+        "basePath": "/connectors/",
+        "source": { "repo": "holon-run/holon", "ref": "main", "sha": "0".repeat(40) },
+        "connectors": [{
+            "id": "weibo",
+            "name": "Weibo",
+            "summary": "Public Weibo posts, long-form content, and user information through the official Weibo remote MCP server.",
+            "protocol": "mcp",
+            "versions": [
+                version_entry("0.1.0", 0),
+                version_entry("0.1.1", 2),
+            ],
+        }],
+    });
+    let (origin, _hits, _catalog_handle) = serve_catalog(index, files).await;
+    let _origin = OriginGuard::new(&origin);
+    for version in ["0.1.0", "0.1.1"] {
+        let (status, body) = request_json(
+            app,
+            "POST",
+            "/api/control/connector-packages/install",
+            Some(json!({ "id": "weibo", "version": version })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "install weibo@{version}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn checked_in_weibo_0_1_1_package_enables_device_code_end_to_end_to_list_tools() {
+    let _lock = lock_origin().await;
+
+    // 1. Verify the unmodified checked-in weibo 0.1.0 and 0.1.1 packages install cleanly
+    //    and parse the expected auth.deviceCode fallback metadata through holon-runtime.
+    let real_home = tempdir().unwrap();
+    let real_app = router(test_state(real_home.path()));
+    install_weibo_official_versions(
+        &real_app,
+        "https://cli.weibo.com/mcp",
+        CHECKED_IN_WEIBO_0_1_0_MANIFEST,
+        CHECKED_IN_WEIBO_0_1_1_MANIFEST,
+    )
+    .await;
+
+    let verified_010 = load_package(
+        real_home.path(),
+        ConnectorPackageSource::Official,
+        "weibo",
+        "0.1.0",
+    )
+    .expect("load checked-in weibo 0.1.0");
+    assert_eq!(verified_010.lock.base_url, "https://cli.weibo.com/mcp");
+    assert_eq!(verified_010.oauth_device_code, None);
+
+    let verified_011 = load_package(
+        real_home.path(),
+        ConnectorPackageSource::Official,
+        "weibo",
+        "0.1.1",
+    )
+    .expect("load checked-in weibo 0.1.1");
+    assert_eq!(verified_011.lock.base_url, "https://cli.weibo.com/mcp");
+    assert_eq!(
+        verified_011.oauth_device_code,
+        Some(RemoteMcpOAuthDeviceCodeConfig {
+            issuer: "https://cli.weibo.com".into(),
+            device_authorization_endpoint: "https://open.weibo.com/cli/api/oauth/device/code"
+                .into(),
+        })
+    );
+
+    // 2. Drive the full HTTP/GUI flow with the checked-in manifests rewritten only to the
+    //    local Weibo-like mock servers: 0.1.0 stays unsupported, 0.1.1 returns supported:true,
+    //    auto-registers with response_types:["code"], saves credentials, and lists tools.
+    let home = tempdir().unwrap();
+    let state = test_state(home.path());
+    let default_agent = state.host.ensure_default_agent_identity().unwrap().agent_id;
+    let app = router(state);
+
+    let (mock, _server) =
+        start_mock_oauth_server(false, TokenPollBehavior::ApproveAfterPending).await;
+    mock.require_registration_redirect
+        .store(true, Ordering::SeqCst);
+    mock.require_registration_code.store(true, Ordering::SeqCst);
+    *mock.response_types_supported.lock().unwrap() = Some(vec!["code".into()]);
+    *mock.grant_types_supported.lock().unwrap() = Some(vec![
+        "urn:ietf:params:oauth:grant-type:device_code".into(),
+        "refresh_token".into(),
+    ]);
+    *mock.resource_scopes_supported.lock().unwrap() = Some(vec!["mcp".into()]);
+
+    let (fallback_endpoint, fallback_hits, fallback_forms, _fallback_server) =
+        start_fallback_device_server(
+            mock.device_code.clone(),
+            mock.user_code.clone(),
+            mock.base.clone(),
+            None,
+        )
+        .await;
+    let _loopback_guard =
+        TestLoopbackDeviceCodeGuard::allow([mock.issuer(), fallback_endpoint.clone()]);
+
+    assert!(
+        !CHECKED_IN_WEIBO_0_1_0_MANIFEST.contains("deviceCode:"),
+        "weibo 0.1.0 must remain unchanged without auth.deviceCode"
+    );
+    let sim_v010_manifest = CHECKED_IN_WEIBO_0_1_0_MANIFEST.replacen(
+        "baseUrl: https://cli.weibo.com/mcp",
+        &format!("baseUrl: {}", mock.resource()),
+        1,
+    );
+    assert_ne!(sim_v010_manifest, CHECKED_IN_WEIBO_0_1_0_MANIFEST);
+
+    let sim_v011_manifest = CHECKED_IN_WEIBO_0_1_1_MANIFEST
+        .replacen(
+            "baseUrl: https://cli.weibo.com/mcp",
+            &format!("baseUrl: {}", mock.resource()),
+            1,
+        )
+        .replacen(
+            "issuer: https://cli.weibo.com",
+            &format!("issuer: {}", mock.issuer()),
+            1,
+        )
+        .replacen(
+            "deviceAuthorizationEndpoint: https://open.weibo.com/cli/api/oauth/device/code",
+            &format!("deviceAuthorizationEndpoint: {fallback_endpoint}"),
+            1,
+        );
+    assert!(sim_v011_manifest.contains(&format!("baseUrl: {}", mock.resource())));
+    assert!(sim_v011_manifest.contains(&format!("issuer: {}", mock.issuer())));
+    assert!(
+        sim_v011_manifest.contains(&format!("deviceAuthorizationEndpoint: {fallback_endpoint}"))
+    );
+
+    install_weibo_official_versions(
+        &app,
+        &mock.resource(),
+        &sim_v010_manifest,
+        &sim_v011_manifest,
+    )
+    .await;
+
+    let (status, v010_caps) = request_json(
+        &app,
+        "GET",
+        "/api/control/connector-packages/official/weibo/0.1.0/oauth/device",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "weibo 0.1.0 caps: {v010_caps}");
+    assert_eq!(v010_caps["supported"], json!(false));
+
+    let (status, v011_caps) = request_json(
+        &app,
+        "GET",
+        "/api/control/connector-packages/official/weibo/0.1.1/oauth/device",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "weibo 0.1.1 caps: {v011_caps}");
+    assert_eq!(v011_caps["supported"], json!(true));
+    assert_eq!(v011_caps["issuer"], json!(mock.issuer()));
+    assert_eq!(v011_caps["scopes_supported"], json!(["mcp"]));
+    assert_eq!(v011_caps["default_scopes"], json!(["mcp"]));
+    assert_eq!(
+        v011_caps["default_registration_redirect_uri"],
+        json!("http://127.0.0.1:8765/callback")
+    );
+    assert_eq!(mock.registration_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(fallback_hits.load(Ordering::SeqCst), 0);
+
+    let (status, start_body) = request_json(
+        &app,
+        "POST",
+        "/api/control/connector-packages/official/weibo/0.1.1/oauth/device/start",
+        Some(json!({ "profile": "weibo-011" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "start: {start_body}");
+    assert_eq!(mock.registration_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.registrations.load(Ordering::SeqCst), 1);
+    let registered = mock.last_registration.lock().unwrap().clone().unwrap();
+    assert_eq!(registered["response_types"], json!(["code"]));
+    assert_eq!(
+        registered["redirect_uris"],
+        json!(["http://127.0.0.1:8765/callback"])
+    );
+    assert_eq!(
+        registered["grant_types"],
+        json!([
+            "urn:ietf:params:oauth:grant-type:device_code",
+            "refresh_token"
+        ])
+    );
+    assert_eq!(registered["token_endpoint_auth_method"], json!("none"));
+    assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.device_requests.load(Ordering::SeqCst), 0);
+    let device_forms = fallback_forms.lock().unwrap().clone();
+    assert_eq!(device_forms.len(), 1);
+    assert_eq!(
+        device_forms[0].get("scope").map(String::as_str),
+        Some("mcp")
+    );
+    assert_eq!(
+        device_forms[0].get("client_id").map(String::as_str),
+        Some("mock-dcr-client")
+    );
+
+    let job_id = start_body["job"]["id"].as_str().unwrap();
+    let job = wait_for_terminal_job(&app, job_id).await;
+    assert_eq!(job["status"], json!("completed"), "job: {job}");
+    let store = load_credential_store_at(&credential_store_path(home.path())).unwrap();
+    assert!(store.profiles.contains_key("weibo-011"));
+
+    let (status, put_body) = request_json(
+        &app,
+        "PUT",
+        "/api/control/connectors/weibo",
+        Some(json!({
+            "transport": "package",
+            "source": "official",
+            "id": "weibo",
+            "version": "0.1.1",
+            "protocol": "mcp",
+            "mcp_transport": "streamable_http",
+            "credential_profile": "weibo-011",
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "put connector: {put_body}");
+
+    let (status, bind_body) = request_json(
+        &app,
+        "PUT",
+        &format!("/api/control/agents/{default_agent}/connectors/weibo/binding"),
+        Some(json!({
+            "tools": ["*"],
+            "events": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "bind connector: {bind_body}");
+
+    let (status, tools_body) = request_json(
+        &app,
+        "GET",
+        &format!("/api/control/agents/{default_agent}/connectors/weibo/tools"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "list tools: {tools_body}");
+    let tools = tools_body["tools"].as_array().expect("tools array");
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["name"] == json!("search_weibo")),
+        "expected search_weibo tool in list response: {tools_body}"
+    );
 }

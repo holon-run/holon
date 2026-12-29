@@ -470,6 +470,15 @@ class ConnectorCatalogTests(unittest.TestCase):
             ["0.1.0"],
         )
         self.assertEqual(
+            [v["version"] for v in by_id["weibo"]["versions"]],
+            ["0.1.0", "0.1.1"],
+        )
+        for weibo_version in by_id["weibo"]["versions"]:
+            self.assertEqual(weibo_version["auth"], {"type": "oauth"})
+        weibo_011 = next(v for v in by_id["weibo"]["versions"] if v["version"] == "0.1.1")
+        self.assertIn("weibo/0.1.1/connector.yaml", [f["path"] for f in weibo_011["files"]])
+        self.assertIn("weibo/0.1.1/README.md", [f["path"] for f in weibo_011["files"]])
+        self.assertEqual(
             [(v["version"], v["args"]) for v in by_id["agentinbox-github-mcp"]["versions"]],
             [
                 ("0.2.0", ["-y", "@holon-run/agentinbox-plugin-github@0.2.0"]),

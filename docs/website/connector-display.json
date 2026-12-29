@@ -274,11 +274,12 @@
     },
     "weibo": {
       "zh-CN": {
-        "summary": "通过微博官方远程 MCP 服务读取公开微博正文、长文与用户信息（OAuth Device Code 认证，当前需预先手动注册客户端）。",
-        "note": "当前 Holon 的自动动态客户端注册与目录包 Device Code 一键登录尚不兼容微博，需先手动注册客户端并用 CLI 登录；步骤见包 README 与 holon#6058。"
+        "summary": "通过微博官方远程 MCP 服务读取公开微博正文、长文与用户信息（支持 OAuth Device Code 认证）。",
+        "note": "weibo 0.1.1 声明了 auth.deviceCode 元数据，仅包含 #6068 的 Holon 版本可安装并支持 Web GUI 一键 Device Code 登录；不含 #6068 的旧版 Holon 会拒绝 deviceCode，请固定安装 weibo@0.1.0（--version 0.1.0）并按包 README 手动登录。"
       },
       "en": {
-        "summary": "Read public Weibo posts, long-form content, and user information through the official Weibo remote MCP server (OAuth Device Code; requires a pre-registered client on current Holon)."
+        "summary": "Read public Weibo posts, long-form content, and user information through the official Weibo remote MCP server (OAuth Device Code).",
+        "note": "weibo 0.1.1 declares auth.deviceCode metadata and requires a Holon build including #6068 (enabling one-click Web GUI Device Code login); older Holon builds reject deviceCode and must pin weibo@0.1.0 (--version 0.1.0) with the manual CLI flow in the package README."
       }
     }
   }
