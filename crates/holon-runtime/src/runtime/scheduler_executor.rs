@@ -1977,18 +1977,75 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         }
         let preparation_roots = self.planner_preparation_roots(&persisted_message)?;
         let planning_now = self.runtime.now();
-        let read = Box::new(
-            planning_guard
-                .as_mut()
-                .expect("planning reservation")
-                .prepare_scheduler_read(
-                    Some(&persisted_message),
-                    preparation_roots,
-                    std::collections::BTreeSet::from([persisted_message.id.clone()]),
-                    planning_now,
-                )
-                .await?,
-        );
+        let read = match planning_guard
+            .as_mut()
+            .expect("planning reservation")
+            .prepare_scheduler_read(
+                Some(&persisted_message),
+                preparation_roots,
+                std::collections::BTreeSet::from([persisted_message.id.clone()]),
+                planning_now,
+            )
+            .await
+        {
+            Ok(read) => Box::new(read),
+            Err(prepare_err) => {
+                let invalid_replay = self
+                    .runtime
+                    .inner
+                    .runtime_db
+                    .transitions()
+                    .load_execution_protocol_state_if_initialized(&persisted_message.agent_id)?
+                    .and_then(|protocol| {
+                        protocol
+                            .attempts
+                            .values()
+                            .filter(|attempt| {
+                                attempt.state
+                                    == crate::domain::execution_protocol::ExecutionAttemptState::Interrupted
+                                    && attempt.source_message_id.as_deref()
+                                        == Some(persisted_message.id.as_str())
+                            })
+                            .find_map(|attempt| {
+                                self.runtime
+                                    .inner
+                                    .runtime_db
+                                    .task_result_settlements()
+                                    .interrupted_attached_turn_id(
+                                        &persisted_message.agent_id,
+                                        &attempt.attempt_id,
+                                        &persisted_message.id,
+                                    )
+                                    .err()
+                                    .and_then(|error| {
+                                        error
+                                            .downcast::<
+                                                crate::runtime_db::task_result_settlement::live_turn::InterruptedReplaySourceInvalid,
+                                            >()
+                                            .ok()
+                                    })
+                            })
+                    });
+                if let Some(invalid) = invalid_replay {
+                    drop(planning_guard.take());
+                    if let Some(event) = scheduler::pending_interrupted_replay_source_advisory(
+                        &self.runtime.inner.storage,
+                        &persisted_message,
+                        &invalid,
+                    )? {
+                        self.runtime.append_original_audit_event(event).await?;
+                    }
+                    return Ok(ControlFlow::Break(PrepareMessageOutcome::Poll(
+                        self.defer_or_quarantine_queue_head(
+                            &candidate,
+                            QueueHeadNoProgressCause::InterruptedReplaySourceInvalid,
+                        )
+                        .await?,
+                    )));
+                }
+                return Err(prepare_err);
+            }
+        };
         let inputs = &read.inputs;
         if read.state.as_ref() != &candidate.prior_state
             || super::provider_recovery::captured_message(inputs, &candidate.message.id)?.as_ref()

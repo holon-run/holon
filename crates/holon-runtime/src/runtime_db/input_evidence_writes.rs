@@ -169,6 +169,29 @@ pub(crate) fn merge_input_evidence_delta(
             into.pruned_keys.push(key);
         }
     }
+    for brief in delta.observer_briefs {
+        if let Some(slot) = into
+            .observer_briefs
+            .iter_mut()
+            .find(|existing| existing.id == brief.id)
+        {
+            *slot = brief;
+        } else {
+            into.observer_briefs.push(brief);
+        }
+    }
+    for (work_item_id, record) in delta.observer_work_executions {
+        if let Some((_, slot)) = into
+            .observer_work_executions
+            .iter_mut()
+            .find(|(existing_id, _)| existing_id == &work_item_id)
+        {
+            *slot = record;
+        } else {
+            into.observer_work_executions.push((work_item_id, record));
+        }
+    }
+    into.execution_partition_initialized |= delta.execution_partition_initialized;
     Ok(())
 }
 

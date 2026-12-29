@@ -99,11 +99,17 @@ impl RuntimeMutation {
             },
         };
 
-        let root = self.capture_published_root()?;
+        let published = self
+            .runtime
+            .inner
+            .mutation_owner
+            .capture()?
+            .context("Scheduling preparation requires a published owner root")?;
         anyhow::ensure!(
-            root.state.as_ref() == &self.candidate.state,
+            published.state.as_ref() == &self.candidate.state,
             "Scheduling preparation cannot publish a private candidate"
         );
+        let root = self.capture_published_root()?;
         let scope = self.input_evidence_scope();
         if let Some(scheduling) = &root.scheduling {
             anyhow::ensure!(

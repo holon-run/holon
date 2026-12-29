@@ -62,10 +62,17 @@ async fn assert_boundary_execution_unchanged(
             .work_items[work_item_id],
         record
     );
-    assert_eq!(
-        observe_execution(runtime, work_item_id).await?.as_ref(),
-        observed
-    );
+    if runtime
+        .runtime_db()
+        .agent_identities()
+        .latest(&observed.locator.scope.agent_id)?
+        .is_some_and(|identity| identity.incarnation == observed.locator.scope.identity_incarnation)
+    {
+        assert_eq!(
+            observe_execution(runtime, work_item_id).await?.as_ref(),
+            observed
+        );
+    }
     Ok(())
 }
 

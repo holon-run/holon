@@ -373,10 +373,14 @@ async fn idle_scheduler_prepares_its_window_and_replans_new_queue_input() -> Res
     ));
     let prepared = runtime.prepare_idle_scheduler_projection().await?.unwrap();
     assert!(prepared.observability_briefs.is_empty());
-    // Stage 4/7 (#6049): `prepare_scheduler_read` acquires its narrow `RecentBriefs`
-    // cut directly via `DEFERRED` SQLite + `VersionedEvidenceCache` without
-    // mutating or overwriting `AgentSnapshot.scheduler_observer`.
-    assert!(runtime.capture_scheduler_projection().await.is_err());
+    // Stage 7 (#6049): when `scheduler_observer` was unpublished (`None`),
+    // `prepare_scheduler_read` prepares the bounded observer window (`<= 64`
+    // briefs + canonical work executions) so subsequent observer reads succeed.
+    assert!(runtime
+        .capture_scheduler_projection()
+        .await?
+        .observability_briefs
+        .is_empty());
 
     runtime
         .enqueue(MessageEnvelope::new(
@@ -416,7 +420,9 @@ async fn control_preflight_refusal_never_retains_an_unattempted_cancellation() -
     mutation.current = None;
     let error = mutation.commit_control(&prepared).await.unwrap_err();
     assert!(
-        error.to_string().contains("not prepared"),
+        error
+            .to_string()
+            .contains("Current active roles need preparation"),
         "expected Current preflight refusal, got: {error:#}"
     );
     drop(mutation);

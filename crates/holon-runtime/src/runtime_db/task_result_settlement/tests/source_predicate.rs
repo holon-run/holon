@@ -17,7 +17,7 @@ fn source_loan_capture(
     };
 
     db.transaction(|tx| {
-        let identity = AgentIdentityRecord::new(
+        let mut identity = AgentIdentityRecord::new(
             &scope.agent_id,
             AgentKind::Named,
             AgentVisibility::Public,
@@ -26,6 +26,7 @@ fn source_loan_capture(
             None,
             None,
         );
+        identity.incarnation = scope.identity_incarnation;
         upsert_agent_identity_tx(tx, &identity)?;
         upsert_agent_state_tx(tx, &AgentState::new(&scope.agent_id))?;
         let mut facts = Vec::new();
@@ -47,29 +48,28 @@ fn source_loan_capture(
                 });
             }
         }
-        register_committed_input_evidence_tx(tx, scope, &facts)?;
-        let req = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
+        let registration = register_committed_input_evidence_tx(tx, scope, &facts)?;
+        let records =
+            crate::runtime_db::input_evidence_snapshot::qualified_records_for_test_registration_tx(
+                tx,
+                scope,
+                &facts,
+                &registration,
+            )?;
+        Ok(Arc::new(CapturedInputEvidence {
             query: None,
-            windows: Vec::new(),
-            mandatory_roots: facts.iter().map(CanonicalInputEvidence::key).collect(),
-            interrupted_sources: Default::default(),
             selected_completion_brief_ids: Default::default(),
-            record_limit: 4096,
-            byte_limit: 4 * 1024 * 1024,
-        };
-        let crate::runtime_db::input_evidence_snapshot::InputEvidenceBootstrapSnapshot::Current(
-            snap,
-        ) = crate::runtime_db::input_evidence_snapshot::load_input_evidence_snapshot_tx(
-            tx, scope, &req,
-        )?
-        else {
-            anyhow::bail!("source_predicate test scope retired");
-        };
-        Ok(Arc::new(
-            snap.resident
-                .with_budget(ledger.clone())?
-                .capture_for_request(&req)?,
-        ))
+            completion_source_observations: Default::default(),
+            recovery_source_absences: Default::default(),
+            execution: Default::default(),
+            scope: scope.clone(),
+            budget: Some(ledger.clone()),
+            windows: Vec::new(),
+            records,
+            unavailable: Default::default(),
+            turn_transcript_keys: Default::default(),
+            message_turn_keys: Default::default(),
+        }))
     })
 }
 

@@ -1195,6 +1195,8 @@ fn register_committed_input_evidence_inner_tx(
     }
     let mut verified_attempts = Vec::new();
     let mut final_revisions = BTreeMap::new();
+    let mut observer_briefs = Vec::new();
+    let mut observer_work_executions = Vec::new();
     for supplied in &actual_records {
         let supplied = supplied.as_ref();
         let key = supplied.key();
@@ -1230,6 +1232,16 @@ fn register_committed_input_evidence_inner_tx(
         } else {
             canonical_input::write_tx(tx, scope, &key)?.0
         };
+        if !replay_append {
+            match &actual {
+                CanonicalInputEvidence::Brief(brief) => observer_briefs.push(brief.clone()),
+                CanonicalInputEvidence::WorkExecution {
+                    work_item_id,
+                    record,
+                } => observer_work_executions.push((work_item_id.clone(), record.clone())),
+                _ => {}
+            }
+        }
         if let CanonicalInputEvidence::Attempt(attempt) = actual {
             verified_attempts.push(attempt);
         }
@@ -1240,7 +1252,7 @@ fn register_committed_input_evidence_inner_tx(
     for attempt in &verified_attempts {
         let _ = attempt_turn::for_current(tx, scope, &binding, attempt)?;
     }
-    if !replay_append
+    let execution_partition_initialized = !replay_append
         && records.iter().any(|record| {
             matches!(
                 record,
@@ -1248,8 +1260,8 @@ fn register_committed_input_evidence_inner_tx(
                     | CanonicalInputEvidence::Outcome(_)
                     | CanonicalInputEvidence::WorkExecution { .. }
             )
-        })
-    {
+        });
+    if execution_partition_initialized {
         let initialized: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM execution_protocol_partitions WHERE agent_id=?1)",
             [&scope.agent_id],
@@ -1270,7 +1282,51 @@ fn register_committed_input_evidence_inner_tx(
             .unwrap_or_default(),
         revisions: final_revisions.into_iter().collect(),
         pruned_keys: Vec::new(),
+        observer_briefs,
+        observer_work_executions,
+        execution_partition_initialized,
     })
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn qualified_records_for_test_registration_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    facts: &[CanonicalInputEvidence],
+    registration: &CommittedInputRegistration,
+) -> Result<Vec<Arc<QualifiedInputEvidence>>> {
+    let binding = binding_on(tx, scope)?;
+    let revisions: BTreeMap<&Key, u64> = registration
+        .revisions
+        .iter()
+        .map(|(key, revision)| (key, *revision))
+        .collect();
+    let mut records = Vec::with_capacity(facts.len());
+    for fact in facts {
+        let key = fact.key();
+        let expected_revision = *revisions
+            .get(&key)
+            .context("test registration omitted canonical fact revision")?;
+        let fingerprint = fingerprint_on(tx, &scope.agent_id, &key)?
+            .context("test registration fingerprint missing")?;
+        let observed = observe_input_qualification_tx(tx, scope, &binding, &key, fingerprint)?;
+        ensure!(
+            observed.revision == expected_revision,
+            "test registration canonical revision drifted"
+        );
+        let prepared = prepare_record_on(tx, &scope.agent_id, &key, observed.canonical)?;
+        records.push(Arc::new(qualified(
+            scope,
+            key,
+            observed.revision,
+            observed.digest,
+            observed.fingerprint,
+            prepared,
+            observed.attempt_turn_proof,
+        )?));
+    }
+    Ok(records)
 }
 
 /// Exact surviving projection keys touched by the caller's original transaction,
@@ -5339,6 +5395,7 @@ pub(super) fn publish_pruned_input_evidence_tx(
             .unwrap_or_default(),
         revisions: Vec::new(),
         pruned_keys,
+        ..Default::default()
     })
 }
 

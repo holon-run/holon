@@ -107,10 +107,19 @@ fn compare_input(
         scopes,
         revisions,
         pruned_keys,
+        observer_briefs,
+        observer_work_executions,
+        execution_partition_initialized,
     } = left;
     assert_eq!(scopes, &right.scopes);
     assert_eq!(revisions, &right.revisions);
     assert_eq!(pruned_keys, &right.pruned_keys);
+    assert_eq!(observer_briefs, &right.observer_briefs);
+    assert_eq!(observer_work_executions, &right.observer_work_executions);
+    assert_eq!(
+        execution_partition_initialized,
+        &right.execution_partition_initialized
+    );
     for observed_scope in scopes.iter().chain(right.scopes.iter()) {
         ensure!(observed_scope == scope, "Input registration scope differs");
     }

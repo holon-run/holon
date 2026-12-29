@@ -71,18 +71,18 @@ impl SchedulerObserverFacts {
         &self.scope == scope
     }
 
-    pub(crate) fn with_committed(
-        &self,
+    pub(crate) fn with_committed_arc(
+        this: &Arc<Self>,
         scope: &InputEvidenceScope,
         briefs: &[BriefRecord],
         execution_protocol: Option<&ExecutionProtocolState>,
-        pruned_keys: &[InputEvidenceKey],
-    ) -> Result<Option<Self>> {
+        delta: &super::resident_input_evidence::CommittedInputRegistration,
+    ) -> Result<Option<Arc<Self>>> {
         ensure!(
-            self.belongs_to(scope),
+            this.belongs_to(scope),
             "scheduler observer facts belong to a different scope"
         );
-        for brief in briefs {
+        for brief in briefs.iter().chain(delta.observer_briefs.iter()) {
             ensure!(
                 brief.agent_id == scope.agent_id,
                 "committed Brief crossed agent scope"
@@ -94,41 +94,74 @@ impl SchedulerObserverFacts {
                 "committed ExecutionProtocolState crossed agent scope"
             );
         }
-        let pruned_brief_ids: std::collections::BTreeSet<&str> = pruned_keys
+        let pruned_brief_ids: std::collections::BTreeSet<&str> = delta
+            .pruned_keys
             .iter()
             .filter(|key| key.family == InputEvidenceFamily::Brief)
             .map(|key| key.id.as_str())
             .collect();
-        let had_full_window = self.recent_briefs.len() >= super::scheduler::SCHEDULER_BRIEF_LIMIT;
+        let pruned_work_ids: std::collections::BTreeSet<&str> = delta
+            .pruned_keys
+            .iter()
+            .filter(|key| key.family == InputEvidenceFamily::WorkExecution)
+            .map(|key| key.id.as_str())
+            .collect();
+        let had_full_window = this.recent_briefs.len() >= super::scheduler::SCHEDULER_BRIEF_LIMIT;
         if had_full_window
-            && self
+            && this
                 .recent_briefs
                 .iter()
                 .any(|brief| pruned_brief_ids.contains(brief.id.as_str()))
         {
-            // A full top-17 window lost a member; mark unpublished so the next
-            // observer/scheduler preparation refills the exact top-17 tail.
+            // A full top-64 window lost a member; mark unpublished so the next
+            // observer/scheduler preparation refills the exact top-64 tail.
             return Ok(None);
         }
-        if briefs.is_empty() && execution_protocol.is_none() && pruned_brief_ids.is_empty() {
-            return Ok(Some(self.clone()));
+        if briefs.is_empty()
+            && delta.observer_briefs.is_empty()
+            && execution_protocol.is_none()
+            && delta.observer_work_executions.is_empty()
+            && !delta.execution_partition_initialized
+            && pruned_brief_ids.is_empty()
+            && pruned_work_ids.is_empty()
+        {
+            return Ok(Some(Arc::clone(this)));
         }
-        let mut merged: Vec<Arc<BriefRecord>> = self
+        let mut merged: Vec<Arc<BriefRecord>> = this
             .recent_briefs
             .iter()
             .filter(|brief| !pruned_brief_ids.contains(brief.id.as_str()))
             .cloned()
             .collect();
-        for brief in briefs {
+        for brief in briefs.iter().chain(delta.observer_briefs.iter()) {
             if !pruned_brief_ids.contains(brief.id.as_str()) {
                 merged.push(Arc::new(brief.clone()));
             }
         }
-        let execution_work_items = match execution_protocol {
+        let mut execution_work_items = match execution_protocol {
             Some(protocol) => Some(protocol.work_items.clone()),
-            None => self.execution_work_items.clone(),
+            None => this.execution_work_items.clone(),
         };
-        Ok(Some(Self::new(scope.clone(), merged, execution_work_items)))
+        if delta.execution_partition_initialized && execution_work_items.is_none() {
+            execution_work_items = Some(BTreeMap::new());
+        }
+        for (work_item_id, record) in &delta.observer_work_executions {
+            if !pruned_work_ids.contains(work_item_id.as_str()) {
+                execution_work_items
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(work_item_id.clone(), record.clone());
+            }
+        }
+        if let Some(items) = execution_work_items.as_mut() {
+            for id in &pruned_work_ids {
+                items.remove(*id);
+            }
+        }
+        let next = Self::new(scope.clone(), merged, execution_work_items);
+        if &next == this.as_ref() {
+            return Ok(Some(Arc::clone(this)));
+        }
+        Ok(Some(Arc::new(next)))
     }
 
     pub(crate) fn latest_success_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {

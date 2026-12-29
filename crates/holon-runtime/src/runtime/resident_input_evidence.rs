@@ -535,11 +535,17 @@ pub(crate) struct CommittedEvidenceRemoval {
 /// Lightweight write-transaction acknowledgement of canonical SQLite
 /// `input_evidence_revision` and tombstone assignments (`#6049`, Stage 7),
 /// replacing closed-world `CommittedInputEvidenceDelta` resident sync glue.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct CommittedInputRegistration {
     pub scopes: Vec<InputEvidenceScope>,
     pub revisions: Vec<(InputEvidenceKey, u64)>,
     pub pruned_keys: Vec<InputEvidenceKey>,
+    pub observer_briefs: Vec<crate::types::BriefRecord>,
+    pub observer_work_executions: Vec<(
+        String,
+        crate::domain::execution_protocol::WorkItemExecutionRecord,
+    )>,
+    pub execution_partition_initialized: bool,
 }
 
 impl CommittedInputRegistration {

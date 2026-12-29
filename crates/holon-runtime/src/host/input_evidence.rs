@@ -338,13 +338,14 @@ impl RuntimeHost {
                 continue;
             };
             let mut scheduler_observer = if let Some(observer) = prepared.scheduler_observer {
-                match observer.with_committed(
+                match SchedulerObserverFacts::with_committed_arc(
+                    &observer,
                     scope,
                     &effects.briefs,
                     effects.execution_protocol.as_ref(),
-                    &effects.input_evidence_delta.pruned_keys,
+                    &effects.input_evidence_delta,
                 ) {
-                    Ok(observer) => observer.map(Arc::new),
+                    Ok(observer) => observer,
                     Err(error) => {
                         preparation_error = Some(error);
                         None

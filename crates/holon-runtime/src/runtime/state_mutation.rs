@@ -1268,11 +1268,24 @@ impl RuntimeMutation {
                                 && scope_read.facts().control_revision.is_some(),
                             "pending mutation canonical State changed during Message lookup"
                         );
+                        let liveness =
+                            if scope_read
+                                .facts()
+                                .identity
+                                .as_ref()
+                                .is_some_and(|identity| {
+                                    identity.status == crate::types::AgentRegistryStatus::Deleting
+                                })
+                            {
+                                ScopeLiveness::ActiveOrDeletingRecovery
+                            } else {
+                                ScopeLiveness::ActiveOnly
+                            };
                         let reader = CachedScopedEvidenceReader::new(
                             tx,
                             scope.clone(),
                             &scope_read,
-                            ScopeLiveness::ActiveOnly,
+                            liveness,
                             scope_read.facts().control_revision,
                         )?;
                         reader
@@ -2328,6 +2341,7 @@ impl RuntimeMutation {
                     .effects
                     .briefs
                     .iter()
+                    .chain(delta.observer_briefs.iter())
                     .any(|brief| brief.agent_id != primary_scope.agent_id)
                 || committed
                     .effects
@@ -2338,14 +2352,13 @@ impl RuntimeMutation {
             let next = if foreign_input_scope {
                 Err(anyhow!("committed input effects crossed agent scope"))
             } else {
-                observer
-                    .with_committed(
-                        &primary_scope,
-                        &committed.effects.briefs,
-                        committed.effects.execution_protocol.as_ref(),
-                        &delta.pruned_keys,
-                    )
-                    .map(|next| next.map(Arc::new))
+                super::resident_state::SchedulerObserverFacts::with_committed_arc(
+                    observer,
+                    &primary_scope,
+                    &committed.effects.briefs,
+                    committed.effects.execution_protocol.as_ref(),
+                    delta,
+                )
             };
             match next {
                 Ok(next) => self.scheduler_observer = next,

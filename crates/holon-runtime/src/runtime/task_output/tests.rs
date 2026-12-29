@@ -336,7 +336,6 @@ async fn standalone_message_ack_and_prune_keep_task_revision_unchanged_and_rejec
         consistent_poll.task_output_status(&queued.id)?,
         TaskStatus::Completed
     );
-    drop(consistent_poll);
 
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     runtime.runtime_db().transaction(|tx| {
@@ -348,12 +347,46 @@ async fn standalone_message_ack_and_prune_keep_task_revision_unchanged_and_rejec
         )?;
         Ok(())
     })?;
-    let stitch_err = runtime
+    let inconsistent_err = runtime
         .capture_run_once_statuses(&session)
-        .expect_err("pruned born message on another connection must not stitch with stale root");
+        .expect_err("raw tombstone alongside live canonical message must fail closed");
+    assert!(
+        format!("{inconsistent_err:#}").contains("pruned evidence reappeared"),
+        "unexpected tombstone-vs-live-row error: {inconsistent_err:#}"
+    );
+    runtime.runtime_db().transaction(|tx| {
+        tx.execute(
+            "DELETE FROM input_evidence_prune_tombstones
+             WHERE agent_id = 'default' AND identity_incarnation = 1
+               AND family = 'message' AND record_id = ?1",
+            [&committed_msg.id],
+        )?;
+        crate::runtime_db::input_evidence_snapshot::prune_input_evidence_for_test_tx(
+            tx,
+            &consistent_poll.tasks.scope,
+            &[
+                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+                    &committed_msg.id,
+                ),
+            ],
+        )?;
+        Ok(())
+    })?;
+    let stitch_err = runtime
+        .runtime_db()
+        .read_for_preparation(|tx| {
+            crate::runtime_db::task_snapshot::validate_run_once_input_cut_tx(
+                tx,
+                &consistent_poll.tasks.scope,
+                &consistent_poll.inputs,
+            )
+        })
+        .expect_err("pruned born message on another connection must not stitch with earlier cut");
     assert!(
         format!("{stitch_err:#}").contains("RunOnce Input record changed or was pruned"),
         "unexpected cross-view error: {stitch_err:#}"
     );
+    drop(consistent_poll);
     Ok(())
 }
