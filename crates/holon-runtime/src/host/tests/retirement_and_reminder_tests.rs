@@ -762,9 +762,15 @@ async fn deleted_holder_worktree_resolution_resumes_multiple_legacy_stops() {
         let _ = host.execute_deletion_job(job).await;
         let stopped = db.agent_deletions().latest_for_agent(&child.agent_id).unwrap().unwrap();
         assert_eq!(stopped.status, AgentDeletionStatus::NeedsAttention, "{stopped:?}");
+        assert_eq!(stopped.phase, AgentDeletionPhase::Workspace, "{stopped:?}");
+        assert!(
+            !stopped.cleanup_deferred.iter().any(|r| r == "worktree_retained"),
+            "non-force CleanupRepair must not auto-retain unresolved legacy worktrees: {stopped:?}"
+        );
         let error = stopped.last_error.as_deref().unwrap();
         assert!(error.contains("worktree_identity_missing"), "{error}");
         let id = ["legacy-a", "legacy-b"].into_iter().find(|id| error.contains(id)).unwrap();
+        assert!(db.execution_root_entries().get(id).unwrap().unwrap().removed_at.is_none());
         let (identity, resumed, _) = host.resolve_agent_deletion(
             &child.agent_id,
             crate::types::AgentDeletionResolution::QuarantineWorktree { execution_root_id: id.into() },
@@ -778,6 +784,62 @@ async fn deleted_holder_worktree_resolution_resumes_multiple_legacy_stops() {
     host.execute_deletion_job(job).await.unwrap();
     assert_eq!(db.agent_deletions().latest_for_agent(&child.agent_id).unwrap().unwrap().status,
         AgentDeletionStatus::Completed);
+
+    // Explicit `--force` takeover of a stopped `CleanupRepair` job still auto-retains
+    // the unresolved legacy worktree and converges to `Completed` (#6037).
+    let force_child = retained_cleanup_fixture(&host, "deleted-legacy-force-takeover");
+    db.execution_root_entries().upsert(&crate::types::ExecutionRootEntry {
+        execution_root_id: "legacy-force".into(),
+        workspace_id: workspace.workspace_id.clone(),
+        filesystem_path: workspace.workspace_anchor.join("legacy-force"),
+        root_kind: crate::system::WorkspaceProjectionKind::GitWorktreeRoot,
+        worktree: None,
+        created_at: Utc::now(),
+        removed_at: None,
+    }).unwrap();
+    db.workspace_occupancies().upsert(&crate::types::WorkspaceOccupancyRecord {
+        occupancy_id: "occ-legacy-force".into(),
+        execution_root_id: "legacy-force".into(),
+        workspace_id: workspace.workspace_id.clone(),
+        holder_agent_id: force_child.agent_id.clone(),
+        access_mode: crate::system::WorkspaceAccessMode::ExclusiveWrite,
+        acquired_at: Utc::now(),
+        released_at: None,
+    }).unwrap();
+    let mut force_deleted = force_child.clone();
+    force_deleted.status = AgentRegistryStatus::Deleted;
+    force_deleted.deleted_at = Some(Utc::now());
+    db.agent_identities().upsert(&force_deleted).unwrap();
+    host.cache_agent_identity(&force_deleted).unwrap();
+    let (_, repair_job, _) = db.agent_deletions().begin(
+        &force_child.agent_id, force_deleted.revision, "legacy_residue_scanner", false
+    ).unwrap();
+    let repair_deletion_id = repair_job.deletion_id.clone();
+    assert!(host.execute_deletion_job(repair_job).await.is_err());
+    let parked = db.agent_deletions().latest_for_agent(&force_child.agent_id).unwrap().unwrap();
+    assert_eq!(parked.status, AgentDeletionStatus::NeedsAttention, "{parked:?}");
+    assert!(parked.last_error.as_deref().unwrap().contains("worktree_identity_missing"));
+
+    let (_, takeover_job, _) = host.begin_force_delete_agent(
+        &force_child.agent_id,
+        crate::host::ForceDeleteSubmitOptions {
+            expected_incarnation: force_deleted.incarnation,
+            reason: "converge legacy cleanup repair via force takeover".into(),
+            confirm: true,
+            cascade_supervised_children: false,
+            archive: false,
+            confirmation_token: None,
+            control_principal: "trusted_local_operator".into(),
+            declared_caller_agent_id: None,
+        },
+    ).await.unwrap();
+    assert_eq!(takeover_job.deletion_id, repair_deletion_id);
+    assert_eq!(takeover_job.mode, AgentDeletionMode::CleanupRepair);
+    assert!(takeover_job.force_delete_audit.is_some());
+    host.execute_deletion_job(takeover_job).await.unwrap();
+    let converged = db.agent_deletions().latest_for_agent(&force_child.agent_id).unwrap().unwrap();
+    assert_eq!(converged.status, AgentDeletionStatus::Completed);
+    assert!(converged.cleanup_deferred.iter().any(|r| r == "worktree_retained"), "{converged:?}");
 }
 
 #[cfg(holon_lib_test_shard = "d")]
