@@ -1,0 +1,17 @@
+formatVersion: 1
+id: readwise-mcp
+version: 0.1.0
+name: Readwise MCP
+summary: Readwise highlights, Reader documents, tags, and Readwise Books through the official Readwise hosted MCP server.
+description: README.md
+protocol: mcp
+transport: streamable_http
+baseUrl: https://mcp2.readwise.io/mcp
+auth:
+  type: oauth
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-streamable-http

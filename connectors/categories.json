@@ -4,6 +4,7 @@
     "notion",
     "slack",
     "todoist-mcp",
+    "readwise-mcp",
     "playwright-mcp",
     "chrome-devtools-mcp",
     "context7-mcp",
@@ -226,6 +227,9 @@
     ],
     "weibo": [
       "communication"
+    ],
+    "readwise-mcp": [
+      "productivity"
     ]
   }
 }

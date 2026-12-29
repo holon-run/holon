@@ -436,6 +436,7 @@ class ConnectorCatalogTests(unittest.TestCase):
                 "notion",
                 "okx-mcp",
                 "playwright-mcp",
+                "readwise-mcp",
                 "slack",
                 "todoist-mcp",
                 "upbit-public",
