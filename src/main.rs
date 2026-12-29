@@ -7285,6 +7285,52 @@ async fn handle_agent_command(
             )
             .await
         }
+        Some(AgentCommands::Invocation {
+            invocation_id,
+            wait_ms,
+            output,
+        }) => {
+            let output = holon::cli::resolve_json_output(json, output)?;
+            let client = remote_client.ok_or_else(|| {
+                clap::Error::raw(
+                    clap::error::ErrorKind::InvalidValue,
+                    "agent invocation requires an explicit nonlocal --profile",
+                )
+            })?;
+            let (context, _) = control_caller_context()?;
+            let client = client
+                .clone()
+                .with_caller_agent_id(context.as_ref().map(|c| c.caller_agent_id.clone()))?;
+            let path = format!("/control/remote-invocations/{invocation_id}");
+            let start = tokio::time::Instant::now();
+            let budget = std::time::Duration::from_millis(wait_ms);
+            let mut result: serde_json::Value = client
+                .get_control_json(&path)
+                .await
+                .context("remote invocation unavailable or not supported by this daemon")?;
+            while result["status"] == "pending" && start.elapsed() < budget {
+                let remaining = budget.saturating_sub(start.elapsed());
+                let Ok(next) = tokio::time::timeout(remaining, async {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    client.get_control_json(&path).await
+                })
+                .await
+                else {
+                    break;
+                };
+                result = next?;
+            }
+            let status = result["status"]
+                .as_str()
+                .context("missing invocation status")?;
+            let reply = result["reply"].as_str().unwrap_or_default();
+            emit_agent_command_output(
+                output,
+                context.is_some(),
+                &result,
+                &format!("{invocation_id} {status} {reply}"),
+            )
+        }
         Some(AgentCommands::Send {
             target_agent_id,
             message,
@@ -7557,6 +7603,43 @@ fn parse_invoke_model_spec(spec: &str) -> Result<holon::types::AgentModelRequest
     })
 }
 
+async fn accept_remote_message(
+    client: &LocalClient,
+    target: &str,
+    message: String,
+    invoke: bool,
+    output: AgentOutputFormat,
+    agent_mode: bool,
+) -> Result<()> {
+    let request = serde_json::json!({"target_agent_id":target, "message":message, "invoke":invoke});
+    let receipt: serde_json::Value = client
+        .post_control_json("/control/remote-messages", &request)
+        .await
+        .map_err(|error| {
+            annotate_remote_write_ambiguity(
+                client,
+                if invoke { "agent invoke" } else { "agent send" },
+                "inspect the remote transcript before retrying",
+                error
+                    .context("remote message unavailable; daemon must support cross-node messages"),
+            )
+        })?;
+    let key = if invoke {
+        "invocation_id"
+    } else {
+        "delivery_id"
+    };
+    let id = receipt[key]
+        .as_str()
+        .context("missing remote acceptance ID")?;
+    emit_agent_command_output(
+        output,
+        agent_mode,
+        &receipt,
+        &format!("accepted {key}={id} for agent {target}"),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_agent_send(
     config: &AppConfig,
@@ -7576,6 +7659,17 @@ async fn handle_agent_send(
         .as_ref()
         .map(|ctx| ctx.caller_agent_id.clone());
     let client = client_or_local(config, remote_client, caller_id.clone())?;
+    if client.is_remote() && from.is_none() {
+        return accept_remote_message(
+            &client,
+            &target_agent_id,
+            read_cli_text_input(message, stdin, "message")?,
+            false,
+            output,
+            invocation_context.is_some(),
+        )
+        .await;
+    }
     let sender_agent_id = resolve_required_control_caller(
         &client,
         "holon agent send",
@@ -7669,6 +7763,17 @@ async fn handle_agent_invoke(
         .into());
     }
     let client = client_or_local(config, remote_client, caller_id.clone())?;
+    if client.is_remote() && from.is_none() && !new_subagent {
+        return accept_remote_message(
+            &client,
+            agent.as_deref().context("missing remote target")?,
+            read_cli_text_input(message, stdin, "message")?,
+            true,
+            output,
+            invocation_context.is_some(),
+        )
+        .await;
+    }
     let caller_agent_id = resolve_required_control_caller(
         &client,
         "holon agent invoke",

@@ -1,4 +1,9 @@
-Send one durable asynchronous message to an existing authorized agent.
+Send one durable asynchronous message to an existing authorized agent (`agent_id`).
+
+Only to answer an admitted remote invocation marked `remote_reply`, set
+`remote_reply: true`, omit `agent_id` and do not forward. Use the original
+`reply_context_id` when multiple routes exist. Only the first reply is stored;
+never address a remote declaration as a local agent.
 
 Sending succeeds when the runtime persistently accepts the delivery. It does
 not create a task handle, wait for a reply, or mean that the target finished

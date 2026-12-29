@@ -1013,6 +1013,7 @@ fn startup_recovery_settles_delivery_state_for_orphaned_and_indeterminate_claims
         holon_storage::agent_message_delivery::insert_delivery_tx(
             tx,
             &AgentMessageDeliveryRecord {
+                remote: None,
                 delivery_id: delivery_id.into(),
                 target_agent_id: agent_id.into(),
                 message_chain_id: None,

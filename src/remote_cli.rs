@@ -1171,18 +1171,13 @@ fn validate_remote_targets_and_inputs(profile_name: &str, command: &Commands) ->
             Some(AgentCommands::Send {
                 target_agent_id,
                 from,
+                forward,
+                reply_context_id,
+                correlation_id,
+                idempotency_key,
                 ..
             }) => {
-                let Some(sender) = from.as_deref() else {
-                    return Err(usage_error(
-                        ErrorKind::MissingRequiredArgument,
-                        format!(
-                            "remote profile `{profile_name}` requires explicit `--from <SENDER_AGENT_ID>` for `holon agent send`; \
-                             for an operator instruction use `holon --profile {profile_name} prompt --agent <target> <text>`"
-                        ),
-                    ));
-                };
-                if sender == "self" {
+                if from.as_deref() == Some("self") {
                     return Err(usage_error(
                         ErrorKind::InvalidValue,
                         format!(
@@ -1191,16 +1186,38 @@ fn validate_remote_targets_and_inputs(profile_name: &str, command: &Commands) ->
                         ),
                     ));
                 }
-                validate_remote_agent_id("--from", sender)?;
+                if let Some(sender) = from {
+                    validate_remote_agent_id("--from", sender)?;
+                } else if *forward
+                    || reply_context_id.is_some()
+                    || correlation_id.is_some()
+                    || idempotency_key.is_some()
+                    || target_agent_id == "self"
+                {
+                    return Err(usage_error(ErrorKind::InvalidValue, "cross-node send requires an existing target and does not accept peer routing, correlation or idempotency options"));
+                }
                 validate_remote_agent_id("target_agent_id", target_agent_id)?;
+            }
+            Some(AgentCommands::Invocation { invocation_id, .. }) => {
+                if invocation_id.is_empty()
+                    || !invocation_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                {
+                    return Err(usage_error(
+                        ErrorKind::InvalidValue,
+                        "invalid invocation ID",
+                    ));
+                }
             }
             Some(AgentCommands::Invoke {
                 from,
                 agent,
                 new_subagent,
+                reply_timeout_ms,
                 ..
             }) => {
-                let Some(delegator) = from.as_deref() else {
+                if from.is_none() && *new_subagent {
                     return Err(usage_error(
                         ErrorKind::MissingRequiredArgument,
                         format!(
@@ -1208,8 +1225,8 @@ fn validate_remote_targets_and_inputs(profile_name: &str, command: &Commands) ->
                              for an operator instruction use `holon --profile {profile_name} prompt --agent <target> <text>`"
                         ),
                     ));
-                };
-                if delegator == "self" {
+                }
+                if from.as_deref() == Some("self") {
                     return Err(usage_error(
                         ErrorKind::InvalidValue,
                         format!(
@@ -1218,7 +1235,11 @@ fn validate_remote_targets_and_inputs(profile_name: &str, command: &Commands) ->
                         ),
                     ));
                 }
-                validate_remote_agent_id("--from", delegator)?;
+                if let Some(delegator) = from {
+                    validate_remote_agent_id("--from", delegator)?;
+                } else if reply_timeout_ms.is_some() || agent.as_deref() == Some("self") {
+                    return Err(usage_error(ErrorKind::InvalidValue, "cross-node invoke requires an existing target; wait separately with `agent invocation <ID> --wait-ms <MS>`"));
+                }
                 if !*new_subagent {
                     let Some(target) = agent.as_deref() else {
                         return Err(usage_error(

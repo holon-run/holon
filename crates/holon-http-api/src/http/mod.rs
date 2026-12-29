@@ -1019,6 +1019,11 @@ pub fn router(state: AppState) -> Router {
                 control::prompt_body_limit,
             )),
         )
+        .route("/control/remote-messages", post(control::remote_message))
+        .route(
+            "/control/remote-invocations/{id}",
+            get(control::remote_invocation),
+        )
         .route(
             "/control/agents/{agent_id}/send-message",
             post(control::control_send_agent_message),

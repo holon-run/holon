@@ -559,6 +559,38 @@
     "aliases": []
   },
   {
+    "path": "agent.invocation",
+    "positionals": [
+      {
+        "name": "invocation_id",
+        "value_name": "INVOCATION_ID",
+        "index": null,
+        "required": true
+      }
+    ],
+    "flags": [
+      {
+        "long": "output",
+        "short": null,
+        "default_value": "auto",
+        "possible_values": [
+          "auto",
+          "json",
+          "text"
+        ],
+        "required": false
+      },
+      {
+        "long": "wait-ms",
+        "short": null,
+        "default_value": "0",
+        "possible_values": null,
+        "required": false
+      }
+    ],
+    "aliases": []
+  },
+  {
     "path": "agent.invoke",
     "positionals": [
       {

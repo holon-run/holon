@@ -302,8 +302,27 @@ older daemon rather than dropping the declaration or retrying the write.
 
 Use `agent send --from peer-a` for asynchronous acceptance (not completion)
 or `agent invoke --from peer-a` for delegation with its existing wait and
-`--new-subagent` rules. Both roles are remote. Until #6054, missing `--from`
-or `--from self` is a usage error, not a request to switch to `prompt`.
+`--new-subagent` rules. Both roles are remote. `--from self` is invalid.
+
+### Cross-node messages (#6054)
+
+With an explicit nonlocal profile and an existing target, omit `--from` to
+send an ordinary message, not an operator instruction:
+
+```sh
+holon --profile lab agent send peer-b "Record this"
+holon --profile lab agent invoke --agent peer-b "Reply with the status"
+# Copy invocation_id from the acceptance receipt before waiting.
+holon --profile lab agent invocation "$id"
+holon --profile lab agent invocation "$id" --wait-ms 10000
+```
+
+Only invoke returns an `invocation_id`. Query again as the same authenticated
+principal after a timeout (`pending`), disconnect or daemon restart. Waiting
+is foreground only; it never cancels, resends or spawns a Task. A reply is
+not proof that the requested work finished. Unknown, deleted or unauthorized
+handles are unavailable, including after same-name recreation. Missing support
+on older servers is an error. `--new-subagent` still requires `--from`.
 No command falls back to local or retries an uncertain write; inspect the
 remote transcript before deciding whether to resend.
 
@@ -321,7 +340,7 @@ remote transcript before deciding whether to resend.
 | `queue {messages,inspect,promote,inject,discard,dispositions,dead-letter ack}` | `/api/agents/{id}/queue/messages*`, `/api/control/agents/{id}/queue/dispositions`, `POST .../dead-letters/{msg}/ack` | Explicit `--agent` required (`--agent self` rejected with exit 2); `discard` preserves `--reason`/`--confirm`, `dead-letter ack` preserves `--incarnation` | Non-idempotent writes (`inject`, `discard`) never auto-retry and annotate uncertain transport errors with `queue inspect` guidance |
 | `task {run,input,stop}`, `work-item {create,pick,update,complete}`, `timer {create,edit,pause,resume,cancel}` | `/api/control/agents/{id}/{tasks,work-items,timers}*`; explicit `--agent` required on remote | `--report-file` / text read explicitly on client; `task run --workdir` is daemon-interpreted and rejects relative paths on remote; local `HOLON_CALLER_SOURCE_*` bindings are stripped | Preserves server admission and authority class; uncertain write timeouts never auto-replay |
 | `prompt` | `POST /api/control/agents/{id}/prompt`; explicit `--agent` required on remote | Remote operator `OperatorInstruction`; valid caller is trace-only | Malformed or partial caller or missing/invalid target exits 2 before networking with empty stdout. A known caller requires provenance support before POST. |
-| `agent send`, `agent invoke` | `POST /api/control/agents/{from}/{send-message,invoke}`; explicit `--from` required on remote even when local caller env is set | Sender/delegator and target roles resolve on selected remote node; local `HOLON_CALLER_SOURCE_*` stripped; `--stdin` / message text read on client | Missing `--from`, `self`, malformed caller env, or invalid target exits 2 with zero delivery; legal local caller A + explicit `--from B` is allowed; server audits `control_principal` separately from `declared_caller` |
+| `agent send`, `agent invoke`, `agent invocation` | With `--from`: `POST /api/control/agents/{from}/{send-message,invoke}`; otherwise `POST /api/control/remote-messages`, `GET /api/control/remote-invocations/{id}` | Only explicit roles resolve remotely; local source bindings stripped; message read on client | `--from self`, malformed caller or invalid target exits 2; caller A + explicit `--from B` is allowed; declarations never authenticate |
 | `agent enqueue` | `POST /api/control/agents/{id}/enqueue`; explicit `--agent` required on remote even when local caller env is set | Target resolves on selected remote node; local `HOLON_CALLER_SOURCE_*` stripped | Before sending any write, reads `GET /api/control/runtime/status` to verify `control_protocol_version >= 1` and `product_version` matches proven #5828 baseline `>= v0.64.0-beta.20261224` (or `> 0.64.0` / exact same post-#5820 build); older, missing, or indistinguishable `0.64.0` builds are rejected before delivery with upgrade prompt (never probed with writes or redirected to another channel) |
 | `inbox *` (all 16 leaves), `connector *` (all 6 leaves) | `/api/control/agents/{id}/inbox/*`, `/api/control/agents/{id}/connectors*`, `/api/control/connectors/{id}/sessions*`; explicit `--agent` required on all agent-scoped leaves | `--args-stdin` reads explicit JSON object on client; `connector call` treated as potential remote write | Never falls back to local default or local caller; preserves remote bindings and approval/grant checks |
 | `skills *` (all 12 leaves), `template {catalog,show}` | `/api/skills/*`, `/api/agents/{id}/skills`, `/api/control/agents/{id}/skills/*`, `/api/templates/catalog*`; explicit `--agent` required for agent-scoped skills | `skills add`/`install` without `--remote` never probes local filesystem: relative paths exit 2, absolute paths go to daemon, bare names on `skills install` stay `Named` | `skills update` polls `GET /api/jobs/{id}` on the same remote client |

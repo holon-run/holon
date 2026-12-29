@@ -357,8 +357,28 @@ impl AgentMessageAuthorityVersion {
     }
 }
 
+/// Target-owned extension of a delivery, not a peer Task or a local sender.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
+pub struct RemoteMessage {
+    pub declared_caller_agent_id: Option<String>,
+    pub invoke: bool,
+    pub reply: Option<String>,
+}
+
+impl RemoteMessage {
+    pub fn source(&self) -> &'static str {
+        if self.declared_caller_agent_id.is_some() {
+            "remote_agent"
+        } else {
+            "remote_client"
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct AgentMessageDeliveryRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteMessage>,
     pub delivery_id: String,
     pub target_agent_id: String,
     /// Shared delivery-chain budget this accepted delivery was charged to.

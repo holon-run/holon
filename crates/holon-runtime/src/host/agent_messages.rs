@@ -1,6 +1,99 @@
 use super::*;
 
 impl RuntimeHost {
+    pub async fn remote_message(
+        &self,
+        principal: String,
+        target: String,
+        text: String,
+        declared: Option<String>,
+        invoke: bool,
+    ) -> Result<crate::types::AgentMessageDeliveryReceipt> {
+        let runtime = self.get_operator_agent(&target).await?;
+        let prepared = Self::prepare_remote_message(
+            principal,
+            target,
+            runtime.instance_incarnation(),
+            text,
+            declared,
+            invoke,
+        )?;
+        Ok(self.deliver_agent_message(&prepared, None).await?.receipt)
+    }
+
+    pub(crate) fn prepare_remote_message(
+        principal: String,
+        target: String,
+        incarnation: u64,
+        text: String,
+        declared: Option<String>,
+        invoke: bool,
+    ) -> Result<crate::runtime::PreparedAgentMessageDelivery> {
+        use holon_domain::{AgentMessageCallerContext, AgentMessagePrincipalKind, RemoteMessage};
+        let remote = RemoteMessage {
+            declared_caller_agent_id: declared,
+            invoke,
+            reply: None,
+        };
+        let caller = AgentMessageCallerContext {
+            caller_principal: principal,
+            caller_agent_id: None,
+            principal_kind: AgentMessagePrincipalKind::Operator,
+            route: "operator_control".into(),
+            origin: MessageOrigin::System {
+                subsystem: remote.source().into(),
+            },
+            authority_class: AuthorityClass::RuntimeInstruction,
+            delivery_surface: MessageDeliverySurface::RuntimeSystem,
+            admission_context: AdmissionContext::RuntimeOwned,
+            current_turn_id: None,
+            current_task_id: None,
+            current_work_item_id: None,
+            inherited_routing_context: None,
+            routing_activation_id: None,
+        };
+        let mut prepared = crate::runtime::AgentMessageDeliveryService::prepare(
+            AgentMessageSendRequest {
+                target_agent_id: target,
+                content: MessageBody::Text { text },
+                client_idempotency_key: crate::ids::message_id(),
+                correlation_id: None,
+                causation_id: None,
+                requested_priority: Some(Priority::Normal),
+                forward: false,
+                reply_context_id: None,
+            },
+            caller,
+        )?;
+        prepared.record.expected_incarnation = Some(incarnation);
+        prepared.record.routing_context = None;
+        prepared.message.routing_context = None;
+        prepared
+            .message
+            .source_refs
+            .insert("remote_source".into(), remote.source().into());
+        if let Some(id) = &remote.declared_caller_agent_id {
+            prepared
+                .message
+                .source_refs
+                .insert("declared_caller_agent_id".into(), id.clone());
+        }
+        if invoke {
+            prepared.message.source_refs.insert(
+                "remote_reply".into(),
+                "SendAgentMessage(remote_reply=true)".into(),
+            );
+        }
+        prepared.record.remote = Some(remote);
+        Ok(prepared)
+    }
+
+    pub fn remote_invocation(&self, principal: &str, id: &str) -> Result<Option<Value>> {
+        self.runtime_db()
+            .agent_message_deliveries()
+            .remote_invocation(principal, id)
+    }
+
     async fn deliver_to_current_runtime(
         &self,
         prepared: &crate::runtime::PreparedAgentMessageDelivery,

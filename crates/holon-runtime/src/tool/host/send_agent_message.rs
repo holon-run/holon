@@ -47,7 +47,31 @@ pub(crate) async fn execute(
     context: &ToolExecutionContext,
 ) -> Result<crate::tool::ToolResult> {
     let args: SendAgentMessageArgs = parse_tool_args(NAME, input)?;
-    let agent_id = validate_non_empty(args.agent_id, NAME, "agent_id")?;
+    let message = validate_non_empty(args.message, NAME, "message")?;
+    let reply_context_id = args
+        .reply_context_id
+        .map(|id| validate_non_empty(id, NAME, "reply_context_id"))
+        .transpose()?;
+    if args.remote_reply {
+        if args.agent_id.is_some() || args.forward {
+            return Err(invalid_tool_input(
+                NAME,
+                "remote replies have no agent target or forward route",
+                serde_json::json!({"field":"remote_reply"}),
+                "omit agent_id and forward",
+            ));
+        }
+        let turn_id = context
+            .turn_id
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("remote reply requires a live turn"))?;
+        let value = runtime
+            .agent_messaging_service()
+            .reply_remote(turn_id, reply_context_id.as_deref(), message)
+            .await?;
+        return Ok(success_from_value(NAME, value));
+    }
+    let agent_id = validate_non_empty(args.agent_id.unwrap_or_default(), NAME, "agent_id")?;
     if let Err(error) = validate_agent_id_format(&agent_id) {
         return Err(invalid_tool_input(
             NAME,
@@ -59,11 +83,6 @@ pub(crate) async fn execute(
             "provide a valid existing agent id",
         ));
     }
-    let message = validate_non_empty(args.message, NAME, "message")?;
-    let reply_context_id = args
-        .reply_context_id
-        .map(|id| validate_non_empty(id, NAME, "reply_context_id"))
-        .transpose()?;
     let receipt = runtime
         .agent_messaging_service()
         .send(

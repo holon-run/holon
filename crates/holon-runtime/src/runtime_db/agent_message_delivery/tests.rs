@@ -208,6 +208,28 @@ fn seed_reply_turn_with_config(
         .upsert_for_fixture(&AgentState::new("caller-agent"))?;
     let mut inputs = Vec::new();
     for (index, sender) in senders.iter().enumerate() {
+        if matches!(*sender, "remote-invoke" | "remote-send") {
+            let identity = db.agent_identities().latest("caller-agent")?.unwrap();
+            let mut prepared = crate::host::RuntimeHost::prepare_remote_message(
+                "user:owner".into(),
+                identity.agent_id,
+                identity.incarnation,
+                format!("request {index}"),
+                Some("caller-agent".into()),
+                *sender == "remote-invoke",
+            )?;
+            prepared.message.turn_id = Some("routing-turn".into());
+            prepared.record.message_id = Some(prepared.message.id.clone());
+            prepared.record.outcome = AgentMessageDeliveryOutcome::Accepted;
+            prepared.record.state = AgentMessageDeliveryState::Queued;
+            prepared.record.accepted_at = Some(Utc::now());
+            db.transaction(|tx| insert_delivery_tx(tx, &prepared.record))?;
+            inputs.push(
+                db.messages()
+                    .append_with_index_changes(&prepared.message, &[])?,
+            );
+            continue;
+        }
         let mut message = MessageEnvelope::new(
             "caller-agent",
             MessageKind::InternalFollowup,
@@ -298,6 +320,144 @@ fn seed_reply_turn_with_config(
     db.transaction(|tx| crate::runtime_db::transitions::persist_state_tx(tx, &state))?;
     seed_reply_binding(db, &turn.turn_id, "routing-activation", &inputs[0].id)?;
     Ok((turn, inputs))
+}
+
+#[test]
+fn remote_invocations_settle_only_selected_live_inputs_and_survive_restart() -> Result<()> {
+    let (dir, db) = runtime_db()?;
+    let (turn, inputs) = seed_reply_turn(
+        &db,
+        &[
+            "remote-invoke",
+            "remote-send",
+            "remote-invoke",
+            "other-peer",
+        ],
+    )?;
+    let handle = |i: usize| {
+        inputs[i].metadata.as_ref().unwrap()["agent_message_delivery"]["delivery_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let repo = db.agent_message_deliveries();
+    let reply = |selector: Option<&str>, text: &str| {
+        repo.reply_remote("caller-agent", &turn.turn_id, selector, text.into())
+    };
+    assert!(repo.remote_invocation("user:other", &handle(0))?.is_none());
+    assert!(repo.remote_invocation("user:owner", &handle(1))?.is_none());
+    assert!(reply(None, "ambiguous").is_err());
+    for invalid in [&handle(0), &inputs[1].id, &inputs[3].id] {
+        assert!(reply(Some(invalid), "invalid").is_err());
+    }
+    assert!(repo
+        .reply_remote(
+            "caller-agent",
+            "foreign",
+            Some(&inputs[0].id),
+            "stale".into()
+        )
+        .is_err());
+    reply(Some(&inputs[2].id), "second")?;
+    assert!(reply(Some(&inputs[2].id), "duplicate").is_err());
+    assert_eq!(
+        repo.remote_invocation("user:owner", &handle(0))?.unwrap()["status"],
+        "pending"
+    );
+    reply(Some(&inputs[0].id), "first")?;
+    drop(db);
+    let db = RuntimeDb::open_and_migrate(
+        dir.path().join("state/runtime.sqlite"),
+        dir.path().join("state/runtime.lock"),
+    )?;
+    let repo = db.agent_message_deliveries();
+    for (i, expected) in [(0, "first"), (2, "second")] {
+        let result = repo.remote_invocation("user:owner", &handle(i))?.unwrap();
+        assert_eq!(result["status"], "replied");
+        assert_eq!(result["reply"], expected);
+        assert_eq!(result["message_id"], inputs[i].id);
+    }
+    let mut identity = db.agent_identities().latest("caller-agent")?.unwrap();
+    identity.incarnation += 1;
+    identity.revision += 1;
+    db.agent_identities().upsert(&identity)?;
+    assert!(repo.remote_invocation("user:owner", &handle(0))?.is_none());
+    Ok(())
+}
+
+#[test]
+fn remote_invocation_singleton_ignores_one_way_send() -> Result<()> {
+    let (_dir, db) = runtime_db()?;
+    let (turn, inputs) = seed_reply_turn(&db, &["remote-invoke", "remote-send"])?;
+    let result = db.agent_message_deliveries().reply_remote(
+        "caller-agent",
+        &turn.turn_id,
+        None,
+        "answer".into(),
+    )?;
+    assert_eq!(result["reply_context_id"], inputs[0].id);
+    let id = inputs[0].metadata.as_ref().unwrap()["agent_message_delivery"]["delivery_id"]
+        .as_str()
+        .unwrap();
+    let repo = db.agent_message_deliveries();
+    assert!(repo.remote_invocation("user:owner", id)?.is_some());
+    db.agent_canonical_relations()
+        .upsert_message_policy(&AgentMessagePolicyRecord {
+            agent_id: "caller-agent".into(),
+            revision: 2,
+            default_effect: AgentPolicyEffect::Deny,
+            rules: vec![],
+            created_at: Utc::now(),
+        })?;
+    assert!(repo.remote_invocation("user:owner", id)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn remote_invocation_is_purged_with_target_history() -> Result<()> {
+    use crate::runtime_db::agent_deletion_cleanup::{purge_private_history, settle_execution};
+    let (_dir, db) = runtime_db()?;
+    db.agent_identities().upsert(&AgentIdentityRecord::new(
+        "caller-agent",
+        AgentKind::Named,
+        AgentVisibility::Private,
+        AgentOwnership::SelfOwned,
+        AgentProfilePreset::PublicNamed,
+        None,
+        None,
+    ))?;
+    db.agent_states()
+        .upsert_for_fixture(&AgentState::new("caller-agent"))?;
+    let identity = db.agent_identities().latest("caller-agent")?.unwrap();
+    let mut delivery = crate::host::RuntimeHost::prepare_remote_message(
+        "user:owner".into(),
+        identity.agent_id.clone(),
+        identity.incarnation,
+        "request".into(),
+        None,
+        true,
+    )?;
+    delivery.record.message_id = Some(delivery.message.id.clone());
+    delivery.record.outcome = AgentMessageDeliveryOutcome::Accepted;
+    delivery.record.state = AgentMessageDeliveryState::Queued;
+    delivery.record.accepted_at = Some(Utc::now());
+    db.transaction(|tx| insert_delivery_tx(tx, &delivery.record))?;
+    db.messages()
+        .append_with_index_changes(&delivery.message, &[])?;
+    let id = &delivery.record.delivery_id;
+    assert!(db
+        .agent_message_deliveries()
+        .remote_invocation("user:owner", id)?
+        .is_some());
+    db.agent_deletions()
+        .begin("caller-agent", identity.revision, "test", false)?;
+    settle_execution(&db, "caller-agent", identity.incarnation, Utc::now())?;
+    purge_private_history(&db, "caller-agent", identity.incarnation, Utc::now())?;
+    db.transaction(|tx| {
+        assert!(delivery_by_id(tx, id)?.is_none());
+        Ok(())
+    })?;
+    Ok(())
 }
 
 fn prepare_reply(

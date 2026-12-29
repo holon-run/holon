@@ -672,6 +672,31 @@ pub struct CreateAgentRequest {
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct RemoteMessageRequest {
+    pub target_agent_id: String,
+    pub message: String,
+    pub invoke: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct RemoteMessageReceipt {
+    #[serde(flatten)]
+    pub delivery: holon_domain::AgentMessageDeliveryReceipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct RemoteInvocation {
+    pub invocation_id: String,
+    pub target_agent_id: String,
+    pub message_id: String,
+    pub status: String,
+    pub reply: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ControlAgentSendMessageRequest {
     pub target_agent_id: String,
     pub message: String,

@@ -3030,7 +3030,7 @@ pub enum AgentCommands {
         /// Read the message body from stdin
         #[arg(long)]
         stdin: bool,
-        /// Sender agent ID; defaults to HOLON_CALLER_AGENT_ID in agent mode and is required outside agent mode
+        /// Sender agent ID (local: defaults to caller; remote: omit for a cross-node message)
         #[arg(long, value_name = "AGENT_ID")]
         from: Option<String>,
         /// Forward the currently active admitted agent message route
@@ -3046,6 +3046,15 @@ pub enum AgentCommands {
         #[arg(long, value_name = "KEY")]
         idempotency_key: Option<String>,
         /// Output format (`auto`, `json`, or `text`)
+        #[arg(long, value_enum, default_value_t = AgentOutputFormat::Auto)]
+        output: AgentOutputFormat,
+    },
+    /// Query a cross-node invocation on the same nonlocal profile
+    Invocation {
+        invocation_id: String,
+        /// Wait in the foreground up to this many milliseconds for a reply
+        #[arg(long, default_value_t = 0)]
+        wait_ms: u64,
         #[arg(long, value_enum, default_value_t = AgentOutputFormat::Auto)]
         output: AgentOutputFormat,
     },
@@ -3069,7 +3078,7 @@ pub enum AgentCommands {
         /// Read the initial message from stdin
         #[arg(long)]
         stdin: bool,
-        /// Invoking parent/caller agent ID; defaults to HOLON_CALLER_AGENT_ID in agent mode and is required outside agent mode
+        /// Caller agent ID (local: defaults to caller; remote: omit for a cross-node invocation)
         #[arg(long, value_name = "AGENT_ID")]
         from: Option<String>,
         /// Existing target agent ID to invoke

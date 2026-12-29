@@ -381,6 +381,7 @@ fn provider_reply_source_tx(
     }
     Ok(Some((
         ReplyRouteRegistry {
+            remote: Vec::new(),
             activation_id: attempt.attempt_id.clone(),
             turn_id: turn.turn_id.clone(),
             routes: vec![route],
@@ -438,7 +439,7 @@ pub(crate) fn prepare_final_brief_reply_scoped_tx(
             );
             (registry, consumed.0, consumed.1, consumed.2)
         };
-    if registry.routes.len() != 1 || !registry.latest_input_routed {
+    if registry.routes.len() != 1 || !registry.remote.is_empty() || !registry.latest_input_routed {
         return Ok(None);
     }
     let route = &registry.routes[0];

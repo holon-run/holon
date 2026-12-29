@@ -3461,6 +3461,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/remote-invocations/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a remote invocation
+         * @description Read the first explicit reply under the authenticated principal and current target policy.
+         */
+        get: operations["controlRemoteInvocation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/remote-messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accept a remote message
+         * @description Deliver an ordinary message to an existing target. Invoke returns a recoverable invocation ID, not a task.
+         */
+        post: operations["controlRemoteMessage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/runtime/config": {
         parameters: {
             query?: never;
@@ -7503,6 +7543,8 @@ export interface components {
             /** @enum {string} */
             record_kind: "message" | "brief" | "transcript_entry";
         };
+        /** @enum {string} */
+        AgentIdentityLifecycle: "active" | "deleting" | "deleted";
         AgentIdentityView: {
             agent_id: string;
             /**
@@ -7635,6 +7677,22 @@ export interface components {
             workspace_id: string;
             workspace_kind?: string | null;
         };
+        AgentMessageAdmissionEvidence: {
+            derived_grant?: components["schemas"]["AgentMessageDerivedGrant"] | null;
+            /** Format: uint64 */
+            identity_revision?: number | null;
+            identity_status?: components["schemas"]["AgentIdentityLifecycle"] | null;
+            /** Format: uint */
+            matched_rule_index?: number | null;
+            /** Format: uint64 */
+            message_policy_revision?: number | null;
+            principal_id?: string | null;
+            principal_kind: components["schemas"]["AgentMessagePrincipalKind"];
+            route: string;
+            runtime_status?: string | null;
+        };
+        /** @enum {string} */
+        AgentMessageDeliveryOutcome: "accepted" | "rejected";
         /** AgentMessageDeliveryReceipt */
         AgentMessageDeliveryReceipt: {
             /** Format: date-time */
@@ -7686,6 +7744,30 @@ export interface components {
             target_agent_id: string;
             /** Format: date-time */
             terminal_at?: string | null;
+        };
+        /** @enum {string} */
+        AgentMessageDeliveryRejectionCode: "target_not_found" | "message_not_authorized" | "invalid_message" | "invalid_correlation" | "invalid_priority" | "idempotency_conflict" | "agent_stopped" | "agent_deleting" | "agent_deleted" | "queue_unavailable" | "message_chain_budget_exhausted";
+        /** @enum {string} */
+        AgentMessageDeliveryState: "queued" | "dispatched" | "consumed" | "failed" | "cancelled_by_deletion" | "rejected";
+        /** @enum {string} */
+        AgentMessageDerivedGrant: "persistent_independent_peer_invocation" | "persistent_independent_peer_message";
+        /** @enum {string} */
+        AgentMessagePrincipalKind: "operator" | "supervising_parent" | "peer_agent" | "external_ingress" | "runtime_capability";
+        /**
+         * @description Trusted runtime routing metadata for an agent-to-agent message.
+         *
+         *      The body is untrusted content; these values are populated by the runtime
+         *      from the delivery caller and the currently handled message.
+         */
+        AgentMessageRoutingContext: {
+            correlation_id?: string | null;
+            in_reply_to_message_id?: string | null;
+            message_id: string;
+            original_reply_to_agent_id?: string | null;
+            original_sender_agent_id?: string | null;
+            recipient_agent_id: string;
+            reply_to_agent_id?: string | null;
+            sender_agent_id?: string | null;
         };
         /** @enum {string} */
         AgentModelSource: "runtime_default" | "agent_override";
@@ -15913,6 +15995,39 @@ export interface components {
         };
         /** RefreshCatalogRequest */
         RefreshCatalogRequest: Record<string, never>;
+        /** RemoteInvocation */
+        RemoteInvocation: {
+            invocation_id: string;
+            message_id: string;
+            reply?: string | null;
+            status: string;
+            target_agent_id: string;
+        };
+        /** RemoteMessageReceipt */
+        RemoteMessageReceipt: {
+            /** Format: date-time */
+            accepted_at?: string | null;
+            correlation_id?: string | null;
+            delivery_id: string;
+            idempotent_replay: boolean;
+            invocation_id?: string | null;
+            lifecycle_snapshot: components["schemas"]["AgentMessageAdmissionEvidence"];
+            message_id?: string | null;
+            outcome: components["schemas"]["AgentMessageDeliveryOutcome"];
+            rejection_code?: components["schemas"]["AgentMessageDeliveryRejectionCode"] | null;
+            retryable: boolean;
+            routing_context?: components["schemas"]["AgentMessageRoutingContext"] | null;
+            state: components["schemas"]["AgentMessageDeliveryState"];
+            target_agent_id: string;
+            /** Format: date-time */
+            terminal_at?: string | null;
+        };
+        /** RemoteMessageRequest */
+        RemoteMessageRequest: {
+            invoke: boolean;
+            message: string;
+            target_agent_id: string;
+        };
         /** @description Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize. */
         RemoveSkillRequest: {
             [key: string]: unknown;
@@ -26398,6 +26513,92 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TailscaleServeStatus"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    controlRemoteInvocation: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional ambient caller declaration for audit provenance. Declared caller context never grants or restricts peer access; malformed declarations fail closed. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RemoteInvocation"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    controlRemoteMessage: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional ambient caller declaration for audit provenance. Declared caller context never grants or restricts peer access; malformed declarations fail closed. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RemoteMessageRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RemoteMessageReceipt"];
                 };
             };
             /** @description Client error JSON response. */

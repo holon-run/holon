@@ -40,6 +40,7 @@ pub(crate) use holon_storage::agent_message_delivery::{
     exhausted_chain_limit_tx, insert_delivery_tx,
 };
 
+mod remote;
 mod replies;
 #[cfg(test)]
 pub(crate) use replies::prepare_final_brief_reply_tx;
@@ -59,6 +60,7 @@ pub(crate) struct ResolvedAgentMessageReplyContext {
 
 // A projection of canonical admission evidence, never a second routing ledger.
 struct ReplyRouteRegistry {
+    remote: Vec<AgentMessageDeliveryRecord>,
     activation_id: String,
     turn_id: String,
     routes: Vec<AgentMessageRoutingContext>,
@@ -345,6 +347,7 @@ fn load_reply_routes_internal_tx(
             None
         };
     let mut routes = Vec::new();
+    let mut remote = Vec::new();
     let mut latest_input_routed = false;
     for message_id in &turn.input_message_ids {
         let payload = tx
@@ -432,9 +435,14 @@ fn load_reply_routes_internal_tx(
         {
             continue;
         }
-        if !delivery_by_message_id_tx(tx, &message.id)?
-            .is_some_and(|delivery| delivery.authenticates_agent_message(&message))
-        {
+        let Some(delivery) = delivery_by_message_id_tx(tx, &message.id)? else {
+            continue;
+        };
+        if remote::authenticates_invocation(&delivery, &message) {
+            remote.push(delivery);
+            continue;
+        }
+        if !delivery.authenticates_agent_message(&message) {
             continue;
         }
         if let Some(route) = message.routing_context {
@@ -452,6 +460,7 @@ fn load_reply_routes_internal_tx(
         }
     }
     Ok(Some(ReplyRouteRegistry {
+        remote,
         activation_id: attempt.attempt_id,
         turn_id: turn_id.to_string(),
         routes,
@@ -484,7 +493,8 @@ fn select_reply_route(
                     invalid_reply_context("unknown, stale, or foreign reply_context_id")
                 })?,
         )
-    } else if registry.routes.len() > 1
+    } else if registry.routes.len() + registry.remote.len() > 1
+        && !registry.routes.is_empty()
         && (forward
             || registry.routes.iter().any(|route| {
                 route.sender_agent_id.as_deref() == Some(target_agent_id)

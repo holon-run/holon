@@ -10007,6 +10007,14 @@
         ],
         "type": "object"
       },
+      "AgentIdentityLifecycle": {
+        "enum": [
+          "active",
+          "deleting",
+          "deleted"
+        ],
+        "type": "string"
+      },
       "AgentIdentityView": {
         "properties": {
           "agent_id": {
@@ -10481,6 +10489,84 @@
         ],
         "type": "object"
       },
+      "AgentMessageAdmissionEvidence": {
+        "properties": {
+          "derived_grant": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentMessageDerivedGrant"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "identity_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "identity_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentIdentityLifecycle"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "matched_rule_index": {
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "message_policy_revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "principal_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "principal_kind": {
+            "$ref": "#/components/schemas/AgentMessagePrincipalKind"
+          },
+          "route": {
+            "type": "string"
+          },
+          "runtime_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "principal_kind",
+          "route"
+        ],
+        "type": "object"
+      },
+      "AgentMessageDeliveryOutcome": {
+        "enum": [
+          "accepted",
+          "rejected"
+        ],
+        "type": "string"
+      },
       "AgentMessageDeliveryReceipt": {
         "properties": {
           "accepted_at": {
@@ -10706,6 +10792,102 @@
           "lifecycle_snapshot"
         ],
         "title": "AgentMessageDeliveryReceipt",
+        "type": "object"
+      },
+      "AgentMessageDeliveryRejectionCode": {
+        "enum": [
+          "target_not_found",
+          "message_not_authorized",
+          "invalid_message",
+          "invalid_correlation",
+          "invalid_priority",
+          "idempotency_conflict",
+          "agent_stopped",
+          "agent_deleting",
+          "agent_deleted",
+          "queue_unavailable",
+          "message_chain_budget_exhausted"
+        ],
+        "type": "string"
+      },
+      "AgentMessageDeliveryState": {
+        "enum": [
+          "queued",
+          "dispatched",
+          "consumed",
+          "failed",
+          "cancelled_by_deletion",
+          "rejected"
+        ],
+        "type": "string"
+      },
+      "AgentMessageDerivedGrant": {
+        "enum": [
+          "persistent_independent_peer_invocation",
+          "persistent_independent_peer_message"
+        ],
+        "type": "string"
+      },
+      "AgentMessagePrincipalKind": {
+        "enum": [
+          "operator",
+          "supervising_parent",
+          "peer_agent",
+          "external_ingress",
+          "runtime_capability"
+        ],
+        "type": "string"
+      },
+      "AgentMessageRoutingContext": {
+        "description": "Trusted runtime routing metadata for an agent-to-agent message.\n\n The body is untrusted content; these values are populated by the runtime\n from the delivery caller and the currently handled message.",
+        "properties": {
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "in_reply_to_message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "original_reply_to_agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "original_sender_agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recipient_agent_id": {
+            "type": "string"
+          },
+          "reply_to_agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sender_agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "message_id",
+          "recipient_agent_id"
+        ],
         "type": "object"
       },
       "AgentModelSource": {
@@ -38845,6 +39027,145 @@
         "title": "RefreshCatalogRequest",
         "type": "object"
       },
+      "RemoteInvocation": {
+        "properties": {
+          "invocation_id": {
+            "type": "string"
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "reply": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "target_agent_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "invocation_id",
+          "target_agent_id",
+          "message_id",
+          "status"
+        ],
+        "title": "RemoteInvocation",
+        "type": "object"
+      },
+      "RemoteMessageReceipt": {
+        "properties": {
+          "accepted_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery_id": {
+            "type": "string"
+          },
+          "idempotent_replay": {
+            "type": "boolean"
+          },
+          "invocation_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lifecycle_snapshot": {
+            "$ref": "#/components/schemas/AgentMessageAdmissionEvidence"
+          },
+          "message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/AgentMessageDeliveryOutcome"
+          },
+          "rejection_code": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentMessageDeliveryRejectionCode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "retryable": {
+            "type": "boolean"
+          },
+          "routing_context": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentMessageRoutingContext"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/AgentMessageDeliveryState"
+          },
+          "target_agent_id": {
+            "type": "string"
+          },
+          "terminal_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "delivery_id",
+          "target_agent_id",
+          "outcome",
+          "state",
+          "idempotent_replay",
+          "retryable",
+          "lifecycle_snapshot"
+        ],
+        "title": "RemoteMessageReceipt",
+        "type": "object"
+      },
+      "RemoteMessageRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "invoke": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": "string"
+          },
+          "target_agent_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_agent_id",
+          "message",
+          "invoke"
+        ],
+        "title": "RemoteMessageRequest",
+        "type": "object"
+      },
       "RemoveSkillRequest": {
         "additionalProperties": true,
         "description": "Baseline request DTO schema. Per-field schemas will be tightened as HTTP envelope and DTO contracts stabilize.",
@@ -60236,6 +60557,132 @@
         "summary": "Enable Tailscale Serve",
         "tags": [
           "network"
+        ]
+      }
+    },
+    "/api/control/remote-invocations/{id}": {
+      "get": {
+        "description": "Read the first explicit reply under the authenticated principal and current target policy.",
+        "operationId": "controlRemoteInvocation",
+        "parameters": [
+          {
+            "description": "Optional ambient caller declaration for audit provenance. Declared caller context never grants or restricts peer access; malformed declarations fail closed.",
+            "in": "header",
+            "name": "x-holon-caller-agent-id",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoteInvocation"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Read a remote invocation",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/remote-messages": {
+      "post": {
+        "description": "Deliver an ordinary message to an existing target. Invoke returns a recoverable invocation ID, not a task.",
+        "operationId": "controlRemoteMessage",
+        "parameters": [
+          {
+            "description": "Optional ambient caller declaration for audit provenance. Declared caller context never grants or restricts peer access; malformed declarations fail closed.",
+            "in": "header",
+            "name": "x-holon-caller-agent-id",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoteMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoteMessageReceipt"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Accept a remote message",
+        "tags": [
+          "control"
         ]
       }
     },
