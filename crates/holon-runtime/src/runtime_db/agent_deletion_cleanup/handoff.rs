@@ -2,8 +2,9 @@
 //! filesystem queries here: a registration is evidence, not removal authority.
 use super::*;
 use crate::runtime::workspace::{
-    check_worktree_real_references_on, query_workspace_usage_on, WorkspaceExecutionObservation,
-    WorkspaceExecutionState, WorkspaceUsageQuery, WorktreeCleanupAllowance,
+    check_worktree_real_references_on, usage::strict_usage_reader_tx,
+    WorkspaceExecutionObservation, WorkspaceExecutionState, WorkspaceUsageQuery,
+    WorktreeCleanupAllowance,
 };
 use crate::runtime_db::evidence::append_audit_event_tx;
 use crate::runtime_db::repositories::{enum_string, timestamp, workspace_entries_on};
@@ -1651,6 +1652,8 @@ pub(crate) fn transfer_with_live_executions(
     live_executions: &[WorkspaceExecutionObservation],
 ) -> Result<HandoffOutcome> {
     db.transaction(|tx| {
+        #[cfg(all(test, holon_lib_test_shard = "b"))]
+        super::tests::handoff_tests::mark("identity");
         let Some(policy) = policy_tx(tx, job)? else {
             return Ok(HandoffOutcome::Unversioned);
         };
@@ -1675,6 +1678,13 @@ pub(crate) fn transfer_with_live_executions(
             "workspace handoff requires current settled incarnation"
         );
         assert_execution_settled_tx(tx, agent)?;
+        #[cfg(all(test, holon_lib_test_shard = "b"))]
+        super::tests::handoff_tests::mark("audit");
+        // Rebuild on every transaction attempt. Strict usage indexes even removed
+        // roots and ignores occupancy rows and authorization lists. Tombstone
+        // repairs and pruning therefore leave the usage inputs unchanged through
+        // the last owner check. Peer authorization is checked separately.
+        let mut usage_for = strict_usage_reader_tx(tx, live_executions);
         let mut foreign_workspace = false;
         if let Some(audit) = &job.force_delete_audit {
             for root_id in &audit.disposition_summary.external_root_ids {
@@ -1704,12 +1714,14 @@ pub(crate) fn transfer_with_live_executions(
                         foreign_workspace = true;
                         break;
                     }
-                    let usage = query_workspace_usage_on(
-                        tx,
+                    #[cfg(all(test, holon_lib_test_shard = "b"))]
+                    super::tests::handoff_tests::mark("audit_usage");
+                    let usage = usage_for(
                         &WorkspaceUsageQuery::for_workspace(&root.workspace_id)
                             .with_execution_root(&root.execution_root_id),
-                        live_executions,
                     )?;
+                    #[cfg(all(test, holon_lib_test_shard = "b"))]
+                    super::tests::handoff_tests::mark("audit");
                     if usage.has_other_holders(agent, Some(incarnation)) || !usage.is_complete() {
                         foreign_workspace = true;
                         break;
@@ -1750,6 +1762,8 @@ pub(crate) fn transfer_with_live_executions(
             .filter(|r| r.consumed_at.is_none() && r.invalidated_at.is_none());
 
         let empty_pending = BTreeSet::new();
+        #[cfg(all(test, holon_lib_test_shard = "b"))]
+        super::tests::handoff_tests::mark("plan");
         let mut plan = plan_handoff_tx(
             tx,
             &identity,
@@ -1820,6 +1834,8 @@ pub(crate) fn transfer_with_live_executions(
         let now = Utc::now();
 
         // All validation passed; now apply mutations atomically.
+        #[cfg(all(test, holon_lib_test_shard = "b"))]
+        super::tests::handoff_tests::mark("write");
         let released_occupancy_count = plan.occupancies_to_release.len() as u64;
         for occ in &mut plan.occupancies_to_release {
             occ.released_at = Some(now);
@@ -1913,12 +1929,14 @@ pub(crate) fn transfer_with_live_executions(
                         reason = Some("shared");
                         evidence_basis = "shared_with_other_authorized_holders";
                     } else {
-                        let usage = query_workspace_usage_on(
-                            tx,
+                        #[cfg(all(test, holon_lib_test_shard = "b"))]
+                        super::tests::handoff_tests::mark("owner_usage");
+                        let usage = usage_for(
                             &WorkspaceUsageQuery::for_workspace(&root.workspace_id)
                                 .with_execution_root(&id),
-                            live_executions,
                         )?;
+                        #[cfg(all(test, holon_lib_test_shard = "b"))]
+                        super::tests::handoff_tests::mark("write");
                         if usage.has_other_holders(agent, Some(incarnation)) || !usage.is_complete()
                         {
                             reason = Some("shared");

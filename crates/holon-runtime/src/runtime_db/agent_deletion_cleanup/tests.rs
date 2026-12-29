@@ -651,6 +651,7 @@ fn scheduling_and_task_prune_tombstones_are_private_history() -> Result<()> {
 }
 
 mod birth_sequence_tests;
+pub(super) mod handoff_tests;
 
 #[test]
 fn legacy_seed_archive_and_purge_clear_bound_and_unbound_domains_without_unsealing() -> Result<()> {

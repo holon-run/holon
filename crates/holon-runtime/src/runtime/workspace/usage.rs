@@ -544,6 +544,30 @@ pub(crate) fn query_workspace_usage_on(
         .context("single workspace usage query must produce one usage view")
 }
 
+/// Lazily share strict usage inputs across sequential, possibly short-circuited
+/// queries. The caller must not mutate usage evidence between calls.
+pub(crate) fn strict_usage_reader_tx<'a>(
+    tx: &'a rusqlite::Transaction<'_>,
+    live_executions: &'a [WorkspaceExecutionObservation],
+) -> impl FnMut(&WorkspaceUsageQuery) -> Result<WorkspaceUsageView> + 'a {
+    let mut snapshot = None;
+    move |query| {
+        let snapshot = match &mut snapshot {
+            Some(snapshot) => snapshot,
+            empty => empty.insert(PreparedUsageSnapshot::load_on(tx, live_executions)?),
+        };
+        let mut out = [None];
+        snapshot.evaluate_workspace(
+            std::slice::from_ref(query),
+            &[0],
+            live_executions,
+            UsageQueryMode::Strict,
+            &mut out,
+        )?;
+        out[0].take().context("missing strict workspace usage view")
+    }
+}
+
 /// Derive multiple targeted strict-safety workspace/root usage views on an
 /// already-open SQLite connection or transaction, loading shared candidates
 /// once.
@@ -906,10 +930,17 @@ impl UsageViewBuilder {
     }
 }
 
+#[cfg(all(test, holon_lib_test_shard = "b"))]
+thread_local! {
+    pub(crate) static WORKSPACE_ROOT_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn load_workspace_roots_on(
     connection: &Connection,
     workspace_id: &str,
 ) -> Result<(WorkspaceRootIndex, Vec<WorkspaceUsageUncertainty>)> {
+    #[cfg(all(test, holon_lib_test_shard = "b"))]
+    WORKSPACE_ROOT_LOADS.set(WORKSPACE_ROOT_LOADS.get() + 1);
     let mut stmt = connection.prepare(
         "SELECT execution_root_id, payload_json
          FROM execution_root_entries
