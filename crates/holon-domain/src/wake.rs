@@ -6,7 +6,7 @@ use serde::{de, Deserialize, Serialize};
 use serde_json::Value;
 
 mod timer_content;
-pub use timer_content::{TimerContent, TimerContentError, TimerContentPatch};
+pub use timer_content::{TimerContent, TimerContentError, TimerContentPatch, TimerRangeError};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

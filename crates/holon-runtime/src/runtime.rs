@@ -231,10 +231,14 @@ pub use tasks::{
     PickedWorkItem, WorkItemContinuationSummary, WorkItemFocusTransition,
     WorkItemFocusTransitionWarning,
 };
+#[cfg(any(test, feature = "http-test-support"))]
+pub use waiting::TimerCreationFault;
 pub(crate) use waiting::{
     PrepareWaitForOutcome, PreparedWaitForSettlement, WaitForBriefPublicationScope,
     WaitForContinuation, WaitForRegistrationOutcome, WaitForScope, WaitForWakeKind,
+    TIMER_RANGE_INTERVAL,
 };
+pub use waiting::{TimerCreationPostCommitError, TimerCreationPostCommitStage};
 pub use workspace_control::{
     ExistingWorktreePolicy, WorkspaceSwitchAccessRequest, WorkspaceSwitchTarget,
     WorktreeBranchPolicy,
@@ -947,6 +951,8 @@ struct RuntimeInner {
     original_loop_monitor: std::sync::OnceLock<tokio::task::AbortHandle>,
     execution_admission: execution_admission::ExecutionAdmission,
     transition_faults: StdMutex<std::collections::VecDeque<TransitionFaultPoint>>,
+    #[cfg(any(test, feature = "http-test-support"))]
+    timer_creation_faults: StdMutex<std::collections::VecDeque<waiting::TimerCreationFault>>,
     #[cfg(any(test, feature = "http-test-support"))]
     post_commit_projection_faults: StdMutex<std::collections::VecDeque<PostCommitProjectionFault>>,
     #[cfg(test)]
@@ -3754,6 +3760,36 @@ impl RuntimeHandle {
     pub fn wake_for_post_commit_reconciliation(&self) {
         self.inner.notify.notify_one();
         self.inner.operator_interjection_notify.notify_waiters();
+    }
+
+    /// Arm a one-shot fault in a post-commit step of the next timer creation.
+    #[cfg(any(test, feature = "http-test-support"))]
+    pub fn fail_next_timer_creation_for_test(&self, fault: waiting::TimerCreationFault) {
+        self.inner
+            .timer_creation_faults
+            .lock()
+            .expect("timer creation fault lock poisoned")
+            .push_back(fault);
+    }
+
+    /// Consume an armed request-audit fault on behalf of an interface layer.
+    #[cfg(any(test, feature = "http-test-support"))]
+    pub fn take_timer_request_audit_fault_for_test(&self) -> bool {
+        self.take_timer_creation_fault(waiting::TimerCreationFault::RequestAudit)
+    }
+
+    #[cfg(any(test, feature = "http-test-support"))]
+    fn take_timer_creation_fault(&self, fault: waiting::TimerCreationFault) -> bool {
+        let mut faults = self
+            .inner
+            .timer_creation_faults
+            .lock()
+            .expect("timer creation fault lock poisoned");
+        let Some(index) = faults.iter().position(|armed| *armed == fault) else {
+            return false;
+        };
+        faults.remove(index);
+        true
     }
 
     fn take_transition_fault(&self) -> Option<TransitionFaultPoint> {

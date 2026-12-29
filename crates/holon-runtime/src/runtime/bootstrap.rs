@@ -1100,6 +1100,8 @@ impl RuntimeHandle {
                 transition_faults: StdMutex::new(std::collections::VecDeque::new()),
                 #[cfg(any(test, feature = "http-test-support"))]
                 post_commit_projection_faults: StdMutex::new(std::collections::VecDeque::new()),
+                #[cfg(any(test, feature = "http-test-support"))]
+                timer_creation_faults: StdMutex::new(std::collections::VecDeque::new()),
                 #[cfg(test)]
                 terminal_transition_faults: StdMutex::new(std::collections::VecDeque::new()),
                 #[cfg(test)]
