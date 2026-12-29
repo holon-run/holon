@@ -10,7 +10,8 @@ pub type TencentTokenHubModelSpec = (
 );
 
 pub const TENCENT_TOKENHUB_MODELS: &[TencentTokenHubModelSpec] = &[
-    ("hy3", "Hy3", Some(256_000), Some(128_000), true, false),
+    // Announcement 2602 retires hy3 on 2026-12-30 00:00 +08.
+    // https://cloud.tencent.com/announce/detail/2602
     ("hy4", "Hy4", None, None, true, true),
     ("hy4-flash", "Hy4 Flash", None, None, true, true),
     ("hy-mt2-pro", "Hy-MT2-Pro", None, None, false, false),

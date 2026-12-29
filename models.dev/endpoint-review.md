@@ -9,6 +9,136 @@ reviewed routes unless there is affirmative removal evidence. New routes require
 their own endpoint evidence; missing capability flags are conservative omissions,
 not proof that a model lacks the feature.
 
+## 2026-12-30: endpoint review
+
+The December 30 Beijing cycle pinned the live `models.dev` payload (SHA-256
+`ac78e5a3fc5498f0adba8d9dc658e48615c8d743af4b2eda2ecb4fd43f01f8fb`,
+7,535,912 bytes, sampled **December 29, 2026 20:33 UTC** / **December 30,
+2026 04:33 Beijing**) against main `b062c34b46b3`. The pinned refresh (with
+`--supplement-path`) reported 17 drafted, 66 retained, 1 removed, and 137
+deferred. Sixteen of the seventeen drafted entries repeat previously declined
+candidates (five Macaron V1.1 variants, seven OpenAI healthcare variants,
+`gemini-4-argon`, `stepaudio-3-chat`, and the Volcengine dated internal IDs
+`glm-5-4-261123` / `kimi-k3-1-pro-261024`). The sole newly appearing drafted
+candidate is `volcengine/kimi-k3-2-flash-261221`, a third dated Ark internal
+ID; it is rejected under the same rule because the official Coding Plan
+table uses the already-registered `kimi-k3.2-flash` alias. The
+`openai/gpt-realtime-2.1` MissingUpstream removal is rejected a twentieth
+time: OpenAI's official
+[model page](https://developers.openai.com/api/docs/models/gpt-realtime-2.1.md)
+still lists it as live at 128,000 context / 32,000 output.
+
+**Retired this cycle.**
+
+- `tencent-tokenhub@{default,messages,responses}/hy3` (3 routes): Tencent's
+  [Notice 2602](https://cloud.tencent.com/announce/detail/2602) states that
+  `hy3` is removed from **2026-12-30 00:00:00 Beijing** (= 2026-12-29
+  16:00 UTC, already effective) across Tencent TokenHub, ADP, and CloudBase,
+  is no longer served after that time, and auto-switches to `hy4-flash`.
+  Remove the canonical `tencent-tokenhub/hy3` model entry and its three
+  protocol routes, plus the `tencent-tokenhub-messages/hy3` and
+  `tencent-tokenhub-responses/hy3` aliases from `builtin_snapshot_v1.json`;
+  the generated review ledger drops the same
+  three entries. The same notice covers the upstream `tencent-token-plan`
+  entries `hy3` and `hy3-202608`, but that provider has no associated Holon
+  route or ledger entry, so only the three TokenHub routes are removed.
+  The official TokenHub documentation page fetched this cycle
+  was a product introduction without a model list, so the notice is the
+  affirmative retirement evidence and the upstream sample still listing
+  `hy3` is lagging rather than a contradiction. Coverage moves 628 → 625
+  routes; the supplemental catalog remains 67 models.
+The preferred `tencent-tokenhub` route resolves to the already-reviewed
+`tencent-tokenhub@messages/hy4`; no new route or capability is added.
+
+**Reviewed and unchanged, declined, or deferred.**
+
+- `opencode-go@{default,messages}/hy3` stays. The Tencent notice covers
+  TokenHub/ADP/CloudBase, not OpenCode Go. OpenCode Go's official live
+  `/v1/models` still returns 42 IDs without `hy3` (along with `beam-free` and
+  the two `muse-spark` contributor IDs), but no official OpenCode deprecation
+  notice names it; absent listing entries alone are not a retirement rule.
+- Tencent's [Notice 2632](https://cloud.tencent.com/announce/detail/2632)
+  schedules `deepseek-v4.1-flash-1017` and `deepseek-v4.1-flash` for
+  **2027-01-22 00:00 Beijing**, not yet effective, so both routes stay.
+  [Notice 2636](https://cloud.tencent.com/announce/detail/2636) records the
+  same-ID silent upgrade of `hy4-flash` from Hy4 flash to Hy4.1 flash
+  (2026-12-24 14:00 Beijing); no route or capacity change is adopted, and the
+  abbreviated `1M`/`960k`/`64k` limits are not converted to exact integers.
+- Qianfan's [retirement table](https://cloud.baidu.com/doc/qianfan/s/zmh4stou3)
+  still schedules the six models (`GLM-5.2`, `GLM-5.1`,
+  `Qwen3.5-397B-A17B`, `Qwen3.5-122B-A10B`, `Qwen3.5-27B`,
+  `Qwen3.5-35B-A3B`) for **2026-12-31**, not yet effective; keep them until
+  that date. The model list still shows the four Qwen IDs while GLM-5.2/5.1
+  have disappeared from sale; early sales removal is not an effective-date
+  deletion rule.
+- Volcengine's
+  [Coding Plan deprecation notice](https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-model-deprecation.md)
+  confirms `glm-5.3` EOS **2027-01-05 14:00 (UTC+8)** and
+  `kimi-k2.8-preview` / `deepseek-v4-flash` EOS **2027-01-06 14:00
+  (UTC+8)**; the routes stay until then. The official coding-plan overview
+  lists `glm-5.4`, `glm-5.3-flash`, `kimi-k3.2-flash`, and `kimi-k3.1-pro`;
+  their registered routes stay, and abbreviated `1024K`/`384K` limits are not
+  converted to exact integers. The dated general-Ark IDs, including
+  `kimi-k3-2-flash-261221`, are not substituted for the plan aliases.
+- Zhipu's [Coding Plan overview](https://docs.bigmodel.cn/cn/coding-plan/overview.md)
+  confirms every tier supports `GLM-5.4` (and `GLM-5.3` / `GLM-5.3-Flash`);
+  `GLM-5.4` has a 1M context and the page's `512000` is a client-window
+  recommendation, not an output or service cap. The plan providers remain
+  unassociated with registered routes, so no plan route or exact capacity is
+  added. MiniMax's M Plan pages confirm the model set M4 / M3.1 Flash /
+  DeepSeek V4.1 Flash without an exact model-ID/limit table; no route or
+  capacity change. DashScope Token Plan personal/team pages confirm
+  `glm-5.4`, `qwen3.8-max`, `qwen3.8-flash`, `deepseek-v4.1-flash-1214`,
+  and team `kimi-k3.1-pro`, but provide no exact plan table; personal's
+  omission of Kimi is not negative evidence for team routes. Coding Plan is
+  unchanged, and `glm-5.2-fast-preview` stays deferred because its page marks
+  international deployment without a protocol contract. Macaron variants
+  have no official hit and stay deferred.
+- Moonshot's general API page marks `kimi-k2.6` and `kimi-k2.7-code`
+  `deprecated: true` with only "planned retirement at the end of December
+  2026" and no firm API date; `kimi-k2.7-code-highspeed` appears in the
+  parameter table without that deprecation description. All three routes
+  stay, and no retirement date is invented. The
+  [Kimi Code Plan model page](https://www.kimi.com/code/docs/en/kimi-code/models.html)
+  fixes K2.8 Preview and K2.7 Code Highspeed removal at **2027-01-12 20:00
+  (UTC+8)** and lists K3.2 Flash with 1M context, image/video input, and
+  always-on reasoning, but no output ceiling or plan protocol; those plan
+  endpoints remain unregistered and K3.2 Flash stays deferred there.
+  `stepaudio-3-chat` remains rejected as an audio conversation model;
+  StepFun's `deepseek-v4.1-flash` stays (this cycle's StepFun check was
+  sample-only). Xiaomi token plans returned a JS shell and BytePlus returned
+  JS redirect shells with no model table, so both stay unconfirmed and
+  unchanged.
+- OpenAI Codex remains consistent with the recorded GPT-5.6 Sol/Terra
+  removal (both absent from the current picker and from registered Codex
+  routes). OpenAI's `gpt-image-2` is deprecated with shutdown
+  **2027-02-10**, so its route stays; its listed
+  `gpt-image-2.6-sunburst`/`-flare` replacements stay deferred as new
+  routes without independent endpoint evidence. The official model index
+  also lists `gpt-realtime-2.1-mini`, deferred because only the index entry
+  was collected (no independent 128K/32K page or route evidence).
+  Anthropic's `claude-fable-5-2` / `claude-opus-5-6` /
+  `claude-sonnet-5-6` / `claude-haiku-5-5` all match the
+  already-registered 1M/128K facts; `claude-opus-4-5-20251101` is
+  deprecated with retirement **2027-01-22** and touches no registered
+  route. Google's `gemini-4-argon` is deprecated with automatic routing to
+  `gemini-4-carbon` on Google's API, so the drafted `gemini/gemini-4-argon`
+  addition is declined; `opencode-go`'s live 42-ID listing still includes
+  `gemini-4-argon`, so its existing routes stay pending endpoint-specific
+  evidence. Google's `gemini-2.5-flash` auto-routes to
+  `gemini-3.5-flash-lite` since **2026-12-01**, but Holon has no
+  `gemini-2.5-flash` route and `gemini@default/gemini-2.5-flash-lite` is
+  not deprecated. xAI's live `grok-4.7`/4.6/4.5/4.3 pages add no routed
+  model; `grok-4.20-multi-agent-0309` is beta and deferred. Cohere (19
+  models) and Copilot (31 models) match their official lists and have no
+  Holon routes.
+  OpenRouter's official 491-model list and live `auto` entry authorize no
+  aggregate-limit copy into `openrouter@default/auto`. Mistral and Venice
+  official pages/APIs remained unreachable (TLS reset, HTTP 000), so their
+  routes stay unchanged and unconfirmed, not retired. The unconfirmed
+  builtin capacity candidates still lack exact same-endpoint output
+  evidence.
+
 ## 2026-12-29: endpoint review
 
 The December 29 Beijing cycle pinned the live `models.dev` payload (SHA-256

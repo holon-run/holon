@@ -6,8 +6,8 @@ generated: auto-generated from holon source — do not edit directly
 
 # Supported Models
 
-Holon includes built-in configuration for **40 provider accounts**
-across **54 endpoints** and **409 static models**.
+Holon includes built-in configuration for **41 provider accounts**
+across **55 endpoints** and **408 static models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -387,7 +387,6 @@ and capabilities.
 | `tencent-tokenhub` | `hy-mt3-pro` | `tencent-tokenhub/hy-mt3-pro` | — | — | — | — |
 | `tencent-tokenhub` | `hy-role` | `tencent-tokenhub/hy-role` | — | — | — | — |
 | `tencent-tokenhub` | `hy-vision-2.0-instruct` | `tencent-tokenhub/hy-vision-2.0-instruct` | — | — | — | ✅ |
-| `tencent-tokenhub` | `hy3` | `tencent-tokenhub/hy3` | 256000 | 128000 | ✅ | — |
 | `tencent-tokenhub` | `hy4` | `tencent-tokenhub/hy4` | — | — | ✅ | ✅ |
 | `tencent-tokenhub` | `hy4-flash` | `tencent-tokenhub/hy4-flash` | — | — | ✅ | ✅ |
 | `tencent-tokenhub` | `kimi-k2.6` | `tencent-tokenhub/kimi-k2.6` | 262144 | 262144 | ✅ | ✅ |

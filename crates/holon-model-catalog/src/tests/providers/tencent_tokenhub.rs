@@ -58,7 +58,6 @@ const TENCENT_TOKENHUB_CHAT_ONLY_MODEL_IDS: &[&str] = &[
 // several models and marks GLM-5.2 as compatibility mode.
 #[cfg(test)]
 const TENCENT_TOKENHUB_RESPONSES_MODEL_IDS: &[&str] = &[
-    "hy3",
     "hy4",
     "hy4-flash",
     "deepseek/deepseek-flash",
@@ -150,7 +149,6 @@ fn reviewed_chat_policy(id: &str) -> BuiltInModelRoutePolicy {
     };
     let effort: &[&str] = match id {
         "hy4" | "hy4-flash" => &["high", "no_think"],
-        "hy3" => &["low", "high", "no_think"],
         "deepseek-v4-pro" => &["low", "high", "max", "none"],
         "deepseek-v4.1-flash"
         | "deepseek-v4.1-flash-1017"
@@ -297,11 +295,11 @@ fn tokenhub_hy4_family_preserves_protocol_specific_capabilities() {
     ] {
         assert_eq!(
             catalog.preferred_model_for_provider(&provider_id("tencent-tokenhub")),
-            Some(ModelRef::parse("tencent-tokenhub/hy3").unwrap()),
+            Some(ModelRef::parse("tencent-tokenhub/hy4").unwrap()),
         );
         assert_eq!(
             catalog.preferred_route_for_provider(&provider_id("tencent-tokenhub")),
-            Some(ModelRouteRef::parse("tencent-tokenhub@messages/hy3").unwrap()),
+            Some(ModelRouteRef::parse("tencent-tokenhub@messages/hy4").unwrap()),
         );
         for id in ["hy4", "hy4-flash"] {
             for endpoint in ["default", "messages", "responses"] {
@@ -372,6 +370,7 @@ fn tokenhub_retirements_and_v41_chat_efforts_follow_exact_endpoint_evidence() {
         "glm-5-turbo",
         "glm-5.1",
         "glm-5v-turbo",
+        "hy3",
         "hy3-preview",
         "kimi-k2.5",
         "mimo-v2.5-pro",
@@ -458,7 +457,7 @@ fn tokenhub_retirements_and_v41_chat_efforts_follow_exact_endpoint_evidence() {
 #[test]
 fn tokenhub_responses_routes_follow_the_independent_protocol_matrix() {
     let catalog = BuiltInModelCatalog::from_legacy_definitions();
-    assert_eq!(TENCENT_TOKENHUB_RESPONSES_MODEL_IDS.len(), 28);
+    assert_eq!(TENCENT_TOKENHUB_RESPONSES_MODEL_IDS.len(), 27);
     for id in TENCENT_TOKENHUB_MODELS
         .iter()
         .map(|model| model.0)
@@ -495,14 +494,14 @@ fn tokenhub_preferred_routes_do_not_inherit_unreviewed_chat_capabilities() {
         let legacy = provider_id("tencent-tokenhub-responses");
         assert_eq!(
             catalog.preferred_model_for_provider(&legacy).unwrap().model,
-            "hy3"
+            "hy4"
         );
         assert_eq!(
             catalog
                 .preferred_route_for_provider(&legacy)
                 .unwrap()
                 .as_string(),
-            "tencent-tokenhub@responses/hy3"
+            "tencent-tokenhub@responses/hy4"
         );
     }
 }
@@ -706,7 +705,6 @@ fn tokenhub_reviewed_chat_capabilities_and_effort_preserve_unknown_fields() {
             }
         }
         for (id, expected) in [
-            ("hy3", vec!["low", "high", "no_think"]),
             ("deepseek-v4.1-flash", vec!["low", "high", "max"]),
             ("deepseek-v4.1-flash-1017", vec!["low", "high", "max"]),
             ("deepseek-v4-pro", vec!["low", "high", "max", "none"]),

@@ -5728,27 +5728,6 @@
       "source": "conservative_builtin"
     },
     {
-      "model_ref": "tencent-tokenhub/hy3",
-      "display_name": "Hy3",
-      "description": "Holon conservative built-in metadata for the Tencent TokenHub hy3 model.",
-      "context_window_tokens": 256000,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": 128000,
-      "max_output_tokens_upper_limit": 128000,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "conservative_builtin"
-    },
-    {
       "model_ref": "tencent-tokenhub/hy4",
       "display_name": "Hy4",
       "description": "Holon conservative built-in metadata for the Tencent TokenHub hy4 model.",
@@ -12411,20 +12390,6 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@default/hy3",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": [
-          "low",
-          "high",
-          "no_think"
-        ]
-      }
-    },
-    {
       "route_ref": "tencent-tokenhub@default/hy4",
       "policy": {
         "display_name": null,
@@ -12839,20 +12804,6 @@
       }
     },
     {
-      "route_ref": "tencent-tokenhub@messages/hy3",
-      "policy": {
-        "display_name": null,
-        "description": "Tencent TokenHub Anthropic Messages route for hy3; reviewed per model on 2026-11-27.",
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": [
-          "low",
-          "high",
-          "no_think"
-        ]
-      }
-    },
-    {
       "route_ref": "tencent-tokenhub@messages/hy4",
       "policy": {
         "display_name": null,
@@ -13218,16 +13169,6 @@
           "image_input": false,
           "supports_reasoning": false
         },
-        "reasoning_effort_options": null
-      }
-    },
-    {
-      "route_ref": "tencent-tokenhub@responses/hy3",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
         "reasoning_effort_options": null
       }
     },
@@ -14862,10 +14803,6 @@
       "target": "tencent-tokenhub/hy-vision-2.0-instruct"
     },
     {
-      "alias": "tencent-tokenhub-messages/hy3",
-      "target": "tencent-tokenhub/hy3"
-    },
-    {
       "alias": "tencent-tokenhub-messages/hy4",
       "target": "tencent-tokenhub/hy4"
     },
@@ -14988,10 +14925,6 @@
     {
       "alias": "tencent-tokenhub-responses/glm-5.4",
       "target": "tencent-tokenhub/glm-5.4"
-    },
-    {
-      "alias": "tencent-tokenhub-responses/hy3",
-      "target": "tencent-tokenhub/hy3"
     },
     {
       "alias": "tencent-tokenhub-responses/hy4",
@@ -15313,15 +15246,15 @@
     },
     {
       "provider": "tencent-tokenhub",
-      "model_ref": "tencent-tokenhub/hy3"
+      "model_ref": "tencent-tokenhub/hy4"
     },
     {
       "provider": "tencent-tokenhub-messages",
-      "model_ref": "tencent-tokenhub/hy3"
+      "model_ref": "tencent-tokenhub/hy4"
     },
     {
       "provider": "tencent-tokenhub-responses",
-      "model_ref": "tencent-tokenhub/hy3"
+      "model_ref": "tencent-tokenhub/hy4"
     },
     {
       "provider": "together",
@@ -15483,15 +15416,15 @@
     },
     {
       "provider": "tencent-tokenhub",
-      "route_ref": "tencent-tokenhub@messages/hy3"
+      "route_ref": "tencent-tokenhub@messages/hy4"
     },
     {
       "provider": "tencent-tokenhub-messages",
-      "route_ref": "tencent-tokenhub@messages/hy3"
+      "route_ref": "tencent-tokenhub@messages/hy4"
     },
     {
       "provider": "tencent-tokenhub-responses",
-      "route_ref": "tencent-tokenhub@responses/hy3"
+      "route_ref": "tencent-tokenhub@responses/hy4"
     },
     {
       "provider": "together",
@@ -16598,10 +16531,6 @@
     {
       "model_ref": "tencent-tokenhub/hy-vision-2.0-instruct",
       "route_ref": "tencent-tokenhub@messages/hy-vision-2.0-instruct"
-    },
-    {
-      "model_ref": "tencent-tokenhub/hy3",
-      "route_ref": "tencent-tokenhub@messages/hy3"
     },
     {
       "model_ref": "tencent-tokenhub/hy4",
