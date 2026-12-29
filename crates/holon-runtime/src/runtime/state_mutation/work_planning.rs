@@ -238,10 +238,6 @@ impl RuntimeMutation {
         }
         self.prepare_owner_scheduling_only_request(&SchedulingCaptureRequest::current())
             .await?;
-        if self.input_evidence.is_none() {
-            self.prepare_narrow_observer_inputs(Default::default())
-                .await?;
-        }
         {
             let tasks = super::super::task_reads::scheduler_task_request(
                 &request,
@@ -459,6 +455,13 @@ impl RuntimeMutation {
                 && current.token.owner_epoch == self.reservations[self.primary_index].owner_epoch(),
             "scheduler preparation reservation/publication generation differs"
         );
+        if self.input_evidence.is_none() {
+            self.prepare_narrow_observer_inputs_with_interrupted(
+                input_request.mandatory_roots.clone(),
+                input_request.interrupted_sources.clone(),
+            )
+            .await?;
+        }
 
         let mut read = derive_scheduler_read(
             SchedulerReadDomains {

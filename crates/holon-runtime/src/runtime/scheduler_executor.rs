@@ -423,12 +423,20 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             use crate::runtime_db::{persistence_certainty, PersistenceCertainty};
 
             let mut id = head.selection.id.clone();
-            let mut read = db.qualify_selected_pending_source(
-                &scope,
-                &self.runtime.inner.input_evidence_budget,
-                &id,
-                self.runtime.now(),
-            )?;
+            let (mut read, scheduling_invalidated) = db
+                .qualify_selected_pending_source_with_scheduling_status(
+                    &scope,
+                    &self.runtime.inner.input_evidence_budget,
+                    &id,
+                    self.runtime.now(),
+                )?;
+            if scheduling_invalidated {
+                guard
+                    .reload_owner_scheduling_request(
+                        &super::resident_scheduling::SchedulingCaptureRequest::current(),
+                    )
+                    .await?;
+            }
             if let PendingSourceRead::Verified(source) = read {
                 if let Some(recovery_id) = self.attached_recovery_candidate(
                     &guard.queue,
@@ -1986,18 +1994,42 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         }
         let preparation_roots = self.planner_preparation_roots(&persisted_message)?;
         let planning_now = self.runtime.now();
-        let read = Box::new(
-            planning_guard
-                .as_mut()
-                .expect("planning reservation")
-                .prepare_scheduler_read(
-                    Some(&persisted_message),
-                    preparation_roots,
-                    std::collections::BTreeSet::from([persisted_message.id.clone()]),
-                    planning_now,
-                )
-                .await?,
-        );
+        let read = match planning_guard
+            .as_mut()
+            .expect("planning reservation")
+            .prepare_scheduler_read(
+                Some(&persisted_message),
+                preparation_roots,
+                std::collections::BTreeSet::from([persisted_message.id.clone()]),
+                planning_now,
+            )
+            .await
+        {
+            Ok(read) => Box::new(read),
+            Err(error) => {
+                if let Some(invalid) = self.probe_invalid_interrupted_replay_source(
+                    &persisted_message,
+                    interrupted_queue_entry,
+                )? {
+                    drop(planning_guard.take());
+                    if let Some(event) = scheduler::pending_interrupted_replay_source_advisory(
+                        &self.runtime.inner.storage,
+                        &persisted_message,
+                        &invalid,
+                    )? {
+                        self.runtime.append_original_audit_event(event).await?;
+                    }
+                    return Ok(ControlFlow::Break(PrepareMessageOutcome::Poll(
+                        self.defer_or_quarantine_queue_head(
+                            &candidate,
+                            QueueHeadNoProgressCause::InterruptedReplaySourceInvalid,
+                        )
+                        .await?,
+                    )));
+                }
+                return Err(error);
+            }
+        };
         let inputs = &read.inputs;
         if read.state.as_ref() != &candidate.prior_state
             || super::provider_recovery::captured_message(inputs, &candidate.message.id)?.as_ref()
@@ -2704,6 +2736,86 @@ impl<'a> SchedulerDecisionExecutor<'a> {
             effective_decision,
             scheduler_decision_events,
         })))
+    }
+
+    fn probe_invalid_interrupted_replay_source(
+        &self,
+        persisted_message: &MessageEnvelope,
+        interrupted_queue_entry: bool,
+    ) -> Result<
+        Option<
+            crate::runtime_db::task_result_settlement::live_turn::InterruptedReplaySourceInvalid,
+        >,
+    > {
+        use crate::domain::execution_protocol::ExecutionAttemptState;
+        use crate::runtime_db::task_result_settlement::live_turn::InterruptedReplaySourceInvalid;
+
+        if !interrupted_queue_entry && persisted_message.kind != MessageKind::TaskResult {
+            return Ok(None);
+        }
+        let Some(protocol) = self
+            .runtime
+            .inner
+            .runtime_db
+            .transitions()
+            .load_execution_protocol_state_if_initialized(&persisted_message.agent_id)?
+        else {
+            return Ok(None);
+        };
+        let superseded: std::collections::BTreeSet<&str> = protocol
+            .attempts
+            .values()
+            .filter_map(|attempt| attempt.recovery_of_attempt_id.as_deref())
+            .collect();
+        let mut prior_attempts: Vec<&str> = protocol
+            .attempts
+            .values()
+            .filter(|attempt| {
+                attempt.agent_id == persisted_message.agent_id
+                    && attempt.source_message_id.as_deref() == Some(persisted_message.id.as_str())
+                    && attempt.state == ExecutionAttemptState::Interrupted
+                    && !superseded.contains(attempt.attempt_id.as_str())
+            })
+            .map(|attempt| attempt.attempt_id.as_str())
+            .collect();
+        prior_attempts.sort_unstable();
+        if interrupted_queue_entry
+            && self
+                .runtime
+                .inner
+                .runtime_db
+                .operator_aborted_input(&persisted_message.agent_id, &persisted_message.id)?
+        {
+            return Ok(Some(InterruptedReplaySourceInvalid {
+                violation: "operator_aborted",
+                agent_id: persisted_message.agent_id.clone(),
+                activation_id: prior_attempts
+                    .last()
+                    .copied()
+                    .unwrap_or_default()
+                    .to_string(),
+                turn_id: None,
+                terminal_kind: None,
+            }));
+        }
+        for prior_id in prior_attempts {
+            if let Err(err) = self
+                .runtime
+                .inner
+                .runtime_db
+                .task_result_settlements()
+                .interrupted_attached_turn_id(
+                    &persisted_message.agent_id,
+                    prior_id,
+                    &persisted_message.id,
+                )
+            {
+                if let Ok(invalid) = err.downcast::<InterruptedReplaySourceInvalid>() {
+                    return Ok(Some(invalid));
+                }
+            }
+        }
+        Ok(None)
     }
 
     #[inline(never)]

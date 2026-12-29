@@ -7070,6 +7070,15 @@ impl RuntimeHandle {
                     None,
                 ));
             }
+            #[cfg(test)]
+            if command.fault == Some(TransitionFaultPoint::TerminalInputEvidenceNotPrepared) {
+                let scope = mutation.input_evidence_scope();
+                return Err(self
+                    .inner
+                    .runtime_db
+                    .unprepared_input_domain_error(&scope, "resident input domain")
+                    .into());
+            }
             let completion = prepared_completion
                 .map(|prepared| {
                     let tool_execution = prepared.tool_execution.clone().ok_or_else(|| {

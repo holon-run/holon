@@ -714,6 +714,20 @@ impl RuntimeMutation {
             super::resident_input_evidence::InputEvidenceKey,
         >,
     ) -> Result<()> {
+        self.prepare_narrow_observer_inputs_with_interrupted(
+            extra_mandatory_roots,
+            Default::default(),
+        )
+        .await
+    }
+
+    pub(super) async fn prepare_narrow_observer_inputs_with_interrupted(
+        &mut self,
+        extra_mandatory_roots: std::collections::BTreeSet<
+            super::resident_input_evidence::InputEvidenceKey,
+        >,
+        interrupted_sources: std::collections::BTreeSet<String>,
+    ) -> Result<()> {
         let version = self.runtime.inner.config_snapshot.load_full();
         let config = if version.provider_reconfig.is_some() {
             version.model_catalog.resolved_context_config(
@@ -731,7 +745,7 @@ impl RuntimeMutation {
             query: None,
             windows,
             mandatory_roots: roots,
-            interrupted_sources: Default::default(),
+            interrupted_sources,
             selected_completion_brief_ids: Default::default(),
             record_limit,
             byte_limit,
@@ -1069,7 +1083,12 @@ impl RuntimeMutation {
         }
         // Stage 5 (#6049): `TaskBirthSession` / `RunOnceRead` acquires `birth_after`
         // directly from SQLite `BIRTH_ROWS` + `VersionedEvidenceCache` without
-        // installing or requiring `ResidentInputEvidence.query`.
+        // installing or requiring `ResidentInputEvidence.query`, while key-pinned
+        // `required_keys` selectors still require an explicitly prepared source.
+        anyhow::ensure!(
+            roles.selection.required_keys.is_empty(),
+            super::resident_input_evidence::InputQueryError::NeedsPreparation
+        );
         Ok(None)
     }
 

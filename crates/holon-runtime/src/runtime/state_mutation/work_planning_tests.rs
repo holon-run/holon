@@ -443,6 +443,27 @@ async fn control_preflight_refusal_never_retains_an_unattempted_cancellation() -
     let (_home, runtime) = fixture();
     let (_state, _session) = runtime.begin_task_birth_session().await?;
     let before = runtime.inner.mutation_owner.capture()?.unwrap();
+
+    // 1. Key-pinned `InputQuerySelection` role refuses unprepared `input_evidence`
+    //    before `control_cancellations.retain_prepared(...)` is entered.
+    let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
+        agent_id: before.state.id.clone(),
+        identity_incarnation: before.token.identity_incarnation,
+    };
+    let pinned_lease = runtime.inner.input_queries.register(
+        &scope,
+        before.token.owner_epoch,
+        &crate::runtime::resident_input_evidence::InputQuerySelection {
+            required_keys: std::collections::BTreeSet::from([
+                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+                    "preflight-pinned-msg",
+                ),
+            ]),
+            birth_after: None,
+        },
+        &runtime.inner.input_evidence_budget,
+    )?;
     let (key, invocation) =
         runtime.freeze_direct_control(ControlAction::Stop, AuthorityClass::OperatorInstruction);
     let mut mutation = runtime.begin_mutation().await?;
@@ -457,6 +478,27 @@ async fn control_preflight_refusal_never_retains_an_unattempted_cancellation() -
         Some(crate::runtime::resident_input_evidence::InputQueryError::NeedsPreparation)
     ));
     drop(mutation);
+    drop(pinned_lease);
+
+    // 2. Stage 5 `TaskBirthSession` (`birth_after`-only) refuses unprepared
+    //    `current` query baseline before `retain_prepared(...)`, while allowing
+    //    real `ControlAction::Stop` when `AgentSnapshot.input_evidence` is absent.
+    let (key_current, invocation_current) =
+        runtime.freeze_direct_control(ControlAction::Stop, AuthorityClass::OperatorInstruction);
+    let mut mutation_current = runtime.begin_mutation().await?;
+    let prepared_current = runtime
+        .prepare_runtime_control(&mutation_current, key_current, invocation_current)
+        .await?;
+    mutation_current.current = None;
+    let current_err = mutation_current
+        .commit_control(&prepared_current)
+        .await
+        .unwrap_err();
+    assert!(current_err
+        .to_string()
+        .contains("Current active roles need preparation"));
+    drop(mutation_current);
+
     let after = runtime.inner.mutation_owner.capture()?.unwrap();
     assert_eq!(before.token, after.token);
     assert_eq!(before.state, after.state);
