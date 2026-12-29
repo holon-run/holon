@@ -18,6 +18,161 @@ pub(super) fn inbox_host_config(home: &tempfile::TempDir) -> crate::config::AppC
     config
 }
 
+async fn enqueue_input(runtime: &RuntimeHandle, priority: Priority) -> String {
+    runtime
+        .enqueue(MessageEnvelope::new(
+            "default",
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            priority,
+            MessageBody::Text {
+                text: "hello".into(),
+            },
+        ))
+        .await
+        .unwrap()
+        .id
+}
+
+async fn dispatch(runtime: &RuntimeHandle) -> MessageEnvelope {
+    let scheduler_executor::RunLoopPoll::Message(scheduled) =
+        scheduler_executor::SchedulerDecisionExecutor::new(runtime)
+            .poll()
+            .await
+            .unwrap()
+    else {
+        panic!("expected a runnable input");
+    };
+    let message = scheduled.message.clone();
+    Box::pin(super::input_consumption_p1::process_scheduled(
+        runtime, scheduled,
+    ))
+    .await;
+    message
+}
+
+fn assert_inbox_dispatch(runtime: &RuntimeHandle, message: &MessageEnvelope, through: u64) {
+    assert_eq!(message.kind, MessageKind::SystemTick);
+    assert_eq!(message.priority, Priority::Next);
+    assert!(message.work_item_id.is_none());
+    let events = runtime.all_events().unwrap();
+    let mut emitted = events.iter().filter(|event| {
+        event.kind == "system_tick_emitted" && event.data["inbox_batch"]["through"] == through
+    });
+    let evidence = &emitted.next().unwrap().data;
+    assert_eq!(evidence["message_id"], message.id);
+    assert_eq!(
+        evidence["wake_hint"],
+        message.metadata.as_ref().unwrap()["wake_hint"]
+    );
+    assert!(emitted.next().is_none());
+}
+
+#[tokio::test]
+async fn inbox_wake_normal_backlog() {
+    let mut f = Fixture::new().await;
+    f.append("ready before restart", WakeClass::Immediate);
+    let runtime = f.recover(None);
+    let first = enqueue_input(&runtime, Priority::Normal).await;
+    enqueue_input(&runtime, Priority::Normal).await;
+    let mut selected = dispatch(&runtime).await;
+    if selected.id == first {
+        enqueue_input(&runtime, Priority::Normal).await;
+        selected = dispatch(&runtime).await;
+    }
+    assert_inbox_dispatch(&runtime, &selected, 1);
+}
+
+#[tokio::test]
+async fn inbox_wake_preserves_priority_and_coalesces_behind_queued_tick() {
+    let mut f = Fixture::new().await;
+    f.append("first", WakeClass::Immediate);
+    let ordinary = PendingWakeHint {
+        reason: "independent".into(),
+        description: None,
+        source: None,
+        scope: None,
+        external_trigger_id: None,
+        resource: None,
+        body: None,
+        content_type: None,
+        correlation_id: None,
+        causation_id: None,
+        created_at: f.clock.now(),
+    };
+    let runtime = f.recover(Some(ordinary.clone()));
+    let normal = enqueue_input(&runtime, Priority::Normal).await;
+    let next = enqueue_input(&runtime, Priority::Next).await;
+    let interject = enqueue_input(&runtime, Priority::Interject).await;
+    assert_eq!(dispatch(&runtime).await.id, interject);
+    assert_eq!(ticks(&runtime).len(), 1);
+    f.append("second", WakeClass::Immediate);
+    let (wake, batch) = f.due();
+    runtime.submit_inbox_wake("default", batch).await.unwrap();
+    f.ledger.discharge_batch(&wake, f.clock.now()).unwrap();
+    assert_eq!(dispatch(&runtime).await.id, next);
+    assert_eq!(ticks(&runtime).len(), 1);
+    assert_inbox_dispatch(&runtime, &dispatch(&runtime).await, 1);
+    let state = runtime.storage().read_agent().unwrap().unwrap();
+    assert_eq!(state.pending_inbox_wake().unwrap().through, 2);
+    assert_eq!(state.pending_wake_hint, Some(ordinary));
+    assert_eq!(dispatch(&runtime).await.id, normal);
+    assert_inbox_dispatch(&runtime, &dispatch(&runtime).await, 2);
+}
+
+#[tokio::test]
+async fn inbox_wake_shutdown_and_waiting_reply_admission() {
+    let mut f = Fixture::new().await;
+    f.append("ready", WakeClass::Immediate);
+    let runtime = f.recover(None);
+    let reply = enqueue_input(&runtime, Priority::Normal).await;
+    let mut waiting = scheduler_executor::WaitingReplyQueue::default();
+    waiting.ids.insert(reply);
+    runtime
+        .inner
+        .shutdown_requested
+        .store(true, Ordering::SeqCst);
+    assert!(!runtime.emit_inbox_before_selection(&waiting).await.unwrap());
+    assert!(ticks(&runtime).is_empty());
+    runtime
+        .inner
+        .shutdown_requested
+        .store(false, Ordering::SeqCst);
+    assert!(runtime.emit_pending_inbox_wake(&waiting).await.unwrap());
+    assert_inbox_dispatch(&runtime, &dispatch(&runtime).await, 1);
+}
+
+#[tokio::test]
+async fn inbox_wake_bidirectional_fairness() {
+    let mut f = Fixture::new().await;
+    let runtime = f.runtime();
+    enqueue_input(&runtime, Priority::Normal).await;
+    let mut previous = None;
+    for position in 1..=8 {
+        enqueue_input(&runtime, Priority::Normal).await;
+        f.append(&format!("event {position}"), WakeClass::Immediate);
+        let (wake, batch) = f.due();
+        assert_eq!(
+            runtime.submit_inbox_wake("default", batch).await.unwrap(),
+            WakeDisposition::Coalesced
+        );
+        f.ledger.discharge_batch(&wake, f.clock.now()).unwrap();
+        let message = dispatch(&runtime).await;
+        let inbox = message.kind == MessageKind::SystemTick;
+        if inbox {
+            assert_inbox_dispatch(&runtime, &message, position);
+        } else {
+            assert_eq!(message.priority, Priority::Normal);
+        }
+        assert_ne!(previous, Some(inbox), "dispatch {position}");
+        previous = Some(inbox);
+    }
+}
+
 struct Fixture {
     host: crate::host::RuntimeHost,
     ledger: InboxStore,

@@ -423,6 +423,19 @@ Scheduler decisions should use a fixed priority order.
 10. no runnable work and no pending inputs means `Sleep` or `StayIdle`,
     depending on host mode.
 
+Before step 3, after turn and required wait/Brief settlement, the runtime
+also checks a due structured `inbox_wake`, including on recovery. Only that
+runtime-owned batch may enter the tail of `Next` with ordinary inputs queued.
+It cannot bypass a pause, waiting-reply filtering, `Interject` or existing
+`Next` inputs. At idle Inbox precedes, but does not replace, an ordinary
+`pending_wake_hint`. Message metadata grants no scheduling exception.
+
+With continuous dispatch, successful refresh and no higher-priority
+competition, a due Inbox batch waits for at most one `Normal` dispatch.
+Successive Inbox dispatches must allow at least one continuously runnable
+`Normal` to run between them; no empty slot is required otherwise. Verify
+the dispatch order against the emitted batch, not the submission disposition.
+
 Active task records remain part of the scheduler projection for diagnostics and
 task-result reduction, but active task presence alone is not a waiting fact and
 must not block work-queue self-reactivate ticks.

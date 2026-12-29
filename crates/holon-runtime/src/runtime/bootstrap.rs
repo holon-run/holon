@@ -1013,6 +1013,7 @@ impl RuntimeHandle {
                 input_evidence_budget,
                 standalone_related_mutation_owners:
                     super::mutation_owner::MutationOwnerRegistry::default(),
+                inbox_schedule: super::inbox_wake::InboxSchedule::new(&state),
                 agent: Mutex::new(RuntimeAgent {
                     #[cfg(test)]
                     mutation_owner,
