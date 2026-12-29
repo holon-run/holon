@@ -960,3 +960,424 @@ fn tool_context_projection_drops_large_stdout_before_capture_and_projection() {
     assert!(rendered.contains("printf hello"));
     assert!(rendered.contains("tool_execution:tool-large-output:output"));
 }
+
+fn isolate_resident_warning_test() -> bool {
+    const CHILD_TEST: &str = "HOLON_RESIDENT_REF_WARNING_CHILD_TEST";
+    let thread = std::thread::current();
+    let test_name = thread.name().expect("named libtest thread");
+    if std::env::var(CHILD_TEST).as_deref() == Ok(test_name) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test_name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD_TEST, test_name)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "isolated {test_name} failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    true
+}
+
+struct ResidentDiagnosticWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for ResidentDiagnosticWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct EmptyResidentResources;
+
+impl crate::context::snapshot::ContextResources for EmptyResidentResources {
+    fn plan(
+        &self,
+        _: &crate::types::WorkItemRecord,
+    ) -> Result<Option<crate::types::WorkItemPlanArtifact>> {
+        Ok(None)
+    }
+
+    fn notes(&self) -> Option<String> {
+        None
+    }
+}
+
+fn capture_resident_context_build_diagnostics(
+    inputs: &ResidentContextInputs<'_>,
+    state: &AgentState,
+    current_message: &MessageEnvelope,
+    config: &crate::context::ContextConfig,
+    resident_ctx: &crate::runtime::resident_state::CapturedAgentContext,
+) -> (crate::context::BuiltContext, String) {
+    let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer_output = output.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || ResidentDiagnosticWriter(writer_output.clone()))
+        .finish();
+    let built = tracing::subscriber::with_default(subscriber, || {
+        let execution = crate::context::tests::execution_snapshot_for(state);
+        let durable = crate::context::snapshot::acquire_durable_context(
+            inputs,
+            state,
+            &execution,
+            &crate::types::SkillsRuntimeView::default(),
+            current_message,
+            None,
+            config,
+            crate::context::ContextHistoryPreparation::default(),
+            resident_ctx,
+        )
+        .unwrap();
+        let snapshot = crate::context::snapshot::observe_context_resources(
+            durable,
+            &EmptyResidentResources,
+            0,
+        )
+        .unwrap();
+        crate::context::build_context_from_snapshot(
+            &snapshot,
+            config.prompt_budget_estimated_tokens,
+        )
+        .unwrap()
+    });
+    let bytes = output.lock().unwrap().clone();
+    (built, String::from_utf8(bytes).unwrap())
+}
+
+fn empty_tasks_for_scope(
+    scope: InputEvidenceScope,
+) -> crate::runtime::resident_task::CapturedTasks {
+    crate::runtime::resident_task::CapturedTasks {
+        scope,
+        revision: 1,
+        coverage: crate::runtime::resident_task::TaskCoverage {
+            revision: 1,
+            stop: Default::default(),
+            status: Default::default(),
+            query: Default::default(),
+            running: Default::default(),
+            recovery_sources: BTreeMap::new(),
+            recovery_at: None,
+            active_complete: true,
+            unsettled_complete: true,
+            active_task_ids: BTreeSet::new(),
+            unsettled_result_ids: BTreeSet::new(),
+            task_metadata: BTreeMap::new(),
+            result_metadata: BTreeMap::new(),
+            result_dependencies: BTreeMap::new(),
+            task_result_ids: BTreeMap::new(),
+            activation_result_ids: BTreeMap::new(),
+            reply_result_ids: BTreeMap::new(),
+            required_keys: BTreeSet::new(),
+            observations: BTreeMap::new(),
+            terminal: crate::runtime::resident_task::TaskHistoryCoverage {
+                limit: 0,
+                keys: Vec::new(),
+                is_exhaustive: true,
+            },
+        },
+        records: Vec::new(),
+        stop_records: Vec::new(),
+    }
+}
+
+fn resident_warning_fixture(
+    agent_id: &str,
+) -> (
+    CapturedInputEvidence,
+    CapturedWork,
+    crate::runtime::resident_task::CapturedTasks,
+    AgentState,
+    MessageEnvelope,
+    crate::runtime::resident_state::CapturedAgentContext,
+) {
+    let scope = InputEvidenceScope {
+        agent_id: agent_id.to_owned(),
+        identity_incarnation: 1,
+    };
+    let make_msg = |id: &str, text: &str, turn_id: Option<&str>| {
+        let mut msg = MessageEnvelope::new(
+            agent_id,
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: Some("operator:test".into()),
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: text.to_owned(),
+            },
+        );
+        msg.id = id.to_owned();
+        msg.turn_id = turn_id.map(str::to_owned);
+        msg
+    };
+    let foreign_msg = make_msg("msg-foreign", "SECRET_FOREIGN_UNVERIFIABLE_BODY", None);
+    let retried_msg = make_msg("msg-retried", "RETRIED_OWNED_BODY", Some("turn-retry"));
+    let current_msg = make_msg("msg-current", "current prompt", None);
+
+    let mut foreign_turn = TurnRecord::new(agent_id, "turn-foreign", 1);
+    foreign_turn.input_message_ids = vec![foreign_msg.id.clone(), "msg-missing".to_owned()];
+    foreign_turn.trigger = Some(crate::types::TurnTriggerSummary::from_message(&foreign_msg));
+
+    let mut interrupted_turn = TurnRecord::new(agent_id, "turn-interrupted", 2);
+    interrupted_turn.input_message_ids = vec![retried_msg.id.clone()];
+    interrupted_turn.trigger = Some(crate::types::TurnTriggerSummary::from_message(&retried_msg));
+    interrupted_turn.terminal = Some(crate::types::TurnTerminalSummary::from_terminal(
+        &crate::types::TurnTerminalRecord {
+            turn_id: interrupted_turn.turn_id.clone(),
+            turn_index: interrupted_turn.turn_index,
+            kind: crate::types::TurnTerminalKind::Interrupted,
+            reason: Some("input_evidence_not_prepared".into()),
+            last_assistant_message: None,
+            no_brief_reason: None,
+            checkpoint: None,
+            completed_at: chrono::Utc::now(),
+            duration_ms: 0,
+        },
+    ));
+
+    let mut retry_turn = TurnRecord::new(agent_id, "turn-retry", 3);
+    retry_turn.input_message_ids = vec![retried_msg.id.clone()];
+    retry_turn.trigger = Some(crate::types::TurnTriggerSummary::from_message(&retried_msg));
+
+    let wrap = |record: PreparedInputEvidence| {
+        Arc::new(QualifiedInputEvidence {
+            attempt_turn_keys: None,
+            locator: EvidenceLocator {
+                scope: scope.clone(),
+                key: record.key(),
+                revision: 1,
+                content_digest: "fixture-exact-digest".into(),
+            },
+            record,
+            created_at: "2026-10-13T00:00:00Z".into(),
+            order_sequence: Some(1),
+            turn_index: None,
+            owner: None,
+            resident_bytes: 1024,
+        })
+    };
+    let mut selected = captured(vec![
+        wrap(PreparedInputEvidence::Message(foreign_msg.clone())),
+        wrap(PreparedInputEvidence::Message(retried_msg.clone())),
+        wrap(PreparedInputEvidence::Message(current_msg.clone())),
+        wrap(PreparedInputEvidence::Turn(foreign_turn.clone())),
+        wrap(PreparedInputEvidence::Turn(interrupted_turn.clone())),
+        wrap(PreparedInputEvidence::Turn(retry_turn.clone())),
+    ]);
+    selected.scope = scope.clone();
+    selected.windows = vec![
+        window(
+            InputWindowSelector::TrustedOperator,
+            vec![Key::new(Family::Message, &current_msg.id)],
+            8,
+        ),
+        window(
+            InputWindowSelector::GlobalTurns,
+            vec![
+                Key::new(Family::Turn, &retry_turn.turn_id),
+                Key::new(Family::Turn, &interrupted_turn.turn_id),
+                Key::new(Family::Turn, &foreign_turn.turn_id),
+            ],
+            8,
+        ),
+        window(InputWindowSelector::RecentTranscript, Vec::new(), 8),
+        window(InputWindowSelector::RecentBriefs, Vec::new(), 8),
+        window(InputWindowSelector::RecentTools, Vec::new(), 8),
+    ];
+    selected.unavailable = BTreeSet::from([Key::new(Family::Message, "msg-missing")]);
+    selected.message_turn_keys = Arc::new(BTreeMap::from([
+        (foreign_msg.id.clone(), None),
+        (retried_msg.id.clone(), Some("turn-retry".to_owned())),
+        (current_msg.id.clone(), None),
+    ]));
+    let mut work = empty_work();
+    work.scope = scope.clone();
+    let tasks = empty_tasks_for_scope(scope);
+    let state = AgentState::new(agent_id);
+    let resident_ctx = crate::runtime::resident_state::CapturedAgentContext {
+        token: crate::runtime::mutation_owner::PublicationToken {
+            owner_epoch: 1,
+            identity_incarnation: 1,
+            generation: 1,
+        },
+        state: Arc::new(state.clone()),
+        identity: None,
+        episode_candidate_limit: crate::context::ContextConfig::default().recent_episode_candidates,
+        episodes: Vec::new(),
+        input_evidence: None,
+        work: None,
+        tasks: None,
+        scheduling: None,
+    };
+    (selected, work, tasks, state, current_msg, resident_ctx)
+}
+
+#[test]
+fn resident_context_build_deduplicates_foreign_and_missing_reference_warns_across_rounds() {
+    if isolate_resident_warning_test() {
+        return;
+    }
+    let config = crate::context::ContextConfig {
+        recent_messages: 4,
+        ..crate::context::ContextConfig::default()
+    };
+    let deduper = crate::context::RecentTurnReferenceWarningDeduper::new();
+    let (selected_a, work_a, tasks_a, state_a, current_a, resident_a) =
+        resident_warning_fixture("agent-a");
+    let inputs_a = ResidentContextInputs::new(&selected_a, &work_a, &state_a, &[])
+        .unwrap()
+        .with_tasks(&tasks_a)
+        .unwrap()
+        .with_reference_warning_deduper(&deduper);
+
+    // Round 1 emits WARN once for the unverifiable reference and once for the missing message,
+    // never hydrates the foreign message, and never WARNs for the superseded interrupted turn.
+    let (built_1, diag_1) = capture_resident_context_build_diagnostics(
+        &inputs_a,
+        &state_a,
+        &current_a,
+        &config,
+        &resident_a,
+    );
+    let rendered_1 = built_1
+        .sections
+        .iter()
+        .map(|s| s.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !rendered_1.contains("SECRET_FOREIGN_UNVERIFIABLE_BODY"),
+        "foreign/unverifiable message must never hydrate"
+    );
+    assert!(
+        rendered_1.contains("RETRIED_OWNED_BODY"),
+        "owning retry turn must still hydrate its message"
+    );
+    assert_eq!(
+        diag_1
+            .matches("recent_turns ignored foreign or unverifiable cross-turn message reference")
+            .count(),
+        1,
+        "round 1 diag: {diag_1}"
+    );
+    assert_eq!(
+        diag_1
+            .matches("recent_turns turn record references missing message")
+            .count(),
+        1,
+        "round 1 diag: {diag_1}"
+    );
+    assert!(
+        diag_1.contains("recent_turns ignored superseded interrupted-turn message reference"),
+        "round 1 diag: {diag_1}"
+    );
+
+    // Subsequent build_context rounds in the same resident lifecycle stay fail-closed and emit 0 WARNs.
+    for round in 2..=3 {
+        let (built_n, diag_n) = capture_resident_context_build_diagnostics(
+            &inputs_a,
+            &state_a,
+            &current_a,
+            &config,
+            &resident_a,
+        );
+        let rendered_n = built_n
+            .sections
+            .iter()
+            .map(|s| s.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !rendered_n.contains("SECRET_FOREIGN_UNVERIFIABLE_BODY"),
+            "round {round} must remain fail-closed"
+        );
+        assert!(
+            !diag_n.contains("WARN"),
+            "round {round} must not repeat WARN: {diag_n}"
+        );
+    }
+
+    // Different agent_id sharing the deduper still emits its own WARNs once.
+    let (selected_b, work_b, tasks_b, state_b, current_b, resident_b) =
+        resident_warning_fixture("agent-b");
+    let inputs_b = ResidentContextInputs::new(&selected_b, &work_b, &state_b, &[])
+        .unwrap()
+        .with_tasks(&tasks_b)
+        .unwrap()
+        .with_reference_warning_deduper(&deduper);
+    let (_built_b1, diag_b1) = capture_resident_context_build_diagnostics(
+        &inputs_b,
+        &state_b,
+        &current_b,
+        &config,
+        &resident_b,
+    );
+    assert_eq!(
+        diag_b1
+            .matches("recent_turns ignored foreign or unverifiable cross-turn message reference")
+            .count(),
+        1,
+        "agent-b round 1 diag: {diag_b1}"
+    );
+    assert_eq!(
+        diag_b1
+            .matches("recent_turns turn record references missing message")
+            .count(),
+        1,
+        "agent-b round 1 diag: {diag_b1}"
+    );
+    let (_built_b2, diag_b2) = capture_resident_context_build_diagnostics(
+        &inputs_b,
+        &state_b,
+        &current_b,
+        &config,
+        &resident_b,
+    );
+    assert!(
+        !diag_b2.contains("WARN"),
+        "agent-b round 2 must not repeat WARN: {diag_b2}"
+    );
+
+    // A fresh resident lifecycle (new deduper) warns once again.
+    let fresh_deduper = crate::context::RecentTurnReferenceWarningDeduper::new();
+    let inputs_fresh = ResidentContextInputs::new(&selected_a, &work_a, &state_a, &[])
+        .unwrap()
+        .with_tasks(&tasks_a)
+        .unwrap()
+        .with_reference_warning_deduper(&fresh_deduper);
+    let (_built_fresh, diag_fresh) = capture_resident_context_build_diagnostics(
+        &inputs_fresh,
+        &state_a,
+        &current_a,
+        &config,
+        &resident_a,
+    );
+    assert_eq!(
+        diag_fresh
+            .matches("recent_turns ignored foreign or unverifiable cross-turn message reference")
+            .count(),
+        1,
+        "fresh resident diag: {diag_fresh}"
+    );
+    assert_eq!(
+        diag_fresh
+            .matches("recent_turns turn record references missing message")
+            .count(),
+        1,
+        "fresh resident diag: {diag_fresh}"
+    );
+}

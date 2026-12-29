@@ -900,6 +900,7 @@ struct RuntimeInner {
     turn_fallback_model: RwLock<Option<ModelRouteRef>>,
     turn_provider_admission: StdMutex<Option<Arc<provider_admission::ProviderTurnAdmission>>>,
     context_config: RwLock<ContextConfig>,
+    recent_turn_reference_warning_deduper: crate::context::RecentTurnReferenceWarningDeduper,
     resources: resource_refresh::RuntimeResources,
     #[cfg(test)]
     context_capture_checkpoint: context_capture::ContextCaptureCheckpoint,

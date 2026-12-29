@@ -1046,6 +1046,8 @@ impl RuntimeHandle {
                 turn_provider_admission: StdMutex::new(None),
                 config_snapshot: ArcSwap::from(config_snapshot),
                 context_config: RwLock::new(resolved_context_config),
+                recent_turn_reference_warning_deduper:
+                    crate::context::RecentTurnReferenceWarningDeduper::new(),
                 #[cfg(test)]
                 context_capture_checkpoint:
                     super::context_capture::ContextCaptureCheckpoint::default(),

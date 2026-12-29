@@ -16,6 +16,7 @@ const REPLAY_LINEAGE_LIMIT: usize = 64;
 pub(super) enum MessageReferenceClass {
     OwnedByTurn,
     VerifiedReplayReference,
+    InterruptedSupersededReference,
     ForeignOrUnverifiableReference,
 }
 
@@ -57,7 +58,52 @@ pub(super) fn classify_message_reference(
     if verified_replay_reference(storage, turn, message)? {
         return Ok(MessageReferenceClass::VerifiedReplayReference);
     }
+    if verified_interrupted_superseded_reference(storage, turn, message)? {
+        return Ok(MessageReferenceClass::InterruptedSupersededReference);
+    }
     Ok(MessageReferenceClass::ForeignOrUnverifiableReference)
+}
+
+fn turn_references_message(turn: &TurnRecord, message_id: &str) -> bool {
+    turn.input_message_ids.iter().any(|id| id == message_id)
+        || turn
+            .trigger
+            .as_ref()
+            .and_then(|trigger| trigger.message_id.as_deref())
+            == Some(message_id)
+}
+
+/// Verifies that a historical non-replay interrupted turn's input or trigger
+/// message is now canonically owned by a subsequent turn of the same agent.
+/// Never grants ownership or hydration to the non-owning historical turn.
+fn verified_interrupted_superseded_reference(
+    storage: &impl super::ContextInputs,
+    turn: &TurnRecord,
+    message: &MessageEnvelope,
+) -> Result<bool> {
+    if turn.replay.is_some()
+        || message.agent_id != turn.agent_id
+        || !turn
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.kind == TurnTerminalKind::Interrupted)
+        || !turn_references_message(turn, &message.id)
+    {
+        return Ok(false);
+    }
+    let Some(assigned_turn_id) = storage.assigned_turn_for_message(&message.id)? else {
+        return Ok(false);
+    };
+    if assigned_turn_id.trim().is_empty() || assigned_turn_id == turn.turn_id {
+        return Ok(false);
+    }
+    let Some(owner_turn) = storage.history_turn_by_id(&assigned_turn_id)? else {
+        return Ok(false);
+    };
+    Ok(owner_turn.turn_id == assigned_turn_id
+        && owner_turn.agent_id == turn.agent_id
+        && owner_turn.turn_index > turn.turn_index
+        && turn_references_message(&owner_turn, &message.id))
 }
 
 fn verified_replay_reference(

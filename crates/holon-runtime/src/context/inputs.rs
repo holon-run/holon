@@ -68,6 +68,9 @@ pub(crate) trait ContextInputs {
     )> {
         None
     }
+    fn reference_warning_deduper(&self) -> Option<&super::RecentTurnReferenceWarningDeduper> {
+        None
+    }
     fn anchor_messages(&self) -> Result<Vec<MessageEnvelope>>;
     fn message_by_id(&self, id: &str) -> Result<Option<MessageEnvelope>>;
     fn history_message_by_id(&self, id: &str) -> Result<Option<ContextHistoryMessage>> {
@@ -585,6 +588,7 @@ pub(crate) struct ResidentContextInputs<'a> {
     work: &'a CapturedWork,
     completion_deliveries: Option<&'a WorkCompletionDeliveries>,
     tasks: Option<&'a crate::runtime::resident_task::CapturedTasks>,
+    reference_warning_deduper: Option<&'a super::RecentTurnReferenceWarningDeduper>,
     state: &'a AgentState,
     triggers: &'a [ExternalTriggerRecord],
 }
@@ -609,6 +613,7 @@ impl<'a> ResidentContextInputs<'a> {
             work,
             completion_deliveries: None,
             tasks: None,
+            reference_warning_deduper: None,
             state,
             triggers,
         })
@@ -631,6 +636,14 @@ impl<'a> ResidentContextInputs<'a> {
         );
         self.tasks = Some(tasks);
         Ok(self)
+    }
+
+    pub(crate) fn with_reference_warning_deduper(
+        mut self,
+        deduper: &'a super::RecentTurnReferenceWarningDeduper,
+    ) -> Self {
+        self.reference_warning_deduper = Some(deduper);
+        self
     }
     fn check_scope(&self, agent_id: &str) -> Result<()> {
         ensure!(
@@ -724,6 +737,9 @@ impl ContextInputs for ResidentContextInputs<'_> {
             .budget
             .clone()
             .map(|budget| (budget, self.captured.scope.clone()))
+    }
+    fn reference_warning_deduper(&self) -> Option<&super::RecentTurnReferenceWarningDeduper> {
+        self.reference_warning_deduper
     }
     fn anchor_messages(&self) -> Result<Vec<MessageEnvelope>> {
         self.records(

@@ -741,7 +741,8 @@ impl RuntimeHandle {
             );
             let inputs = ResidentContextInputs::new(resident, work, state, triggers)?
                 .with_completion_deliveries(completion_deliveries.as_deref())
-                .with_tasks(tasks)?;
+                .with_tasks(tasks)?
+                .with_reference_warning_deduper(&self.inner.recent_turn_reference_warning_deduper);
             if require_execution {
                 validate_context_execution(&inputs, state, message)?;
             }

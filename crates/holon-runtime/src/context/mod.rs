@@ -33,8 +33,9 @@ pub use snapshot::{
 };
 use snapshot::{HistoryObservations, HistorySnapshot};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::Mutex;
 
 use crate::runtime::input_consumption::projection::ProjectionView;
 use crate::runtime_db::task_result_settlement::TaskResultSettlementRecord;
@@ -294,6 +295,97 @@ fn current_work_scheduling(
     )
 }
 
+pub(crate) const MAX_RECENT_TURN_REFERENCE_WARNING_KEYS: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RecentTurnReferenceWarningKey {
+    agent_id: String,
+    turn_id: String,
+    message_id: String,
+}
+
+#[derive(Debug, Default)]
+struct RecentTurnReferenceWarningState {
+    entries: HashSet<RecentTurnReferenceWarningKey>,
+    order: VecDeque<RecentTurnReferenceWarningKey>,
+}
+
+/// Bounded per-resident warning deduplicator keyed by `(agent_id, turn_id, message_id)`.
+/// Evicts the oldest tracked key (FIFO) once capacity is reached so resident
+/// memory stays bounded without resetting active recent-turn deduplication.
+#[derive(Debug)]
+pub(crate) struct RecentTurnReferenceWarningDeduper {
+    max_entries: usize,
+    state: Mutex<RecentTurnReferenceWarningState>,
+}
+
+impl Default for RecentTurnReferenceWarningDeduper {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RecentTurnReferenceWarningDeduper {
+    pub(crate) fn new() -> Self {
+        Self::with_capacity(MAX_RECENT_TURN_REFERENCE_WARNING_KEYS)
+    }
+
+    pub(crate) fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            state: Mutex::new(RecentTurnReferenceWarningState::default()),
+        }
+    }
+
+    pub(crate) fn should_emit(&self, agent_id: &str, turn_id: &str, message_id: &str) -> bool {
+        if self.max_entries == 0 {
+            return true;
+        }
+        let key = RecentTurnReferenceWarningKey {
+            agent_id: agent_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            message_id: message_id.to_owned(),
+        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.entries.contains(&key) {
+            return false;
+        }
+        while state.entries.len() >= self.max_entries {
+            if let Some(oldest) = state.order.pop_front() {
+                state.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        state.entries.insert(key.clone());
+        state.order.push_back(key);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entries
+            .len()
+    }
+}
+
+fn should_emit_reference_warning(
+    storage: &impl ContextInputs,
+    agent_id: &str,
+    turn_id: &str,
+    message_id: &str,
+) -> bool {
+    storage
+        .reference_warning_deduper()
+        .is_none_or(|deduper| deduper.should_emit(agent_id, turn_id, message_id))
+}
+
 fn hydrate_recent_turn_references(
     storage: &impl ContextInputs,
     turn_records: &[impl std::borrow::Borrow<TurnRecord>],
@@ -351,19 +443,42 @@ fn hydrate_recent_turn_references(
                             "recent_turns ignored verified historical replay message reference"
                         );
                     }
-                    MessageReferenceClass::ForeignOrUnverifiableReference => {
-                        tracing::warn!(
+                    MessageReferenceClass::InterruptedSupersededReference => {
+                        tracing::debug!(
                             turn_id = %crate::runtime_error::safe_runtime_evidence_id(&record.turn_id),
                             message_id = %crate::runtime_error::safe_runtime_evidence_id(message_id),
                             object_turn_id = ?message.turn_id.as_deref()
                                 .map(crate::runtime_error::safe_runtime_evidence_id),
                             reference_kind,
-                            reference_class = "foreign_or_unverifiable_reference",
-                            "recent_turns ignored foreign or unverifiable cross-turn message reference"
+                            reference_class = "interrupted_superseded_reference",
+                            "recent_turns ignored superseded interrupted-turn message reference"
                         );
                     }
+                    MessageReferenceClass::ForeignOrUnverifiableReference => {
+                        if should_emit_reference_warning(
+                            storage,
+                            &record.agent_id,
+                            &record.turn_id,
+                            message_id,
+                        ) {
+                            tracing::warn!(
+                                turn_id = %crate::runtime_error::safe_runtime_evidence_id(&record.turn_id),
+                                message_id = %crate::runtime_error::safe_runtime_evidence_id(message_id),
+                                object_turn_id = ?message.turn_id.as_deref()
+                                    .map(crate::runtime_error::safe_runtime_evidence_id),
+                                reference_kind,
+                                reference_class = "foreign_or_unverifiable_reference",
+                                "recent_turns ignored foreign or unverifiable cross-turn message reference"
+                            );
+                        }
+                    }
                 }
-            } else {
+            } else if should_emit_reference_warning(
+                storage,
+                &record.agent_id,
+                &record.turn_id,
+                message_id,
+            ) {
                 tracing::warn!(
                     turn_id = %crate::runtime_error::safe_runtime_evidence_id(&record.turn_id),
                     message_id = %crate::runtime_error::safe_runtime_evidence_id(message_id),
