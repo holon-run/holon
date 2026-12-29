@@ -3749,7 +3749,8 @@ fn tencent_tokenhub_catalog_tracks_current_language_and_image_understanding_mode
     // offline 2026-10-31) and deepseek/deepseek-v4-flash (announced listing
     // departure 2026-12-10) retired; deepseek/deepseek-v4-pro stays listed.
     // 2026-12-16: five additions and two remaining Flash retirements.
-    assert_eq!(models.len(), 42);
+    // 2026-12-30: hy3 retired per official announcement 2602.
+    assert_eq!(models.len(), 41);
     for model in &models {
         assert_eq!(model.source, ModelMetadataSource::ConservativeBuiltin);
         assert!(model.reasoning_effort_options.is_empty());
@@ -3776,12 +3777,6 @@ fn tencent_tokenhub_catalog_tracks_current_language_and_image_understanding_mode
         );
     }
 
-    let hy3 = catalog
-        .get(&ModelRef::new(provider.clone(), "hy3"))
-        .unwrap();
-    assert_eq!(hy3.context_window_tokens, Some(256_000));
-    assert_eq!(hy3.max_output_tokens_upper_limit, Some(128_000));
-
     for vision in ["hy-vision-2.0-instruct", "hunyuan-t1-vision-20250916"] {
         assert!(
             catalog
@@ -3797,6 +3792,7 @@ fn tencent_tokenhub_catalog_tracks_current_language_and_image_understanding_mode
         "deepseek-v3.1-terminus",
         "deepseek-r1-0528",
         "deepseek-v3-0324",
+        "hy3",
         "HY-Image-V3.0",
         "hunyuan-turbos-vision-video-20250728",
         "kinfra-text-embedding-0.6b",
@@ -3859,7 +3855,7 @@ fn promoted_default_protocols_point_at_reviewed_endpoints() {
     let catalog = curated_catalog();
     assert_eq!(
         catalog.preferred_route_for_provider(&provider_id("tencent-tokenhub")),
-        Some(ModelRouteRef::parse("tencent-tokenhub@messages/hy3").unwrap())
+        Some(ModelRouteRef::parse("tencent-tokenhub@messages/hy4").unwrap())
     );
     // OpenCode Go static entries are translation opt-in shells without
     // native facts, so the provider has no default turn candidate offline;
@@ -3871,9 +3867,9 @@ fn promoted_default_protocols_point_at_reviewed_endpoints() {
 
     // The original protocols stay routable as explicit sub-endpoints.
     for route in [
-        "tencent-tokenhub@default/hy3",
-        "tencent-tokenhub@messages/hy3",
-        "tencent-tokenhub@responses/hy3",
+        "tencent-tokenhub@default/hy4",
+        "tencent-tokenhub@messages/hy4",
+        "tencent-tokenhub@responses/hy4",
         "opencode-go@default/minimax-m3",
         "opencode-go@messages/minimax-m3",
     ] {
@@ -3895,7 +3891,7 @@ fn promoted_default_protocols_point_at_reviewed_endpoints() {
     // translated routes stay conservative placeholders.
     {
         let policy = catalog
-            .get_route(&ModelRouteRef::parse("tencent-tokenhub@messages/hy3").unwrap())
+            .get_route(&ModelRouteRef::parse("tencent-tokenhub@messages/hy4").unwrap())
             .expect("promoted route");
         assert_ne!(policy.capabilities.supports_reasoning, Some(false));
         assert_ne!(policy.capabilities.image_input, Some(false));
@@ -3914,7 +3910,7 @@ fn promoted_default_protocols_point_at_reviewed_endpoints() {
     // Responses route stays unreviewed, and OpenCode Go's default endpoint
     // still serves the model through a translated protocol.
     let tokenhub_responses = catalog
-        .get_route(&ModelRouteRef::parse("tencent-tokenhub@responses/hy3").unwrap())
+        .get_route(&ModelRouteRef::parse("tencent-tokenhub@responses/hy4").unwrap())
         .expect("responses route");
     assert!(
         tokenhub_responses.reasoning_effort_options.is_none(),
@@ -3929,7 +3925,7 @@ fn promoted_default_protocols_point_at_reviewed_endpoints() {
         "the translated default route keeps its narrowed capabilities"
     );
     let reviewed = catalog
-        .get_route(&ModelRouteRef::parse("tencent-tokenhub@messages/hy3").unwrap())
+        .get_route(&ModelRouteRef::parse("tencent-tokenhub@messages/hy4").unwrap())
         .expect("reviewed messages route");
     assert!(reviewed
         .description
@@ -3938,11 +3934,7 @@ fn promoted_default_protocols_point_at_reviewed_endpoints() {
         .contains("reviewed per model"));
     assert_eq!(
         reviewed.reasoning_effort_options,
-        Some(vec![
-            "low".to_string(),
-            "high".to_string(),
-            "no_think".to_string()
-        ]),
+        Some(vec!["high".to_string(), "no_think".to_string()]),
         "the reviewed Messages route carries the per-model effort facts"
     );
 }
