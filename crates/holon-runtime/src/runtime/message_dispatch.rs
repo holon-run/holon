@@ -1,10 +1,31 @@
 #[path = "task_status_clock.rs"]
 mod status_clock;
 
+#[cfg(all(test, any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a")))]
+mod tests;
+
 use super::*;
 use crate::types::ExecutionAdmissionProvenance;
 use holon_context::assembly::CurrentInputNotice;
 use std::{future::Future, pin::Pin};
+
+fn read_current_turn_tool_refs(
+    storage: &AppStorage,
+    agent: &AgentState,
+    work_item_id: &str,
+) -> Result<Vec<crate::types::WorkItemRef>> {
+    let turn_id = agent.current_turn_id.as_deref();
+    let tools = match turn_id {
+        Some(id) => storage.read_tool_executions_for_turn(id)?,
+        None => storage.read_recent_tool_executions(64)?,
+    };
+    Ok(crate::work_item_refs::current_turn_tool_refs(
+        &tools,
+        turn_id,
+        agent.turn_index,
+        work_item_id,
+    ))
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct InteractiveDispatchContext<'a> {
@@ -852,14 +873,12 @@ impl RuntimeHandle {
             return Ok(None);
         }
 
-        let tools = self.inner.storage.read_recent_tool_executions(64)?;
         let mut additions = crate::work_item_refs::message_work_refs(message);
-        additions.extend(crate::work_item_refs::current_turn_tool_refs(
-            &tools,
-            agent.current_turn_id.as_deref(),
-            agent.turn_index,
+        additions.extend(read_current_turn_tool_refs(
+            &self.inner.storage,
+            agent,
             &record.id,
-        ));
+        )?);
         if additions.is_empty() {
             return Ok(None);
         }

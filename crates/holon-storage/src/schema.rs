@@ -10,6 +10,13 @@ pub const TURN_ACTIVATION_ATTACHMENTS_SCHEMA: &str =
 pub const TASK_STOP_PENDING_FRONTIER_SCHEMA: &str =
     include_str!("schema/task_stop_pending_frontier.sql");
 
+pub const TOOL_EXECUTIONS_AGENT_LATEST_INDEX: &str = "
+CREATE INDEX IF NOT EXISTS idx_tool_executions_agent_latest
+ ON tool_executions(agent_id, created_at DESC, evidence_id DESC);";
+pub const DELIVERY_SUMMARIES_AGENT_LATEST_INDEX: &str = "
+CREATE INDEX IF NOT EXISTS idx_delivery_summaries_agent_latest
+ ON delivery_summaries(agent_id, created_at DESC, evidence_id DESC);";
+
 pub const EPISODE_CONTINUITY_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS episode_continuity_seeds (
   seed_id TEXT PRIMARY KEY,
