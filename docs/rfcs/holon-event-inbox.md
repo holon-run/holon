@@ -513,11 +513,24 @@ snapshot.
 
 The hint neither rejects the wait nor interrupts the final report. The turn
 settles normally into `Idle`, atomically persisting its `WaitCondition` with
-the `Brief` when `delivery = "final"`. Once idle, the scheduler immediately
-revalidates the retained batch before starting a `WakeHint` turn. If the wake watermark
-has not yet been discharged, the due-wake bridge can still deliver it. An
-event arriving after the WorkItem has yielded follows that same agent-level
-wake path. None of these transitions acknowledges the entries.
+the `Brief` when `delivery = "final"`. After settlement and before selecting
+another input (including the first selection after recovery), the scheduler
+revalidates a due batch even with a `Normal` backlog. It reads the Inbox
+outside the runtime writer, then checks the exact batch and admission again.
+It commits a valid tick at the tail of `Next` together with the cursor and
+`system_tick_emitted` evidence. A stale read cannot settle a newer batch.
+Only refresh failures advance `attempts` and set `retry_at`.
+
+At most one unconsumed Inbox tick may be queued per agent. Later batches
+coalesce without resetting scheduling progress. Under continued scheduling
+with successful revalidation and no higher-priority competition, at most one
+`Normal` dispatch may precede Inbox from the first safe boundary. Conversely,
+when `Normal` stays runnable, at least one such dispatch separates successive
+Inbox dispatches. This bounds dispatch order, not elapsed time.
+
+If the watermark has not yet been discharged, the bridge can still deliver
+it. This agent-level wake neither selects a WorkItem nor resolves a wait nor
+acknowledges entries.
 
 ---
 

@@ -871,6 +871,7 @@ struct RuntimeInner {
     input_evidence_budget: input_evidence_budget::InputEvidenceBudgetLedger,
     standalone_related_mutation_owners: mutation_owner::MutationOwnerRegistry,
     agent: Mutex<RuntimeAgent>,
+    inbox_schedule: inbox_wake::InboxSchedule,
     // Boxed: the resident handle is carried across retirement awaits, and
     // inlining it would widen every frame that holds the taken session.
     acp_session: Mutex<Option<Box<acp::AcpResidentSession>>>,
@@ -5947,20 +5948,12 @@ impl RuntimeHandle {
                     (guard, None, scope)
                 };
             if let Some(waiting) = idle_replies {
-                if !waiting.is_current(&guard)? || waiting.has_eligible_input(&guard) {
-                    return Ok(TransitionCommit::default());
-                }
-                if let Some(batch) = waiting.inbox.as_deref() {
-                    if guard.state.pending_inbox_wake() != Some(batch)
-                        || guard.state.current_run_id.is_some()
-                        || guard.state.projection_recovery_pause.is_some()
-                        || !matches!(
-                            guard.state.status,
-                            AgentStatus::Booting | AgentStatus::AwakeIdle | AgentStatus::Asleep
-                        )
-                    {
+                if let Some(admission) = waiting.inbox.as_deref() {
+                    if !self.accepts_inbox_tick(&guard, waiting, admission)? {
                         return Ok(TransitionCommit::default());
                     }
+                } else if !waiting.is_current(&guard)? || waiting.has_eligible_input(&guard) {
+                    return Ok(TransitionCommit::default());
                 }
             }
             anyhow::ensure!(
@@ -6000,7 +5993,7 @@ impl RuntimeHandle {
                 .is_none();
             let expected_persisted_state = guard.committed_state().clone();
             let mut committed_state = guard.state.clone();
-            if let Some(batch) = idle_replies.and_then(|waiting| waiting.inbox.as_deref()) {
+            if let Some(admission) = idle_replies.and_then(|waiting| waiting.inbox.as_deref()) {
                 // Commit the fulfilled watermark, message and evidence together.
                 committed_state
                     .inbox_wake
@@ -6012,7 +6005,8 @@ impl RuntimeHandle {
                     serde_json::json!({
                         "subsystem": "wake_hint",
                         "wake_hint": message.metadata.as_ref().and_then(|m| m.get("wake_hint")),
-                        "inbox_batch": batch,
+                        "inbox_batch": admission.batch,
+                        "message_id": message.id,
                     }),
                 ));
             }

@@ -1727,6 +1727,11 @@ impl RuntimeHandle {
         }
         let pending_wake = {
             let guard = self.inner.agent.lock().await;
+            // A retained Inbox batch can now coexist with queued inputs.
+            // Leave the ordinary hint for the normal idle path in that case.
+            if guard.state.inbox_wake.is_some() && !guard.queue.is_empty() {
+                return Ok(());
+            }
             guard.state.pending_wake_hint.clone()
         };
         if let Some(pending) = pending_wake {

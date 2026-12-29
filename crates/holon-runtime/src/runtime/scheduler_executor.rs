@@ -343,7 +343,7 @@ pub(super) struct WaitingReplyQueue {
     pub(super) ids: std::collections::BTreeSet<String>,
     pub(super) token: Option<super::mutation_owner::PublicationToken>,
     /// Filled only by internal Inbox emission, never from message metadata.
-    pub(super) inbox: Option<Box<crate::types::InboxWakeBatch>>,
+    pub(super) inbox: Option<Box<super::inbox_wake::InboxAdmission>>,
 }
 
 impl WaitingReplyQueue {
@@ -1531,6 +1531,9 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         self.runtime.reconcile_context_budget_stops().await?;
         self.runtime
             .publish_pending_source_revision_repair_briefs(&self.runtime.agent_id().await?)?;
+        // One attempt per safe boundary, not per candidate/replan. A racing
+        // expansion must not prevent the queue from making progress.
+        Box::pin(self.runtime.emit_inbox_before_selection(waiting)).await?;
         let mut replans = 0;
         let mut provider_parked = std::collections::BTreeSet::new();
         let mut reply_revisions = None;
@@ -1660,6 +1663,12 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                     provider_parked.insert(candidate.message.id.clone());
                 }
                 PrepareMessageOutcome::Poll(poll) => {
+                    if let RunLoopPoll::Message(scheduled) = &poll {
+                        self.runtime
+                            .inner
+                            .inbox_schedule
+                            .dispatched(&scheduled.message);
+                    }
                     crate::diagnostics::record_scheduler_poll(
                         poll.outcome_name(),
                         started_at.elapsed(),

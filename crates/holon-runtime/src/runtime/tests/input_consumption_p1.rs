@@ -1609,7 +1609,7 @@ async fn process_one(runtime: &RuntimeHandle) {
     )
 }
 
-async fn process_scheduled(
+pub(super) async fn process_scheduled(
     runtime: &RuntimeHandle,
     scheduled: scheduler_executor::ScheduledMessage,
 ) {
