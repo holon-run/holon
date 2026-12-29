@@ -195,6 +195,15 @@ without metadata fall back to static safe defaults (`stage="unknown"`,
 `retryable=false`, `commit_state="unknown"`). Raw URIs, query strings, bodies,
 credentials, attachment contents, and unfiltered error chains are never logged.
 
+For Agent State reads, an owned projection can serve multiple requests. Only
+the failure stage and category, domain and existing error contract cross that
+boundary; each waiter attaches its own diagnostics (`commit_state=not_applicable`).
+The stage identifies lookup, loaded or cold assembly, workspace enrichment, DTO
+construction, read scope, serialization or the gate. The optional log-only
+category distinguishes access, lifecycle, reconciliation, DB contention or
+protection, gate, internal and unknown errors. Neither field is a wire enum.
+Unclassified State failures use a fixed public message, not the source error.
+
 Endpoint-specific existing statuses and codes remain valid. The generic
 boundary mapping is used where an `anyhow::Error` reaches `error_response`.
 The local client reads all new fields but continues to accept old envelopes.

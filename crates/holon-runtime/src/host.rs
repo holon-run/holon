@@ -41,6 +41,7 @@ mod session_activity;
 mod startup_recovery;
 pub(crate) use runtime_loop_exit::JoinedRuntimeLoopExit;
 mod scoped_projection;
+pub use scoped_projection::StateReadStage;
 #[path = "host/task_stop_original.rs"]
 mod task_stop_original;
 pub(crate) use task_stop_original::OriginalTaskStopMetadataRead;

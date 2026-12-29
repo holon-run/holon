@@ -143,6 +143,10 @@ async fn original_queue_writer_advances_live_sessions_and_prunes_finished_roles_
     let one = runtime.enqueue(message("first Input birth")).await?;
     let first_statuses = runtime.capture_run_once_statuses(&first)?;
     assert!(first_statuses.messages().any(|msg| msg.id == one.id));
+    assert!(runtime
+        .capture_run_once(&first)?
+        .messages()
+        .any(|msg| msg.id == one.id));
 
     let (_, second) = runtime.begin_task_birth_session().await?;
     drop(first);
@@ -151,7 +155,10 @@ async fn original_queue_writer_advances_live_sessions_and_prunes_finished_roles_
     assert!(!second_statuses.messages().any(|msg| msg.id == one.id));
     assert!(second_statuses.messages().any(|msg| msg.id == two.id));
 
-    runtime.capture_run_once(&second)?;
+    let second_read = runtime.capture_run_once(&second)?;
+    assert!(!second_read.messages().any(|msg| msg.id == one.id));
+    assert!(second_read.messages().any(|msg| msg.id == two.id));
+    drop(second_read);
     drop(second);
     runtime.enqueue(message("no live Input role")).await?;
     let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {

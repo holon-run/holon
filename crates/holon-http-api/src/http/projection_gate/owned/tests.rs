@@ -86,6 +86,7 @@ async fn state_retryable_failure_never_reuses_completed_bytes() {
     let result = gate
         .run_owned(key(), deadline(), Duration::from_secs(10), |_| async {
             Err(ProjectionFailure {
+                state_diagnostic: None,
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 body: json!({"code": "agent_state_dependencies_unavailable", "retryable": true}),
             })
@@ -186,6 +187,7 @@ fn settled_protection_failure_precedes_an_expired_shared_deadline() {
     ));
     let mut guard = LeaderGuard::with_lease(&gate, key(), flight, lease);
     match guard.finish(Err(ProjectionFailure {
+        state_diagnostic: None,
         status: StatusCode::SERVICE_UNAVAILABLE,
         body: json!({"code": "runtime_db_quarantined", "retryable": false}),
     })) {
@@ -335,6 +337,7 @@ async fn shared_deadline_does_not_extend_or_serve_stale_before_late_protection()
                 cancelled.notify_one();
                 release.notified().await;
                 Err(ProjectionFailure {
+                    state_diagnostic: None,
                     status: StatusCode::SERVICE_UNAVAILABLE,
                     body: json!({"code": "runtime_db_quarantined", "retryable": false}),
                 })

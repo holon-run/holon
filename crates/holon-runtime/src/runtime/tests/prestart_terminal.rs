@@ -719,6 +719,13 @@ async fn unprepared_resident_input_domain_before_turn_binding_preserves_retryabl
             )?;
             Ok(())
         })?;
+        ensure!(runtime
+            .inner
+            .mutation_owner
+            .capture()?
+            .context("published root missing")?
+            .scheduler_observer
+            .is_none());
         let disposition = runtime
             .commit_queue_terminal_settlement_resilient(
                 interrupted_record,

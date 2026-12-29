@@ -1,6 +1,11 @@
 use super::*;
 use holon_server::trace::trace_context_from_headers;
 
+mod failure;
+pub(super) use failure::StateDiagnostic;
+use failure::{build_failure, read_failure};
+pub(super) const STATE_ROUTE: &str = "/agents/{agent_id}/state";
+
 const STATE_BOOTSTRAP_FAILURE_ARTIFACT_ENTRY_LIMIT: usize = 16;
 
 #[cfg(test)]
@@ -414,7 +419,7 @@ pub async fn agent_state(
                 bytes,
             )
         }
-        Err(error) => projection_gate_error_response("/agents/{agent_id}/state", error),
+        Err(error) => projection_gate_error_response(STATE_ROUTE, error),
     }
 }
 
@@ -426,15 +431,14 @@ fn build_agent_state_projection(
 ) -> Result<Bytes, ProjectionFailure> {
     let state_projection = state
         .host
-        .operator_agent_state_projection_scoped(
+        .operator_agent_state_projection_with_stage(
             agent_id,
             STATE_BOOTSTRAP_TASK_LIMIT,
             50,
             db,
             handle,
         )
-        .map_err(|error| state_projection_access_error(agent_id, error))
-        .map_err(ProjectionFailure::from)?;
+        .map_err(|error| read_failure(agent_id, error))?;
     let workspace_started = std::time::Instant::now();
     let workspace = state_workspace_snapshot(&state_projection.agent.agent, db)?;
     crate::diagnostics::record_projection_state_workspace(workspace_started.elapsed());
@@ -501,26 +505,17 @@ fn build_agent_state_projection(
             workspace,
         })
     })()
-    .map_err(|error| ProjectionFailure::from(error_response(error)))?;
+    .map_err(|error| build_failure("dto", error))?;
     db.check_read_scope()
-        .map_err(error_response)
-        .map_err(ProjectionFailure::from)?;
+        .map_err(|e| build_failure("read_scope", e))?;
     let serialization_started = std::time::Instant::now();
     let bytes = material
         .into_json_bytes(&snapshot)
-        .map_err(|error| ProjectionFailure::from(error_response(error)))?;
+        .map_err(|error| build_failure("serialize", error))?;
     crate::diagnostics::record_projection_state_serialization(serialization_started.elapsed());
     db.check_read_scope()
-        .map_err(error_response)
-        .map_err(ProjectionFailure::from)?;
+        .map_err(|e| build_failure("read_scope", e))?;
     Ok(bytes)
-}
-
-fn state_projection_access_error(
-    agent_id: &str,
-    error: PublicAgentError,
-) -> (StatusCode, Json<Value>) {
-    agent_read_access_error(agent_id, AgentReadSurface::State, error)
 }
 
 fn slim_state_agent_runtime_dto(
@@ -796,15 +791,14 @@ fn state_workspace_snapshot(
     use std::collections::HashSet;
 
     db.check_read_scope()
-        .map_err(error_response)
-        .map_err(ProjectionFailure::from)?;
+        .map_err(|e| build_failure("read_scope", e))?;
     let all_entries = match db.agent_workspace_registry_entries(agent) {
         Ok(entries) => entries,
         Err(error)
             if error.is::<crate::runtime_db::RuntimeDbRetryableError>()
                 || error.is::<crate::runtime_db::RuntimeDbProtectionError>() =>
         {
-            return Err(ProjectionFailure::from(error_response(error)));
+            return Err(build_failure("workspace", error));
         }
         // Registry enrichment has historically been best-effort for ordinary errors.
         Err(_) => Vec::new(),
@@ -870,8 +864,7 @@ fn state_workspace_snapshot(
     // Add remaining attached workspaces (identity-only info from registry).
     for ws_id in &agent.attached_workspaces {
         db.check_read_cancellation()
-            .map_err(error_response)
-            .map_err(ProjectionFailure::from)?;
+            .map_err(|e| build_failure("read_scope", e))?;
         if seen_ids.contains(ws_id) {
             continue;
         }
@@ -916,8 +909,7 @@ fn state_workspace_snapshot(
     }
 
     db.check_read_scope()
-        .map_err(error_response)
-        .map_err(ProjectionFailure::from)?;
+        .map_err(|e| build_failure("read_scope", e))?;
     Ok(crate::http_dto::StateWorkspaceSnapshotDto {
         workspaces: workspaces.into_iter().map(Into::into).collect(),
     })
@@ -960,6 +952,8 @@ fn build_worktree_info(
     }
 }
 
+#[cfg(test)]
+mod failure_tests;
 #[cfg(test)]
 mod tests;
 

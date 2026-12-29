@@ -1353,6 +1353,16 @@ async fn operator_state_route_observes_loaded_commit_but_keeps_cold_reconciliati
             let observes_pending_owner = requested_id == agent_id;
             let committing_loaded_owner = observes_pending_owner && requested_id == parent_id;
             let rejects_pending_owner = observes_pending_owner && !committing_loaded_owner;
+            if rejects_pending_owner {
+                assert!(!response.headers().contains_key("x-holon-projection-stale"));
+                let diagnostic = response
+                    .extensions()
+                    .get::<holon_server::error::HttpServerErrorMetadata>()
+                    .unwrap();
+                assert_eq!(diagnostic.stage, "cold");
+                assert_eq!(diagnostic.category, Some("reconciliation"));
+                assert_eq!(diagnostic.reason_code, "agent_reconciliation_pending");
+            }
             assert_eq!(
                 response.headers().contains_key(header::RETRY_AFTER),
                 rejects_pending_owner
@@ -1379,7 +1389,13 @@ async fn operator_state_route_observes_loaded_commit_but_keeps_cold_reconciliati
         MutationReservation::definitely_not_committed_all(std::slice::from_mut(&mut reservation))
             .unwrap();
         drop(reservation);
-        assert_eq!(get_state(parent_id).await.unwrap().status(), StatusCode::OK);
+        let recovered = get_state(agent_id).await.unwrap();
+        assert_eq!(recovered.status(), StatusCode::OK);
+        assert!(recovered
+            .extensions()
+            .get::<holon_server::error::HttpServerErrorMetadata>()
+            .is_none());
+        assert!(!recovered.headers().contains_key("x-holon-projection-stale"));
     }
     assert!(host.try_get_loaded_runtime(&child.agent_id).await.is_none());
     drop(run_loop);

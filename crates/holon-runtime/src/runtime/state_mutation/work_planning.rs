@@ -338,179 +338,147 @@ impl RuntimeMutation {
             byte_limit,
         };
 
-        let mut reloaded_scheduling = false;
-        let (root, work, tasks, scheduling, inputs, metadata, recovered_replies) = loop {
-            let root = self.capture_published_root()?;
-            anyhow::ensure!(
-                root.state.as_ref() == &self.candidate.state,
-                "scheduler preparation cannot read a private candidate"
-            );
-            let task_request = super::super::task_reads::scheduler_task_request(
-                &request,
-                root.tasks.as_ref().map(|tasks| tasks.coverage()),
-                Some(&recovery_source_ids),
-            )?;
-            let resident_tasks = root
-                .tasks
-                .as_ref()
-                .ok_or(super::super::resident_task::TaskReadError::IncompleteActive)?;
-            if !task_request.recovery_source_ids.is_empty() {
-                resident_tasks
-                    .coverage()
-                    .recovery_sources_prepared_at(&task_request.recovery_source_ids, Some(now))?;
-            }
-            let work = root
-                .work
-                .as_ref()
-                .ok_or(super::super::resident_work::WorkReadError::IncompleteLive)?
-                .capture(&request)?;
-            let mut tasks = resident_tasks.capture(&task_request)?;
-            if !task_request.recovery_source_ids.is_empty() {
-                tasks.coverage.recovery_at = Some(now);
-            }
-            let scheduling = root
-                .scheduling
-                .as_ref()
-                .ok_or(super::super::resident_scheduling::SchedulingReadError::IncompleteLive)?
-                .capture(&SchedulingCaptureRequest::current())?;
-            anyhow::ensure!(
-                work.scope == scope && tasks.scope == scope && scheduling.scope == scope,
-                "scheduler domains differ"
-            );
-            let trigger_snapshot = scheduling.clone_trigger_records()?;
-            let recovery_scanner_source = message.filter(|source| {
-                matches!(&source.origin, MessageOrigin::System { subsystem }
-                    if subsystem == "task_result_recovery")
-            });
+        let root = self.capture_published_root()?;
+        anyhow::ensure!(
+            root.state.as_ref() == &self.candidate.state,
+            "scheduler preparation cannot read a private candidate"
+        );
+        let task_request = super::super::task_reads::scheduler_task_request(
+            &request,
+            root.tasks.as_ref().map(|tasks| tasks.coverage()),
+            Some(&recovery_source_ids),
+        )?;
+        let resident_tasks = root
+            .tasks
+            .as_ref()
+            .ok_or(super::super::resident_task::TaskReadError::IncompleteActive)?;
+        if !task_request.recovery_source_ids.is_empty() {
+            resident_tasks
+                .coverage()
+                .recovery_sources_prepared_at(&task_request.recovery_source_ids, Some(now))?;
+        }
+        let work = root
+            .work
+            .as_ref()
+            .ok_or(super::super::resident_work::WorkReadError::IncompleteLive)?
+            .capture(&request)?;
+        let mut tasks = resident_tasks.capture(&task_request)?;
+        if !task_request.recovery_source_ids.is_empty() {
+            tasks.coverage.recovery_at = Some(now);
+        }
+        let scheduling = root
+            .scheduling
+            .as_ref()
+            .ok_or(super::super::resident_scheduling::SchedulingReadError::IncompleteLive)?
+            .capture(&SchedulingCaptureRequest::current())?;
+        anyhow::ensure!(
+            work.scope == scope && tasks.scope == scope && scheduling.scope == scope,
+            "scheduler domains differ"
+        );
+        let trigger_snapshot = scheduling.clone_trigger_records()?;
+        let recovery_scanner_source = message.filter(|source| {
+            matches!(&source.origin, MessageOrigin::System { subsystem }
+                if subsystem == "task_result_recovery")
+        });
 
-            let read_result = self
-                .runtime
-                .inner
-                .runtime_db
-                .read_for_preparation_labelled("scheduler.prepare_read", |tx| {
-                    let scope_read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
-                    let facts = scope_read.facts();
-                    anyhow::ensure!(
-                        facts.state.as_deref() == Some(root.state.as_ref())
-                            && facts.control_revision.is_some(),
-                        "scheduler adapter State changed"
-                    );
-                    let _fenced_reader = CachedScopedEvidenceReader::new(
+        let (inputs, metadata, recovered_replies) = self
+            .runtime
+            .inner
+            .runtime_db
+            .read_for_preparation_labelled("scheduler.prepare_read", |tx| {
+                let scope_read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
+                let facts = scope_read.facts();
+                anyhow::ensure!(
+                    facts.state.as_deref() == Some(root.state.as_ref())
+                        && facts.control_revision.is_some(),
+                    "scheduler adapter State changed"
+                );
+                let _fenced_reader = CachedScopedEvidenceReader::new(
+                    tx,
+                    scope.clone(),
+                    &scope_read,
+                    ScopeLiveness::ActiveOnly,
+                    facts.control_revision,
+                )?
+                .with_captured_work(&work, &root.state, &trigger_snapshot.records, None)?
+                .with_captured_tasks(&tasks)?
+                .with_scheduling_revision(&scheduling.scope, scheduling.revision)?;
+
+                let inputs = prepare_narrow_scheduler_inputs_tx(
+                    tx,
+                    &scope,
+                    &input_request,
+                    &scope_read,
+                    &self.runtime.inner.input_evidence_budget,
+                )?;
+                let interrupted: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM queue_entries WHERE agent_id=?1 AND status='interrupted')",
+                    [&root.state.id],
+                    |row| row.get(0),
+                )?;
+                let queued = crate::runtime_db::current_query::has_queued_input(tx, &root.state.id)?;
+                let latest_error = scheduler_latest_runtime_error_on(tx, &root.state.id)?;
+
+                let recovered_replies = if let Some(source) = recovery_scanner_source {
+                    let idle = super::super::input_consumption::read::IdleRead::new_in_tx(
+                        &self.runtime,
                         tx,
-                        scope.clone(),
-                        &scope_read,
-                        ScopeLiveness::ActiveOnly,
-                        facts.control_revision,
-                    )?
-                    .with_captured_work(&work, &root.state, &trigger_snapshot.records, None)?
-                    .with_captured_tasks(&tasks)?
-                    .with_scheduling_revision(&scheduling.scope, scheduling.revision)?;
-
-                    let inputs = prepare_narrow_scheduler_inputs_tx(
-                        tx,
-                        &scope,
-                        &input_request,
-                        &scope_read,
-                        &self.runtime.inner.input_evidence_budget,
+                        Some(&root.state),
                     )?;
-                    let interrupted: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM queue_entries WHERE agent_id=?1 AND status='interrupted')",
-                        [&root.state.id],
-                        |row| row.get(0),
-                    )?;
-                    let queued = crate::runtime_db::current_query::has_queued_input(tx, &root.state.id)?;
-                    let latest_error = scheduler_latest_runtime_error_on(tx, &root.state.id)?;
-
-                    let recovered_replies = if let Some(source) = recovery_scanner_source {
-                        let idle = super::super::input_consumption::read::IdleRead::new_in_tx(
-                            &self.runtime,
-                            tx,
-                            Some(&root.state),
-                        )?;
-                        let mut eligible = BTreeSet::new();
-                        idle.validate_task_observation(tasks.revision)?;
-                        let exact =
-                            super::super::task_reads::exact_recovery_metadata(source, &tasks, &work)?;
-                        let candidates = if let Some(exact) = exact {
-                            let mut selected = [None;
-                                crate::runtime_db::task_result_settlement::TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT];
-                            selected[0] = Some(exact);
-                            selected
-                        } else {
-                            super::super::task_reads::recovery_result_candidates(
-                                &tasks,
-                                source.work_item_id.as_deref(),
-                            )?
-                        };
-                        idle.prepare_result_sources(
-                            candidates
-                                .iter()
-                                .flatten()
-                                .filter(|row| row.reply_message_id.is_some())
-                                .map(|row| row.result_identity.as_str()),
-                        )?;
-                        let mut source_records = [None;
+                    let mut eligible = BTreeSet::new();
+                    idle.validate_task_observation(tasks.revision)?;
+                    let exact =
+                        super::super::task_reads::exact_recovery_metadata(source, &tasks, &work)?;
+                    let candidates = if let Some(exact) = exact {
+                        let mut selected = [None;
                             crate::runtime_db::task_result_settlement::TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT];
-                        for (slot, metadata) in source_records.iter_mut().zip(
-                            candidates
-                                .iter()
-                                .flatten()
-                                .filter(|row| row.reply_message_id.is_some()),
-                        ) {
-                            *slot = Some(super::super::task_reads::result_record(&tasks, metadata)?);
-                        }
-                        idle.prepare_reply_source_work_records(source_records.into_iter().flatten())?;
-                        for metadata in candidates.into_iter().flatten() {
-                            if metadata.reply_message_id.is_some() {
-                                let record =
-                                    super::super::task_reads::result_record(&tasks, metadata)?;
-                                let exact_waiter = exact
-                                    .is_some_and(|exact| exact.result_identity == record.result_identity);
-                                if idle.reply_source_recoverable(record)?
-                                    || (exact_waiter
-                                        && idle.reply_source_available_for_exact_wait(record)?)
-                                {
-                                    eligible.insert(metadata.result_identity.clone());
-                                }
+                        selected[0] = Some(exact);
+                        selected
+                    } else {
+                        super::super::task_reads::recovery_result_candidates(
+                            &tasks,
+                            source.work_item_id.as_deref(),
+                        )?
+                    };
+                    idle.prepare_result_sources(
+                        candidates
+                            .iter()
+                            .flatten()
+                            .filter(|row| row.reply_message_id.is_some())
+                            .map(|row| row.result_identity.as_str()),
+                    )?;
+                    let mut source_records = [None;
+                        crate::runtime_db::task_result_settlement::TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT];
+                    for (slot, metadata) in source_records.iter_mut().zip(
+                        candidates
+                            .iter()
+                            .flatten()
+                            .filter(|row| row.reply_message_id.is_some()),
+                    ) {
+                        *slot = Some(super::super::task_reads::result_record(&tasks, metadata)?);
+                    }
+                    idle.prepare_reply_source_work_records(source_records.into_iter().flatten())?;
+                    for metadata in candidates.into_iter().flatten() {
+                        if metadata.reply_message_id.is_some() {
+                            let record =
+                                super::super::task_reads::result_record(&tasks, metadata)?;
+                            let exact_waiter = exact
+                                .is_some_and(|exact| exact.result_identity == record.result_identity);
+                            if idle.reply_source_recoverable(record)?
+                                || (exact_waiter
+                                    && idle.reply_source_available_for_exact_wait(record)?)
+                            {
+                                eligible.insert(metadata.result_identity.clone());
                             }
                         }
-                        eligible
-                    } else {
-                        BTreeSet::new()
-                    };
+                    }
+                    eligible
+                } else {
+                    BTreeSet::new()
+                };
 
-                    Ok((inputs, (interrupted, queued, latest_error), recovered_replies))
-                });
-            match read_result {
-                Ok((inputs, metadata, recovered_replies)) => {
-                    break (
-                        root,
-                        work,
-                        tasks,
-                        scheduling,
-                        inputs,
-                        metadata,
-                        recovered_replies,
-                    );
-                }
-                Err(error)
-                    if !reloaded_scheduling
-                        && matches!(
-                            error.downcast_ref::<
-                                crate::runtime_db::cached_scoped_evidence_reader::ScopedEvidenceReadError,
-                            >(),
-                            Some(
-                                crate::runtime_db::cached_scoped_evidence_reader::ScopedEvidenceReadError::SchedulingPublicationMismatch { .. },
-                            )
-                        ) =>
-                {
-                    reloaded_scheduling = true;
-                    self.reload_owner_scheduling_request(&SchedulingCaptureRequest::current())
-                        .await?;
-                }
-                Err(error) => return Err(error),
-            }
-        };
+                Ok((inputs, (interrupted, queued, latest_error), recovered_replies))
+            })?;
 
         // Re-verify owner and Ready publication admissibility after leaving the
         // DEFERRED read cut so a stale or superseded owner cannot plan against it.

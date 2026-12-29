@@ -1126,7 +1126,10 @@ impl RuntimeHandle {
             }
         };
         let idempotency_key = match waiting.inbox.as_deref() {
-            Some(batch) => format!("inbox:{}:{}:{}", batch.instance, batch.after, batch.through),
+            Some(admission) => {
+                let batch = &admission.batch;
+                format!("inbox:{}:{}:{}", batch.instance, batch.after, batch.through)
+            }
             None => scheduler::wake_hint_idempotency_key(pending),
         };
         let mut message = MessageEnvelope::new(

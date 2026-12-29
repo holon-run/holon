@@ -410,6 +410,29 @@ async fn control_preflight_refusal_never_retains_an_unattempted_cancellation() -
     let (_home, runtime) = fixture();
     let (_state, _session) = runtime.begin_task_birth_session().await?;
     let before = runtime.inner.mutation_owner.capture()?.unwrap();
+
+    // Stage 7 (#6049): `OriginalInputQuerySource` and `AgentSnapshot.input_evidence`
+    // are retired; verify `commit_control` still refuses an unprepared `Current`
+    // active-role baseline before `retain_prepared(...)` while real `ControlAction::Stop`
+    // succeeds with an active `TaskBirthSession` and key-pinned `input_queries` role.
+    let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
+        agent_id: before.state.id.clone(),
+        identity_incarnation: before.token.identity_incarnation,
+    };
+    let _pinned_lease = runtime.inner.input_queries.register(
+        &scope,
+        before.token.owner_epoch,
+        &crate::runtime::resident_input_evidence::InputQuerySelection {
+            required_keys: std::collections::BTreeSet::from([
+                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+                    "preflight-pinned-msg",
+                ),
+            ]),
+            birth_after: None,
+        },
+        &runtime.inner.input_evidence_budget,
+    )?;
     let (key, invocation) =
         runtime.freeze_direct_control(ControlAction::Stop, AuthorityClass::OperatorInstruction);
     let mut mutation = runtime.begin_mutation().await?;
@@ -426,6 +449,7 @@ async fn control_preflight_refusal_never_retains_an_unattempted_cancellation() -
         "expected Current preflight refusal, got: {error:#}"
     );
     drop(mutation);
+
     let after = runtime.inner.mutation_owner.capture()?.unwrap();
     assert_eq!(before.token, after.token);
     assert_eq!(before.state, after.state);

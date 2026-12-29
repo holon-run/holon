@@ -183,6 +183,7 @@ where
                                 response_bytes,
                                 in_flight,
                                 stage = %metadata.stage,
+                                category = metadata.category,
                                 domain = runtime_error_domain_str(metadata.domain),
                                 reason_code = %metadata.reason_code,
                                 retryable = metadata.retryable,
