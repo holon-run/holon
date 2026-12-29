@@ -5432,6 +5432,295 @@ pub(crate) fn prune_input_evidence_for_test_tx(
     publish_pruned_input_evidence_tx(tx, scope, removals)
 }
 
+/// Validated `(agent_id, identity_incarnation)` continuity binding token for
+/// single-layer scoped evidence readers (`CachedScopedEvidenceReader`).
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(in crate::runtime_db) struct ScopedContinuityBinding(Binding);
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::runtime_db) fn load_scoped_continuity_binding_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+) -> Result<ScopedContinuityBinding> {
+    binding_on(tx, scope).map(ScopedContinuityBinding)
+}
+
+/// Outcome of loading one `(scope, family, record_id)` through the two-step
+/// tombstone + header/version probe + `VersionedEvidenceCache` pipeline.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub(in crate::runtime_db) enum ScopedRecordLoadOutcome {
+    Qualified {
+        evidence: Arc<QualifiedInputEvidence>,
+        /// Live `conversation_input_assignments.turn_id` observed on `tx` for
+        /// `Message` rows (not yet filtered for Turn body presence in `scope`).
+        live_message_turn_id: Option<String>,
+    },
+    /// Physically pruned in `scope` with a canonical `input_evidence_prune_tombstones` row.
+    Tombstoned,
+    /// No row exists for `(agent_id, record_id)` and no prune tombstone exists in `scope`.
+    Missing,
+    /// A row exists for `(agent_id, record_id)`, but belongs to another
+    /// `identity_incarnation` or has `input_evidence_revision IS NULL`.
+    UnqualifiedScopeOrNullRevision,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::runtime_db) fn select_scoped_window_keys_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    binding: &ScopedContinuityBinding,
+    selector: &InputWindowSelector,
+    limit: usize,
+) -> Result<Vec<Key>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    qualified_window_keys(tx, scope, &binding.0, selector, limit)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::runtime_db) fn select_scoped_live_protocol_keys_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    binding: &ScopedContinuityBinding,
+) -> Result<Vec<Key>> {
+    qualified_live_protocol_keys(tx, scope, &binding.0, MAX_RECORDS)
+}
+
+/// Batched `turn_id IN (...)` transcript key selector scoped to
+/// `(agent_id, identity_incarnation)` and excluding `input_evidence_prune_tombstones`.
+/// Preserves empty turns by initializing an empty `BTreeSet` for every requested `turn_id`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::runtime_db) fn select_scoped_turn_transcript_keys_batch_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    turn_ids: &[String],
+) -> Result<BTreeMap<String, BTreeSet<Key>>> {
+    let mut by_turn = BTreeMap::new();
+    let mut unique_turns = Vec::new();
+    for turn_id in turn_ids {
+        if !by_turn.contains_key(turn_id) {
+            by_turn.insert(turn_id.clone(), BTreeSet::new());
+            unique_turns.push(turn_id.clone());
+        }
+    }
+    for chunk in unique_turns.chunks(INPUT_PREPARE_PREFETCH_BATCH_SIZE) {
+        let placeholders = build_placeholders(3, chunk.len());
+        let sql = format!(
+            "SELECT e.turn_id, e.evidence_id
+             FROM transcript_entries e
+             WHERE e.agent_id=?1 AND e.identity_incarnation=?2
+               AND e.turn_id IN ({placeholders})
+               AND NOT EXISTS(
+                   SELECT 1 FROM input_evidence_prune_tombstones t
+                   WHERE t.agent_id=e.agent_id
+                     AND t.identity_incarnation=e.identity_incarnation
+                     AND t.family='transcript'
+                     AND t.record_id=e.evidence_id
+               )
+             ORDER BY e.turn_id, e.evidence_id"
+        );
+        let mut values = Vec::with_capacity(chunk.len() + 2);
+        values.push(rusqlite::types::Value::Text(scope.agent_id.clone()));
+        values.push(rusqlite::types::Value::Integer(i64::try_from(
+            scope.identity_incarnation,
+        )?));
+        values.extend(chunk.iter().cloned().map(rusqlite::types::Value::Text));
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (turn_id, evidence_id) = row?;
+            if let Some(keys) = by_turn.get_mut(&turn_id) {
+                keys.insert(Key::new(Family::Transcript, evidence_id));
+            }
+        }
+    }
+    Ok(by_turn)
+}
+
+/// Batched check returning the subset of `turn_ids` that are live, owned by
+/// `scope` (`identity_incarnation` + non-null `input_evidence_revision`), and
+/// not tombstoned in `input_evidence_prune_tombstones`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::runtime_db) fn filter_present_scoped_turns_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    turn_ids: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    if turn_ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let all_ids: Vec<&str> = turn_ids.iter().map(String::as_str).collect();
+    let mut present = BTreeSet::new();
+    for chunk in all_ids.chunks(INPUT_PREPARE_PREFETCH_BATCH_SIZE) {
+        let placeholders = build_placeholders(3, chunk.len());
+        let sql = format!(
+            "SELECT r.turn_id
+             FROM turn_records r
+             WHERE r.agent_id=?1
+               AND r.identity_incarnation=?2
+               AND r.input_evidence_revision IS NOT NULL
+               AND r.turn_id IN ({placeholders})
+               AND NOT EXISTS(
+                   SELECT 1 FROM input_evidence_prune_tombstones t
+                   WHERE t.agent_id=r.agent_id
+                     AND t.identity_incarnation=r.identity_incarnation
+                     AND t.family='turn'
+                     AND t.record_id=r.turn_id
+               )"
+        );
+        let mut values = Vec::with_capacity(chunk.len() + 2);
+        values.push(rusqlite::types::Value::Text(scope.agent_id.clone()));
+        values.push(rusqlite::types::Value::Integer(i64::try_from(
+            scope.identity_incarnation,
+        )?));
+        values.extend(
+            chunk
+                .iter()
+                .map(|id| rusqlite::types::Value::Text((*id).to_owned())),
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
+            r.get::<_, String>(0)
+        })?;
+        for row in rows {
+            present.insert(row?);
+        }
+    }
+    Ok(present)
+}
+
+/// Batch-load and qualify `ids` for `family` in `scope` on `tx`, consulting and
+/// populating `VersionedEvidenceCache` when `active_cache` is present
+/// (`PRAGMA query_only = ON` with pre-`BEGIN` `read_gen`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::runtime_db) fn load_scoped_family_records_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    binding: &ScopedContinuityBinding,
+    family: Family,
+    ids: &[String],
+    active_cache: Option<&super::evidence_cache::ActiveEvidenceCacheContext>,
+) -> Result<BTreeMap<String, ScopedRecordLoadOutcome>> {
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut unique_ids = Vec::with_capacity(ids.len());
+    let mut seen = BTreeSet::new();
+    for id in ids {
+        if seen.insert(id.as_str()) {
+            unique_ids.push(id.clone());
+        }
+    }
+    let mut outcomes = BTreeMap::new();
+    for chunk in unique_ids.chunks(INPUT_PREPARE_PREFETCH_BATCH_SIZE) {
+        let mut prefetched = BTreeMap::new();
+        prefetch_family_batch_tx(tx, scope, family, chunk, active_cache, &mut prefetched)?;
+        for id in chunk {
+            let key = Key::new(family, id);
+            let record = prefetched
+                .remove(&key)
+                .context("prefetched input evidence entry missing")?;
+            let outcome = match record {
+                PrefetchedRecord::Tombstoned => {
+                    ensure!(
+                        canonical_input::revision_on(tx, scope, &key)?.is_none(),
+                        "pruned evidence reappeared without committed writer"
+                    );
+                    ScopedRecordLoadOutcome::Tombstoned
+                }
+                PrefetchedRecord::Missing => ScopedRecordLoadOutcome::Missing,
+                PrefetchedRecord::NeedsPreparation => {
+                    ScopedRecordLoadOutcome::UnqualifiedScopeOrNullRevision
+                }
+                PrefetchedRecord::CachedHit {
+                    entry,
+                    related_turn_id,
+                } => {
+                    prepare_attribution::count(
+                        &crate::diagnostics::attribution::INPUT_PREPARE_CACHE_HIT,
+                        1,
+                    );
+                    prepare_attribution::count(
+                        prepare_attribution::family_stage(family),
+                        entry.payload_bytes as u64,
+                    );
+                    prepare_attribution::record_family_load(family, entry.payload_bytes as u64);
+                    let qualified = match &entry.qualified.record {
+                        PreparedInputEvidence::Attempt(attempt) => {
+                            let proof = attempt_turn::for_load(tx, scope, &binding.0, attempt)?;
+                            if entry.qualified.attempt_turn_keys.as_ref() == Some(&proof.turn_keys)
+                            {
+                                entry.qualified
+                            } else {
+                                let mut updated = (*entry.qualified).clone();
+                                let attempt_keys_bytes = json_encoded_len(&proof.turn_keys)?;
+                                updated.resident_bytes = entry
+                                    .payload_bytes
+                                    .saturating_add(16)
+                                    .saturating_add(attempt_keys_bytes);
+                                updated.attempt_turn_keys = Some(proof.turn_keys);
+                                Arc::new(updated)
+                            }
+                        }
+                        _ => entry.qualified,
+                    };
+                    ScopedRecordLoadOutcome::Qualified {
+                        evidence: qualified,
+                        live_message_turn_id: related_turn_id,
+                    }
+                }
+                PrefetchedRecord::Row(mut row) => {
+                    if active_cache.is_some() {
+                        prepare_attribution::count(
+                            &crate::diagnostics::attribution::INPUT_PREPARE_CACHE_MISS,
+                            1,
+                        );
+                    }
+                    let cache_put = row.cache_put.take();
+                    let raw_payload_bytes = if family == Family::ToolExecution {
+                        0
+                    } else {
+                        row.fingerprint.payload_bytes
+                    };
+                    let (observed, decoded) =
+                        observe_prefetched_qualification_tx(tx, scope, &binding.0, &key, row)?;
+                    let live_message_turn_id = observed.fingerprint.related_turn_id.clone();
+                    let qualified = Arc::new(qualified(
+                        scope,
+                        key.clone(),
+                        observed.revision,
+                        observed.digest,
+                        observed.fingerprint,
+                        decoded,
+                        observed.attempt_turn_proof,
+                    )?);
+                    if let (Some(ctx), Some((cache_key, read_gen))) = (active_cache, cache_put) {
+                        ctx.cache.put_if_uninvalidated(
+                            cache_key,
+                            super::evidence_cache::CachedEvidenceEntry {
+                                qualified: Arc::clone(&qualified),
+                                payload_bytes: raw_payload_bytes,
+                            },
+                            read_gen,
+                        );
+                    }
+                    ScopedRecordLoadOutcome::Qualified {
+                        evidence: qualified,
+                        live_message_turn_id,
+                    }
+                }
+            };
+            outcomes.insert(id.clone(), outcome);
+        }
+    }
+    Ok(outcomes)
+}
+
 #[cfg(holon_lib_test_shard = "b")]
 #[cfg(test)]
 #[path = "input_evidence_snapshot_tests.rs"]

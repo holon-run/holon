@@ -137,8 +137,11 @@ fallback to unbounded raw opens.
 ### Configurable reader limits
 
 `runtime.db_readers.ordinary_max_connections` (default 16) and
-`runtime.db_readers.preparation_max_connections` (default 4) set the Host's two
-reader limits. Both must be positive integers and their sum must not exceed
+`runtime.db_readers.preparation_max_connections` (default 8; falls back to the
+legacy default of 4 when omitted alongside `ordinary_max_connections` in
+`57..=60` so pre-upgrade persisted configurations remain within 64, while
+explicit sums above 64 are rejected) set the Host's two reader limits. Both must
+be positive integers and their sum must not exceed
 64. Validation applies to configuration loading, CLI/API set and unset, including
 defaults restored by unset. Independently opened/offline RuntimeDb owners use
 their own limits, so 64 is not a process-wide SQLite connection cap.

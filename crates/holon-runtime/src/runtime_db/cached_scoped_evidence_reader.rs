@@ -1,0 +1,1124 @@
+//! Zero-DDL incarnation-scoped `InputEvidence` reader backed by one coherent
+//! `DEFERRED` SQLite transaction and `VersionedEvidenceCache` (`#6049`, Stage 2A).
+//!
+//! Safety & scoping guarantees (`rfc-versioned-kv-context-cache` Phase 2):
+//! - Requires a validated [`ContextScopeRead`] proving `(agent_id, identity_incarnation)`,
+//!   lifecycle status (`ScopeLiveness`), and optional expected `control_revision`.
+//! - Every window selector, turn-transcript selector, protocol-root selector, and
+//!   point/batch record lookup enforces `(agent_id, identity_incarnation)` and
+//!   `input_evidence_prune_tombstones` exclusion—fixing `ContextDurableRead`'s
+//!   legacy `agent_id`-only non-incarnation queries.
+//! - Cache hits still verify `input_evidence_prune_tombstones`, full per-family
+//!   [`EvidenceBodyVersion`] vectors (`Turn` `conversation_turn_revisions` +
+//!   redaction/terminal headers), live `Message` turn assignments from
+//!   `conversation_input_assignments` (filtered for present scoped `Turn` bodies),
+//!   and live `Attempt` turn-attachment proofs (`attempt_turn::for_load`).
+//! - Unqualified rows (foreign/prior `identity_incarnation` or `NULL`
+//!   `input_evidence_revision`) surface typed [`ScopedEvidenceReadError::UnqualifiedRecord`]
+//!   errors rather than being misclassified as prune tombstones or leaked across
+//!   incarnations.
+//! - When resident cross-domain [`CapturedWork`] or [`CapturedTasks`] snapshots
+//!   are attached, verifies `work_domain_current.revision` /
+//!   `task_domain_current.revision` inside the same `DEFERRED` transaction.
+
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use anyhow::{ensure, Result};
+use rusqlite::{params, OptionalExtension, Transaction};
+use thiserror::Error;
+
+use crate::{
+    domain::execution_protocol::{
+        assert_invariants, ExecutionAttempt, ExecutionAttemptState, ExecutionProtocolState,
+    },
+    runtime::{
+        resident_input_evidence::{
+            InputEvidenceFamily as Family, InputEvidenceKey as Key, InputEvidenceScope,
+            InputWindowSelector, PreparedInputEvidence, QualifiedInputEvidence,
+            ToolContextProjection,
+        },
+        resident_task::{CapturedTasks, TaskReadError},
+        resident_work::{CapturedWork, WorkCompletionDeliveries},
+        task_reads::{active_task_records, admitted_results},
+        versioned_domain::ScopeLiveness,
+    },
+    storage::WorkQueueReadModel,
+    types::{
+        AgentRegistryStatus, AgentState, BriefContentSource, BriefKind, BriefRecord,
+        ExternalTriggerRecord, IdleInputBatchItem, MessageEnvelope, TaskRecord, TranscriptEntry,
+        TranscriptEntryKind, TurnOwner, TurnRecord, WaitConditionRecord, WorkItemRecord,
+    },
+};
+
+use super::{
+    context_inputs::{
+        prepare_admitted_settlement_inputs, AdmittedSettlementInput, CompletionBriefInput,
+        ContextDurableRead, ContextScopeRead,
+    },
+    evidence_cache::{active_cache_for_query_only_tx, ActiveEvidenceCacheContext},
+    input_evidence_snapshot::{
+        filter_present_scoped_turns_tx, load_scoped_continuity_binding_tx,
+        load_scoped_family_records_tx, select_scoped_live_protocol_keys_tx,
+        select_scoped_turn_transcript_keys_batch_tx, select_scoped_window_keys_tx,
+        ScopedContinuityBinding, ScopedRecordLoadOutcome,
+    },
+    task_result_settlement::TaskResultSettlementRecord,
+};
+
+const MAX_PROTOCOL_LINEAGE_STEPS: usize = 64;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub(crate) enum ScopedEvidenceReadError {
+    #[error("scoped evidence read retired or disallowed lifecycle posture for {}#{}", scope.agent_id, scope.identity_incarnation)]
+    RetiredScope { scope: InputEvidenceScope },
+    #[error("scoped evidence read control_revision mismatch for {}#{}: expected={expected}, actual={actual:?}", scope.agent_id, scope.identity_incarnation)]
+    ControlRevisionMismatch {
+        scope: InputEvidenceScope,
+        expected: u64,
+        actual: Option<u64>,
+    },
+    #[error("scoped evidence read Work publication revision mismatch for {}#{}: expected={expected}, actual={actual:?}", scope.agent_id, scope.identity_incarnation)]
+    WorkPublicationMismatch {
+        scope: InputEvidenceScope,
+        expected: u64,
+        actual: Option<u64>,
+    },
+    #[error("scoped evidence read Task publication revision mismatch for {}#{}: expected={expected}, actual={actual:?}", scope.agent_id, scope.identity_incarnation)]
+    TaskPublicationMismatch {
+        scope: InputEvidenceScope,
+        expected: u64,
+        actual: Option<u64>,
+    },
+    #[error("scoped evidence record {}:{} is unqualified or belongs to another incarnation of {}#{}", key.family.as_str(), key.id, scope.agent_id, scope.identity_incarnation)]
+    UnqualifiedRecord { scope: InputEvidenceScope, key: Key },
+}
+
+/// Controls whether `ContextInputs::history_transcript*` filters to assistant
+/// rounds and tool results (loaded context capture) or returns all transcript
+/// entry kinds (cold history inspection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TranscriptHistoryMode {
+    #[default]
+    LoadedAssistantAndToolsOnly,
+    FullColdWindow,
+}
+
+struct AttachedWorkDomain<'a> {
+    work: &'a CapturedWork,
+    state: &'a AgentState,
+    triggers: &'a [ExternalTriggerRecord],
+    completion_deliveries: Option<&'a WorkCompletionDeliveries>,
+}
+
+/// Single-transaction, incarnation-scoped `InputEvidence` reader backed by
+/// [`VersionedEvidenceCache`].
+pub(crate) struct CachedScopedEvidenceReader<'a> {
+    tx: &'a Transaction<'a>,
+    scope: InputEvidenceScope,
+    scope_read: &'a ContextScopeRead<'a>,
+    binding: ScopedContinuityBinding,
+    active_cache: Option<ActiveEvidenceCacheContext>,
+    transcript_history_mode: TranscriptHistoryMode,
+    attached_work: Option<AttachedWorkDomain<'a>>,
+    attached_tasks: Option<&'a CapturedTasks>,
+    records_memo: RefCell<BTreeMap<Key, ScopedRecordLoadOutcome>>,
+    present_turns_memo: RefCell<BTreeMap<String, bool>>,
+}
+
+impl<'a> CachedScopedEvidenceReader<'a> {
+    pub(crate) fn new(
+        tx: &'a Transaction<'a>,
+        scope: InputEvidenceScope,
+        scope_read: &'a ContextScopeRead<'a>,
+        liveness: ScopeLiveness,
+        expected_control_revision: Option<u64>,
+    ) -> Result<Self> {
+        ensure!(
+            !scope.agent_id.is_empty() && scope.identity_incarnation > 0,
+            "invalid scoped evidence reader scope"
+        );
+        scope_read.validate_identity_scope(tx, &scope)?;
+        let identity = scope_read.facts().identity.as_ref().ok_or_else(|| {
+            ScopedEvidenceReadError::RetiredScope {
+                scope: scope.clone(),
+            }
+        })?;
+        let status_allowed = match liveness {
+            ScopeLiveness::ActiveOnly => identity.status == AgentRegistryStatus::Active,
+            ScopeLiveness::ActiveOrDeletingRecovery => matches!(
+                identity.status,
+                AgentRegistryStatus::Active | AgentRegistryStatus::Deleting
+            ),
+        };
+        if !status_allowed || identity.incarnation != scope.identity_incarnation {
+            return Err(ScopedEvidenceReadError::RetiredScope { scope }.into());
+        }
+        if let Some(expected) = expected_control_revision {
+            let actual = scope_read.facts().control_revision;
+            if actual != Some(expected) || scope_read.facts().state.is_none() {
+                return Err(ScopedEvidenceReadError::ControlRevisionMismatch {
+                    scope,
+                    expected,
+                    actual,
+                }
+                .into());
+            }
+        }
+        let binding = load_scoped_continuity_binding_tx(tx, &scope)?;
+        let active_cache = active_cache_for_query_only_tx(tx);
+        Ok(Self {
+            tx,
+            scope,
+            scope_read,
+            binding,
+            active_cache,
+            transcript_history_mode: TranscriptHistoryMode::LoadedAssistantAndToolsOnly,
+            attached_work: None,
+            attached_tasks: None,
+            records_memo: RefCell::new(BTreeMap::new()),
+            present_turns_memo: RefCell::new(BTreeMap::new()),
+        })
+    }
+
+    pub(crate) fn with_transcript_history_mode(mut self, mode: TranscriptHistoryMode) -> Self {
+        self.transcript_history_mode = mode;
+        self
+    }
+
+    /// Attaches a resident [`CapturedWork`] snapshot after verifying inside
+    /// `self.tx` that `work.scope == self.scope` and
+    /// `work_domain_current.revision == Some(work.revision)`.
+    pub(crate) fn with_captured_work(
+        mut self,
+        work: &'a CapturedWork,
+        state: &'a AgentState,
+        triggers: &'a [ExternalTriggerRecord],
+        completion_deliveries: Option<&'a WorkCompletionDeliveries>,
+    ) -> Result<Self> {
+        ensure!(
+            work.scope == self.scope
+                && state.id == self.scope.agent_id
+                && triggers
+                    .iter()
+                    .all(|trigger| trigger.target_agent_id == state.id),
+            "scoped evidence reader Work attachment scope mismatch"
+        );
+        let actual =
+            current_domain_revision_tx(self.tx, "work_domain_current", &self.scope.agent_id)?;
+        if actual != Some(work.revision) {
+            return Err(ScopedEvidenceReadError::WorkPublicationMismatch {
+                scope: self.scope,
+                expected: work.revision,
+                actual,
+            }
+            .into());
+        }
+        self.attached_work = Some(AttachedWorkDomain {
+            work,
+            state,
+            triggers,
+            completion_deliveries,
+        });
+        Ok(self)
+    }
+
+    /// Attaches a resident [`CapturedTasks`] snapshot after verifying inside
+    /// `self.tx` that `tasks.scope == self.scope` and
+    /// `task_domain_current.revision == Some(tasks.coverage.revision)`.
+    pub(crate) fn with_captured_tasks(mut self, tasks: &'a CapturedTasks) -> Result<Self> {
+        ensure!(
+            tasks.scope == self.scope && tasks.revision == tasks.coverage.revision,
+            "scoped evidence reader Task attachment scope mismatch"
+        );
+        let actual =
+            current_domain_revision_tx(self.tx, "task_domain_current", &self.scope.agent_id)?;
+        if actual != Some(tasks.coverage.revision) {
+            return Err(ScopedEvidenceReadError::TaskPublicationMismatch {
+                scope: self.scope,
+                expected: tasks.coverage.revision,
+                actual,
+            }
+            .into());
+        }
+        self.attached_tasks = Some(tasks);
+        Ok(self)
+    }
+
+    pub(crate) fn scope(&self) -> &InputEvidenceScope {
+        &self.scope
+    }
+
+    pub(crate) fn scope_read(&self) -> &ContextScopeRead<'a> {
+        self.scope_read
+    }
+
+    pub(crate) fn transcript_history_mode(&self) -> TranscriptHistoryMode {
+        self.transcript_history_mode
+    }
+
+    pub(crate) fn check_agent_scope(&self, agent_id: &str) -> Result<()> {
+        ensure!(
+            agent_id == self.scope.agent_id,
+            "scoped evidence reader agent mismatch: expected={}, actual={agent_id}",
+            self.scope.agent_id
+        );
+        Ok(())
+    }
+
+    fn ensure_loaded_batch(&self, family: Family, ids: &[String]) -> Result<()> {
+        let missing: Vec<String> = {
+            let memo = self.records_memo.borrow();
+            let mut seen = BTreeSet::new();
+            ids.iter()
+                .filter(|id| {
+                    seen.insert(id.as_str()) && !memo.contains_key(&Key::new(family, id.as_str()))
+                })
+                .cloned()
+                .collect()
+        };
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let loaded = load_scoped_family_records_tx(
+            self.tx,
+            &self.scope,
+            &self.binding,
+            family,
+            &missing,
+            self.active_cache.as_ref(),
+        )?;
+        let mut memo = self.records_memo.borrow_mut();
+        for (id, outcome) in loaded {
+            memo.insert(Key::new(family, id), outcome);
+        }
+        Ok(())
+    }
+
+    fn outcome_for_key(&self, key: &Key) -> Result<ScopedRecordLoadOutcome> {
+        if let Some(existing) = self.records_memo.borrow().get(key).cloned() {
+            return Ok(existing);
+        }
+        self.ensure_loaded_batch(key.family, std::slice::from_ref(&key.id))?;
+        Ok(self
+            .records_memo
+            .borrow()
+            .get(key)
+            .cloned()
+            .unwrap_or(ScopedRecordLoadOutcome::Missing))
+    }
+
+    /// Loads one scoped `QualifiedInputEvidence` record by key:
+    /// - Returns `Ok(Some(Arc<QualifiedInputEvidence>))` when live and owned by `self.scope`;
+    /// - Returns `Ok(None)` when absent or pruned via `input_evidence_prune_tombstones`;
+    /// - Returns `Err(ScopedEvidenceReadError::UnqualifiedRecord)` when a row
+    ///   exists under `agent_id` in another `identity_incarnation` or with `NULL`
+    ///   `input_evidence_revision`.
+    pub(crate) fn qualified_by_key(
+        &self,
+        key: &Key,
+    ) -> Result<Option<Arc<QualifiedInputEvidence>>> {
+        match self.outcome_for_key(key)? {
+            ScopedRecordLoadOutcome::Qualified { evidence, .. } => {
+                ensure!(
+                    evidence.locator.scope == self.scope && evidence.locator.key == *key,
+                    "scoped evidence locator mismatch"
+                );
+                Ok(Some(evidence))
+            }
+            ScopedRecordLoadOutcome::Tombstoned | ScopedRecordLoadOutcome::Missing => Ok(None),
+            ScopedRecordLoadOutcome::UnqualifiedScopeOrNullRevision => {
+                Err(ScopedEvidenceReadError::UnqualifiedRecord {
+                    scope: self.scope.clone(),
+                    key: key.clone(),
+                }
+                .into())
+            }
+        }
+    }
+
+    pub(crate) fn qualified_by_id_checked(
+        &self,
+        family: Family,
+        id: &str,
+    ) -> Result<Option<Arc<QualifiedInputEvidence>>> {
+        self.qualified_by_key(&Key::new(family, id))
+    }
+
+    pub(crate) fn is_tombstoned(&self, key: &Key) -> Result<bool> {
+        Ok(matches!(
+            self.outcome_for_key(key)?,
+            ScopedRecordLoadOutcome::Tombstoned
+        ))
+    }
+
+    /// Batch-loads `ids` of `family`, returning present qualified records keyed by ID.
+    /// Errors if any requested ID resolves to a foreign incarnation or `NULL` revision.
+    pub(crate) fn qualified_batch(
+        &self,
+        family: Family,
+        ids: &[String],
+    ) -> Result<BTreeMap<String, Arc<QualifiedInputEvidence>>> {
+        self.ensure_loaded_batch(family, ids)?;
+        let memo = self.records_memo.borrow();
+        let mut out = BTreeMap::new();
+        for id in ids {
+            let key = Key::new(family, id);
+            match memo.get(&key) {
+                Some(ScopedRecordLoadOutcome::Qualified { evidence, .. }) => {
+                    ensure!(
+                        evidence.locator.scope == self.scope && evidence.locator.key == key,
+                        "scoped evidence locator mismatch"
+                    );
+                    out.insert(id.clone(), Arc::clone(evidence));
+                }
+                Some(ScopedRecordLoadOutcome::Tombstoned | ScopedRecordLoadOutcome::Missing)
+                | None => {}
+                Some(ScopedRecordLoadOutcome::UnqualifiedScopeOrNullRevision) => {
+                    return Err(ScopedEvidenceReadError::UnqualifiedRecord {
+                        scope: self.scope.clone(),
+                        key,
+                    }
+                    .into());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Evaluates one scoped window selector (`ORDER BY ... DESC LIMIT limit`),
+    /// batch-loads the selected keys through `VersionedEvidenceCache`, and returns
+    /// them in canonical chronological order (oldest -> newest among the newest `limit`).
+    pub(crate) fn qualified_window(
+        &self,
+        selector: &InputWindowSelector,
+        limit: usize,
+    ) -> Result<Vec<Arc<QualifiedInputEvidence>>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        if let InputWindowSelector::OwnerTurns {
+            owner: TurnOwner::AgentLifecycle { agent_id },
+        } = selector
+        {
+            self.check_agent_scope(agent_id)?;
+        }
+        let keys =
+            select_scoped_window_keys_tx(self.tx, &self.scope, &self.binding, selector, limit)?;
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let family = keys[0].family;
+        let ids: Vec<String> = keys.iter().map(|key| key.id.clone()).collect();
+        let loaded = self.qualified_batch(family, &ids)?;
+        let mut ordered = Vec::with_capacity(keys.len());
+        for key in keys {
+            let evidence = loaded.get(&key.id).cloned().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "selected window member {}:{} disappeared inside transaction",
+                    key.family.as_str(),
+                    key.id
+                )
+            })?;
+            ordered.push(evidence);
+        }
+        ordered.reverse();
+        Ok(ordered)
+    }
+
+    /// Batched `turn_id IN (...)` transcript loader scoped to `(agent_id, identity_incarnation)`
+    /// and excluding `input_evidence_prune_tombstones`, sorted identically to
+    /// `CapturedInputEvidence::transcripts_for_turns`.
+    pub(crate) fn qualified_transcripts_for_turns(
+        &self,
+        turn_ids: &[String],
+    ) -> Result<Vec<Arc<QualifiedInputEvidence>>> {
+        if turn_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Reject foreign-incarnation / null-revision Turn IDs while allowing
+        // pruned or absent Turn IDs to yield empty transcript sets.
+        self.ensure_loaded_batch(Family::Turn, turn_ids)?;
+        {
+            let memo = self.records_memo.borrow();
+            for turn_id in turn_ids {
+                let key = Key::new(Family::Turn, turn_id);
+                if matches!(
+                    memo.get(&key),
+                    Some(ScopedRecordLoadOutcome::UnqualifiedScopeOrNullRevision)
+                ) {
+                    return Err(ScopedEvidenceReadError::UnqualifiedRecord {
+                        scope: self.scope.clone(),
+                        key,
+                    }
+                    .into());
+                }
+            }
+        }
+        let by_turn = select_scoped_turn_transcript_keys_batch_tx(self.tx, &self.scope, turn_ids)?;
+        let mut transcript_ids = BTreeSet::new();
+        for keys in by_turn.values() {
+            for key in keys {
+                transcript_ids.insert(key.id.clone());
+            }
+        }
+        if transcript_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let id_vec: Vec<String> = transcript_ids.into_iter().collect();
+        let loaded = self.qualified_batch(Family::Transcript, &id_vec)?;
+        let mut entries: Vec<Arc<QualifiedInputEvidence>> = loaded.into_values().collect();
+        entries.sort_by(|left, right| {
+            left.order_sequence
+                .unwrap_or(u64::MAX)
+                .cmp(&right.order_sequence.unwrap_or(u64::MAX))
+                .then_with(|| left.created_at.cmp(&right.created_at))
+                .then_with(|| left.locator.key.id.cmp(&right.locator.key.id))
+        });
+        Ok(entries)
+    }
+
+    fn ensure_present_turns_checked(&self, turn_ids: &BTreeSet<String>) -> Result<()> {
+        let unchecked: BTreeSet<String> = {
+            let memo = self.present_turns_memo.borrow();
+            turn_ids
+                .iter()
+                .filter(|id| !memo.contains_key(id.as_str()))
+                .cloned()
+                .collect()
+        };
+        if unchecked.is_empty() {
+            return Ok(());
+        }
+        let present = filter_present_scoped_turns_tx(self.tx, &self.scope, &unchecked)?;
+        let mut memo = self.present_turns_memo.borrow_mut();
+        for id in unchecked {
+            let is_present = present.contains(&id);
+            memo.insert(id, is_present);
+        }
+        Ok(())
+    }
+
+    /// Resolves canonical `conversation_input_assignments` for `message_ids` in
+    /// `self.scope`, filtering out assignments whose target `Turn` is unborn,
+    /// pruned, or owned by another incarnation.
+    pub(crate) fn message_turn_assignments(
+        &self,
+        message_ids: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, Option<String>>> {
+        if message_ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let id_vec: Vec<String> = message_ids.iter().cloned().collect();
+        self.ensure_loaded_batch(Family::Message, &id_vec)?;
+        let mut candidate_turns = BTreeSet::new();
+        let mut raw_assignments: Vec<(String, Option<String>, bool)> =
+            Vec::with_capacity(id_vec.len());
+        {
+            let memo = self.records_memo.borrow();
+            for id in &id_vec {
+                let key = Key::new(Family::Message, id);
+                match memo.get(&key) {
+                    Some(ScopedRecordLoadOutcome::Qualified {
+                        evidence,
+                        live_message_turn_id,
+                    }) => {
+                        ensure!(
+                            evidence.locator.scope == self.scope
+                                && matches!(&evidence.record, PreparedInputEvidence::Message(msg)
+                                    if msg.agent_id == self.scope.agent_id && msg.id == *id),
+                            "scoped Message assignment scope/family mismatch"
+                        );
+                        if let Some(turn_id) = live_message_turn_id {
+                            candidate_turns.insert(turn_id.clone());
+                        }
+                        raw_assignments.push((id.clone(), live_message_turn_id.clone(), true));
+                    }
+                    Some(
+                        ScopedRecordLoadOutcome::Tombstoned | ScopedRecordLoadOutcome::Missing,
+                    )
+                    | None => {
+                        raw_assignments.push((id.clone(), None, false));
+                    }
+                    Some(ScopedRecordLoadOutcome::UnqualifiedScopeOrNullRevision) => {
+                        return Err(ScopedEvidenceReadError::UnqualifiedRecord {
+                            scope: self.scope.clone(),
+                            key,
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
+        self.ensure_present_turns_checked(&candidate_turns)?;
+        let present_turns = self.present_turns_memo.borrow();
+        let mut result = BTreeMap::new();
+        for (msg_id, turn_opt, msg_present) in raw_assignments {
+            let resolved = if msg_present {
+                turn_opt.filter(|turn_id| present_turns.get(turn_id).copied().unwrap_or(false))
+            } else {
+                None
+            };
+            result.insert(msg_id, resolved);
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn assigned_turn_for_message(&self, id: &str) -> Result<Option<String>> {
+        let ids = BTreeSet::from([id.to_owned()]);
+        Ok(self.message_turn_assignments(&ids)?.remove(id).flatten())
+    }
+
+    pub(crate) fn anchor_messages(&self) -> Result<Vec<MessageEnvelope>> {
+        self.qualified_window(&InputWindowSelector::TrustedOperator, 1)?
+            .into_iter()
+            .map(|evidence| match &evidence.record {
+                PreparedInputEvidence::Message(msg) => Ok(msg.clone()),
+                _ => anyhow::bail!("scoped TrustedOperator window record family mismatch"),
+            })
+            .collect()
+    }
+
+    pub(crate) fn message_by_id(&self, id: &str) -> Result<Option<MessageEnvelope>> {
+        self.qualified_by_key(&Key::new(Family::Message, id))?
+            .map(|evidence| match &evidence.record {
+                PreparedInputEvidence::Message(msg) => Ok(msg.clone()),
+                _ => anyhow::bail!("scoped Message family mismatch"),
+            })
+            .transpose()
+    }
+
+    pub(crate) fn message_exists(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .qualified_by_key(&Key::new(Family::Message, id))?
+            .is_some())
+    }
+
+    pub(crate) fn briefs(&self, limit: usize) -> Result<Vec<BriefRecord>> {
+        self.qualified_window(&InputWindowSelector::RecentBriefs, limit)?
+            .into_iter()
+            .map(|evidence| match &evidence.record {
+                PreparedInputEvidence::Brief(brief) => Ok(brief.clone()),
+                _ => anyhow::bail!("scoped RecentBriefs window record family mismatch"),
+            })
+            .collect()
+    }
+
+    pub(crate) fn brief_by_id(&self, id: &str) -> Result<Option<BriefRecord>> {
+        self.qualified_by_key(&Key::new(Family::Brief, id))?
+            .map(|evidence| match &evidence.record {
+                PreparedInputEvidence::Brief(brief) => Ok(brief.clone()),
+                _ => anyhow::bail!("scoped Brief family mismatch"),
+            })
+            .transpose()
+    }
+
+    pub(crate) fn tools(&self, limit: usize) -> Result<Vec<ToolContextProjection>> {
+        self.qualified_window(&InputWindowSelector::RecentTools, limit)?
+            .into_iter()
+            .map(|evidence| match &evidence.record {
+                PreparedInputEvidence::ToolExecution(tool) => Ok(tool.clone()),
+                _ => anyhow::bail!("scoped RecentTools window record family mismatch"),
+            })
+            .collect()
+    }
+
+    pub(crate) fn tool_by_id(&self, id: &str) -> Result<Option<ToolContextProjection>> {
+        self.qualified_by_key(&Key::new(Family::ToolExecution, id))?
+            .map(|evidence| match &evidence.record {
+                PreparedInputEvidence::ToolExecution(tool) => Ok(tool.clone()),
+                _ => anyhow::bail!("scoped ToolExecution family mismatch"),
+            })
+            .transpose()
+    }
+
+    pub(crate) fn turns(&self, limit: usize) -> Result<Vec<TurnRecord>> {
+        self.qualified_window(&InputWindowSelector::GlobalTurns, limit)?
+            .into_iter()
+            .map(|evidence| match &evidence.record {
+                PreparedInputEvidence::Turn(turn) => Ok(turn.clone()),
+                _ => anyhow::bail!("scoped GlobalTurns window record family mismatch"),
+            })
+            .collect()
+    }
+
+    pub(crate) fn turns_for_owner(
+        &self,
+        owner: &TurnOwner,
+        limit: usize,
+    ) -> Result<Vec<TurnRecord>> {
+        self.qualified_window(
+            &InputWindowSelector::OwnerTurns {
+                owner: owner.clone(),
+            },
+            limit,
+        )?
+        .into_iter()
+        .map(|evidence| match &evidence.record {
+            PreparedInputEvidence::Turn(turn) => Ok(turn.clone()),
+            _ => anyhow::bail!("scoped OwnerTurns window record family mismatch"),
+        })
+        .collect()
+    }
+
+    pub(crate) fn turn_by_id(&self, id: &str) -> Result<Option<TurnRecord>> {
+        self.qualified_by_key(&Key::new(Family::Turn, id))?
+            .map(|evidence| match &evidence.record {
+                PreparedInputEvidence::Turn(turn) => Ok(turn.clone()),
+                _ => anyhow::bail!("scoped Turn family mismatch"),
+            })
+            .transpose()
+    }
+
+    pub(crate) fn transcript(&self, limit: usize) -> Result<Vec<TranscriptEntry>> {
+        self.qualified_window(&InputWindowSelector::RecentTranscript, limit)?
+            .into_iter()
+            .map(|evidence| match &evidence.record {
+                PreparedInputEvidence::Transcript(entry) => Ok(entry.clone()),
+                _ => anyhow::bail!("scoped RecentTranscript window record family mismatch"),
+            })
+            .collect()
+    }
+
+    pub(crate) fn transcript_for_turns(&self, ids: &[String]) -> Result<Vec<TranscriptEntry>> {
+        self.qualified_transcripts_for_turns(ids)?
+            .into_iter()
+            .map(|evidence| match &evidence.record {
+                PreparedInputEvidence::Transcript(entry) => Ok(entry.clone()),
+                _ => anyhow::bail!("scoped turn Transcript family mismatch"),
+            })
+            .collect()
+    }
+
+    pub(crate) fn transcript_by_id(&self, id: &str) -> Result<Option<TranscriptEntry>> {
+        self.qualified_by_key(&Key::new(Family::Transcript, id))?
+            .map(|evidence| match &evidence.record {
+                PreparedInputEvidence::Transcript(entry) => Ok(entry.clone()),
+                _ => anyhow::bail!("scoped Transcript family mismatch"),
+            })
+            .transpose()
+    }
+
+    pub(crate) fn execution_attempt_by_id(
+        &self,
+        agent_id: &str,
+        id: &str,
+    ) -> Result<Option<ExecutionAttempt>> {
+        self.check_agent_scope(agent_id)?;
+        self.qualified_by_key(&Key::new(Family::Attempt, id))?
+            .map(|evidence| match &evidence.record {
+                PreparedInputEvidence::Attempt(attempt) => Ok(attempt.clone()),
+                _ => anyhow::bail!("scoped Attempt family mismatch"),
+            })
+            .transpose()
+    }
+
+    pub(crate) fn current_input_projection(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<Option<IdleInputBatchItem>> {
+        self.check_agent_scope(agent_id)?;
+        let live_keys = select_scoped_live_protocol_keys_tx(self.tx, &self.scope, &self.binding)?;
+        let attempt_ids: Vec<String> = live_keys
+            .into_iter()
+            .filter(|key| key.family == Family::Attempt)
+            .map(|key| key.id)
+            .collect();
+        let attempts = self.qualified_batch(Family::Attempt, &attempt_ids)?;
+        for evidence in attempts.values() {
+            let PreparedInputEvidence::Attempt(attempt) = &evidence.record else {
+                continue;
+            };
+            if attempt.state == ExecutionAttemptState::Open
+                && attempt.source_message_id.as_deref() == Some(message_id)
+            {
+                return Ok(attempt.input_projection.clone());
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn execution_protocol_state(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<ExecutionProtocolState>> {
+        self.check_agent_scope(agent_id)?;
+        let initialized: bool = self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM execution_protocol_partitions WHERE agent_id=?1)",
+            [&self.scope.agent_id],
+            |row| row.get(0),
+        )?;
+        if !initialized {
+            return Ok(None);
+        }
+        let live_keys = select_scoped_live_protocol_keys_tx(self.tx, &self.scope, &self.binding)?;
+        let mut attempt_ids = Vec::new();
+        let mut work_ids = Vec::new();
+        for key in live_keys {
+            match key.family {
+                Family::Attempt => attempt_ids.push(key.id),
+                Family::WorkExecution => work_ids.push(key.id),
+                _ => {}
+            }
+        }
+        let mut state = ExecutionProtocolState::empty(&self.scope.agent_id);
+        for (_, evidence) in self.qualified_batch(Family::WorkExecution, &work_ids)? {
+            if let PreparedInputEvidence::WorkExecution {
+                work_item_id,
+                record,
+            } = &evidence.record
+            {
+                state
+                    .work_items
+                    .insert(work_item_id.clone(), record.clone());
+            }
+        }
+        let mut pending_attempts = attempt_ids;
+        let mut seen_attempts = BTreeSet::new();
+        let mut outcome_ids = BTreeSet::new();
+        let mut steps = 0usize;
+        while !pending_attempts.is_empty() && steps < MAX_PROTOCOL_LINEAGE_STEPS {
+            steps += 1;
+            let batch: Vec<String> = std::mem::take(&mut pending_attempts)
+                .into_iter()
+                .filter(|id| seen_attempts.insert(id.clone()))
+                .collect();
+            if batch.is_empty() {
+                break;
+            }
+            for (_, evidence) in self.qualified_batch(Family::Attempt, &batch)? {
+                let PreparedInputEvidence::Attempt(attempt) = &evidence.record else {
+                    continue;
+                };
+                if let Some(outcome_id) = attempt.terminal_outcome_id.as_ref() {
+                    outcome_ids.insert(outcome_id.clone());
+                }
+                if let Some(parent_id) = attempt.recovery_of_attempt_id.as_ref() {
+                    if !seen_attempts.contains(parent_id) {
+                        pending_attempts.push(parent_id.clone());
+                    }
+                }
+                if let Some(work_item_id) = attempt.binding.work_item_id() {
+                    if !state.work_items.contains_key(work_item_id) {
+                        if let Some(work_ev) =
+                            self.qualified_by_key(&Key::new(Family::WorkExecution, work_item_id))?
+                        {
+                            if let PreparedInputEvidence::WorkExecution {
+                                work_item_id: wid,
+                                record,
+                            } = &work_ev.record
+                            {
+                                state.work_items.insert(wid.clone(), record.clone());
+                            }
+                        }
+                    }
+                }
+                state
+                    .attempts
+                    .insert(attempt.attempt_id.clone(), attempt.clone());
+            }
+        }
+        if !outcome_ids.is_empty() {
+            let outcome_vec: Vec<String> = outcome_ids.into_iter().collect();
+            for (_, evidence) in self.qualified_batch(Family::Outcome, &outcome_vec)? {
+                if let PreparedInputEvidence::Outcome(outcome) = &evidence.record {
+                    state
+                        .outcomes
+                        .insert(outcome.outcome_id.clone(), outcome.clone());
+                }
+            }
+        }
+        assert_invariants(&state).map_err(anyhow::Error::msg)?;
+        Ok(Some(state))
+    }
+
+    pub(crate) fn latest_completion_brief_for_work_item(
+        &self,
+        work_item_id: &str,
+    ) -> Result<Option<CompletionBriefInput<'static>>> {
+        if let Some(attached) = self.attached_work.as_ref() {
+            let Some(head) = attached.work.latest_result(work_item_id)? else {
+                return Ok(None);
+            };
+            let brief_ev = self
+                .qualified_by_key(&Key::new(Family::Brief, &head.brief_id))?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "completion Brief {} missing or pruned in scope",
+                        head.brief_id
+                    )
+                })?;
+            let PreparedInputEvidence::Brief(brief) = &brief_ev.record else {
+                anyhow::bail!("completion Brief family mismatch");
+            };
+            ensure!(
+                brief.agent_id == self.scope.agent_id
+                    && brief.work_item_id.as_deref() == Some(work_item_id)
+                    && brief.kind == BriefKind::Result
+                    && !brief.text.is_empty(),
+                "completion report scope/head mismatch"
+            );
+            let content_source = head
+                .transcript_entry_id
+                .as_ref()
+                .map(|entry_id| {
+                    ensure!(
+                        brief.content_source.transcript_entry_id() == Some(entry_id.as_str()),
+                        "completion Transcript differs from the frozen head"
+                    );
+                    let tr_ev = self
+                        .qualified_by_key(&Key::new(Family::Transcript, entry_id))?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "completion Transcript {entry_id} missing or pruned in scope"
+                            )
+                        })?;
+                    match &tr_ev.record {
+                        PreparedInputEvidence::Transcript(entry)
+                            if entry.agent_id == self.scope.agent_id =>
+                        {
+                            Ok(Cow::<TranscriptEntry>::Owned(entry.clone()))
+                        }
+                        _ => anyhow::bail!("completion Transcript family/scope mismatch"),
+                    }
+                })
+                .transpose()?;
+            let source_message = head
+                .source_message_id
+                .as_ref()
+                .map(|msg_id| {
+                    ensure!(
+                        content_source.as_ref().is_some_and(|entry| entry.kind
+                            == TranscriptEntryKind::IncomingMessage
+                            && entry.related_message_id.as_deref() == Some(msg_id.as_str())),
+                        "completion Message differs from the frozen Transcript head"
+                    );
+                    let msg_ev = self
+                        .qualified_by_key(&Key::new(Family::Message, msg_id))?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "completion Message {msg_id} missing or pruned in scope"
+                            )
+                        })?;
+                    match &msg_ev.record {
+                        PreparedInputEvidence::Message(msg)
+                            if msg.agent_id == self.scope.agent_id =>
+                        {
+                            Ok(Cow::<MessageEnvelope>::Owned(msg.clone()))
+                        }
+                        _ => anyhow::bail!("completion Message family/scope mismatch"),
+                    }
+                })
+                .transpose()?;
+            return Ok(Some(CompletionBriefInput {
+                brief: Cow::Owned(brief.clone()),
+                content_source,
+                source_message,
+            }));
+        }
+
+        // Unattached (cold) mode: select the newest scoped, non-tombstoned
+        // non-empty `Result` brief for `work_item_id`, then load its optional
+        // `Transcript -> IncomingMessage` chain strictly through `self.scope`.
+        let latest_brief_id: Option<String> = self
+            .tx
+            .query_row(
+                "SELECT b.evidence_id
+                 FROM briefs b
+                 WHERE b.agent_id=?1
+                   AND b.identity_incarnation=?2
+                   AND b.work_item_id=?3
+                   AND json_extract(b.payload_json,'$.kind')='result'
+                   AND COALESCE(json_extract(b.payload_json,'$.text'),'')!=''
+                   AND NOT EXISTS(
+                       SELECT 1 FROM input_evidence_prune_tombstones t
+                       WHERE t.agent_id=b.agent_id
+                         AND t.identity_incarnation=b.identity_incarnation
+                         AND t.family='brief'
+                         AND t.record_id=b.evidence_id
+                   )
+                 ORDER BY b.created_at DESC, COALESCE(b.created_event_seq, 0) DESC, b.evidence_id DESC
+                 LIMIT 1",
+                params![
+                    self.scope.agent_id,
+                    i64::try_from(self.scope.identity_incarnation)?,
+                    work_item_id
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(brief_id) = latest_brief_id else {
+            return Ok(None);
+        };
+        let Some(brief) = self.brief_by_id(&brief_id)? else {
+            return Ok(None);
+        };
+        let content_source = match &brief.content_source {
+            BriefContentSource::TranscriptEntry { entry_id, .. } => {
+                self.transcript_by_id(entry_id)?
+            }
+            _ => None,
+        };
+        let source_message = match &content_source {
+            Some(entry) if entry.kind == TranscriptEntryKind::IncomingMessage => entry
+                .related_message_id
+                .as_deref()
+                .map(|id| self.message_by_id(id))
+                .transpose()?
+                .flatten(),
+            _ => None,
+        };
+        Ok(Some(CompletionBriefInput {
+            brief: Cow::Owned(brief),
+            content_source: content_source.map(Cow::Owned),
+            source_message: source_message.map(Cow::Owned),
+        }))
+    }
+
+    pub(crate) fn active_waits_from_work(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<Vec<WaitConditionRecord>>> {
+        self.check_agent_scope(agent_id)?;
+        if let Some(attached) = self.attached_work.as_ref() {
+            return crate::context::inputs::active_waits_for_captured_work(attached.work).map(Some);
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn work_queue_model(&self) -> Result<WorkQueueReadModel> {
+        if let Some(attached) = self.attached_work.as_ref() {
+            return attached
+                .work
+                .work_queue(attached.state, attached.triggers.to_vec());
+        }
+        ContextDurableRead::new(self.tx, &self.scope.agent_id).work_queue()
+    }
+
+    pub(crate) fn work_item_by_id(&self, id: &str) -> Result<Option<WorkItemRecord>> {
+        if let Some(attached) = self.attached_work.as_ref() {
+            return crate::context::inputs::captured_work_item(attached.work, id);
+        }
+        ContextDurableRead::new(self.tx, &self.scope.agent_id).work_item(id)
+    }
+
+    pub(crate) fn active_waits_fallback(&self, agent_id: &str) -> Result<Vec<WaitConditionRecord>> {
+        self.check_agent_scope(agent_id)?;
+        ContextDurableRead::new(self.tx, &self.scope.agent_id).active_waits(agent_id)
+    }
+
+    pub(crate) fn active_tasks(&self, agent_id: &str) -> Result<Vec<TaskRecord>> {
+        self.check_agent_scope(agent_id)?;
+        if let Some(tasks) = self.attached_tasks {
+            let rows = active_task_records(tasks)?;
+            return Ok(rows.into_iter().cloned().collect());
+        }
+        ContextDurableRead::new(self.tx, &self.scope.agent_id).active_tasks(agent_id)
+    }
+
+    pub(crate) fn completion_delivery_summaries<'id>(
+        &self,
+        agent_id: &str,
+        work_item_ids: impl Iterator<Item = &'id str>,
+    ) -> Result<Vec<(String, String)>> {
+        self.check_agent_scope(agent_id)?;
+        if let Some(attached) = self.attached_work.as_ref() {
+            let mut selected = Vec::new();
+            for id in work_item_ids {
+                let text = attached
+                    .completion_deliveries
+                    .and_then(|deliveries| deliveries.summaries.get(id))
+                    .ok_or_else(|| anyhow::anyhow!("completion delivery was not prepared"))?;
+                if let Some(text) = text {
+                    selected.push((id.to_owned(), text.clone()));
+                }
+            }
+            return Ok(selected);
+        }
+        Ok(ContextDurableRead::new(self.tx, &self.scope.agent_id)
+            .delivery_summaries(usize::MAX)?
+            .into_iter()
+            .filter(|summary| summary.agent_id == agent_id && !summary.text.is_empty())
+            .map(|summary| (summary.work_item_id, summary.text))
+            .collect())
+    }
+
+    pub(crate) fn admitted_settlements(
+        &self,
+        agent_id: &str,
+        activation_id: &str,
+    ) -> Result<Vec<TaskResultSettlementRecord>> {
+        self.check_agent_scope(agent_id)?;
+        if let Some(tasks) = self.attached_tasks {
+            let rows = admitted_results(tasks, activation_id)?;
+            return Ok(rows.into_iter().cloned().collect());
+        }
+        ContextDurableRead::new(self.tx, &self.scope.agent_id)
+            .admitted_settlements(agent_id, activation_id)
+    }
+
+    pub(crate) fn prepare_admitted_settlement_rows<M: std::borrow::Borrow<MessageEnvelope>>(
+        &self,
+        agent_id: &str,
+        activation_id: &str,
+        current_message_id: &str,
+        reply_limit: usize,
+        read_message: impl FnMut(&str) -> Result<Option<M>>,
+    ) -> Result<Vec<AdmittedSettlementInput<M>>> {
+        self.check_agent_scope(agent_id)?;
+        let rows = if let Some(tasks) = self.attached_tasks {
+            let mut rows = admitted_results(tasks, activation_id)?;
+            for row in &rows {
+                if !tasks
+                    .coverage
+                    .result_metadata
+                    .contains_key(&row.result_identity)
+                {
+                    return Err(TaskReadError::NeedsPreparation(
+                        crate::runtime::resident_task::TaskKey::new(
+                            crate::runtime::resident_task::TaskFamily::ResultSettlement,
+                            &row.result_identity,
+                        ),
+                    )
+                    .into());
+                }
+            }
+            rows.retain(|record| {
+                let metadata = &tasks.coverage.result_metadata[&record.result_identity];
+                metadata.message_id != current_message_id
+                    && metadata.reply_message_id.as_deref() != Some(current_message_id)
+            });
+            rows.into_iter().cloned().collect()
+        } else {
+            self.admitted_settlements(agent_id, activation_id)?
+        };
+        prepare_admitted_settlement_inputs(rows, current_message_id, reply_limit, read_message)
+    }
+}
+
+fn current_domain_revision_tx(
+    tx: &Transaction<'_>,
+    table: &'static str,
+    agent_id: &str,
+) -> Result<Option<u64>> {
+    debug_assert!(matches!(
+        table,
+        "work_domain_current" | "task_domain_current"
+    ));
+    let sql = format!("SELECT revision FROM {table} WHERE agent_id = ?1");
+    let raw: Option<i64> = tx
+        .query_row(&sql, [agent_id], |row| row.get(0))
+        .optional()?;
+    raw.map(u64::try_from).transpose().map_err(Into::into)
+}
+
+#[cfg(all(test, holon_lib_test_shard = "b"))]
+#[path = "cached_scoped_evidence_reader_tests.rs"]
+mod tests;

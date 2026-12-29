@@ -26,9 +26,15 @@ parallel byte-digest or qualification shadow tables.
 
 The contract rests on three rules:
 
-1. All current core facts and bounded recent continuity windows of a loaded
-   agent reside in memory; steady-state context capture, rendering, and budget
-   reprojection perform zero SQLite or filesystem reads.
+1. Current core control facts (`AgentState`, `work`, `tasks`, `scheduling`, and
+   `episodes`) of a loaded agent reside in memory on `AgentSnapshot`. Historical
+   `InputEvidence` converges across `#6049`
+   ([Versioned Key-Value Evidence Cache and Decoupled Control Residency](./versioned-kv-context-cache.md))
+   from per-agent closed-world `ResidentInputEvidence` maps onto a single short
+   `DEFERRED` SQLite selector cut on the isolated `preparation` reader pool +
+   incarnation-scoped `VersionedEvidenceCache` (`CachedScopedEvidenceReader`),
+   while context rendering and smaller-budget reprojection over an acquired
+   `ContextSnapshot` perform zero SQLite or filesystem reads.
 2. Transient runtime handles (provider clients, subprocesses, cancellation
    tokens, locks) and versioned external resource observations (`AGENTS.md`,
    plans, skills, configuration) stay outside serialized business state.
@@ -149,6 +155,7 @@ same populated fixture. Log the version range, strategy, reason and duration.
 - [Deterministic Projection Evaluation Phase 0](./projection-evaluation-phase-0.md)
 - [Runtime SQLite Retention](./runtime-db-retention.md)
 - [Read-Side Performance Attribution](./read-side-performance-attribution.md)
+- [Versioned Key-Value Evidence Cache and Decoupled Control Residency](./versioned-kv-context-cache.md)
 
 ## Core Invariants
 
@@ -176,11 +183,12 @@ before returning acknowledgements or triggering dependent effects.
   spawning the external action and settles it in the result transaction so
   crash recovery never silently replays an unknown external side effect.
 
-### 3. Lock-free Ready capture and explicit cold reads
+### 3. Lock-free Ready capture, fenced `InputEvidence` cuts, and explicit cold reads
 
-Steady-state `Preview`, `Admission`, `Execution`, and observer summary reads
-load one coherent `ArcSwap<AgentSnapshot>` plus compatible resource observations
-without acquiring `MutationOwner` reservations or executing SQLite queries:
+Steady-state observer summaries and resident control domains (`AgentState`,
+`work`, `tasks`, `scheduling`, `episodes`) load one coherent
+`ArcSwap<AgentSnapshot>` plus compatible resource observations without acquiring
+`MutationOwner` reservations:
 
 ```text
 capture_context(state, resources, request, policy)
@@ -189,10 +197,53 @@ capture_context(state, resources, request, policy)
    | NotReady(reason)
 ```
 
-- When resident coverage is missing (for example cold bootstrap, owner change,
-  or explicit policy window expansion), scoped preparation loads canonical rows
-  from the read-only connection pool and installs an updated root under the
-  owner boundary.
+- While a resident domain is active and coverage is missing (for example cold
+  bootstrap, owner change, or explicit policy window expansion), scoped
+  preparation loads canonical rows from the read-only `preparation` connection
+  pool and installs an updated root under the owner boundary.
+- **Single-layer `InputEvidence` read-cut contract (`#6049`,
+  [RFC: Versioned Key-Value Evidence Cache and Decoupled Control Residency](./versioned-kv-context-cache.md))**:
+  As `InputEvidence` consumers migrate off `AgentSnapshot.input_evidence` across
+  Stages 3–7 (whole-request selection per stage, never mixing legacy and
+  single-layer `InputEvidence` reads in one request):
+  1. **Pre-read publication capture**: The caller captures one `Ready`
+     `AgentSnapshot` publication (`PublicationToken = (identity_incarnation, owner_epoch, generation)`
+     plus expected `control_revision` and depended resident domain snapshots).
+     New admission proceeds **only** in normal `Active` posture (`Updating`
+     never consumes stale publications; `Deleting` admits no new work).
+  2. **Single short `DEFERRED` transaction on `preparation_readers`**: After
+     capturing `read_gen = evidence_cache.current_generation()` while
+     `autocommit == true`, the reader validates `ContextScopeRead`, positive
+     `identity_incarnation`, registry status, and `control_revision`, and
+     verifies `(agent_id, identity_incarnation)` scope,
+     `work_publication_revision` / `task_publication_revision`, existence, and
+     `latest`/set/empty-set selection boundaries for every cross-domain `work` /
+     `task` (or `episode` / `scheduling`) fact depended on (or re-selects them
+     inside the same `tx`). Historical `InputEvidence` selectors and
+     `VersionedEvidenceCache` hits still enforce `input_evidence_prune_tombstones`
+     exclusion, full body version vectors, and live relational projections
+     (`conversation_input_assignments` and `attempt_turn::for_load`), releasing
+     the transaction strictly before any `.await`, model call, or filesystem I/O.
+  3. **Post-read admissibility & deletion serialization**: After closing the
+     read transaction, the caller re-verifies `MutationOwner` publication
+     admissibility (`PublicationToken` / `owner_epoch` / deletion posture) to
+     reject committed-but-unpublished transitions or owner changes, and
+     serializes `Preview` return and irrevocable provider dispatch against
+     concurrent agent or turn deletion.
+  4. **Unrelated external queue appends, `#5947`, `#4976`, and `ExistingAdmissionInputProof`**:
+     Concurrent external queue appends that do not advance `control_revision` or
+     mutate depended domain state need not invalidate the read cut, provided
+     unclaimed rows never enter admitted turn inputs, anchors, or history.
+     Scheduler claims re-verify candidate, priority, queue status, binding, and
+     mutual exclusion inside the write transaction (`BEGIN IMMEDIATE`), applying
+     bounded re-selection only while unclaimed and settling already-claimed
+     inputs idempotently under their original run without re-dispatch (`#5947`).
+     Bootstrap construction continues eagerly validating mandatory current-scope
+     roots so single-incarnation `ProviderRecoverySourceUnproven` and
+     `StrictInputEvidenceReferenceMissing` isolate only the affected agent
+     (`#4976`). Cleanup and `Deleting` writes continue minting
+     `ExistingAdmissionInputProof` inside the original write transaction before
+     writes rather than using ordinary read snapshots.
 - Explicit cold queries (`MemoryGet`, `GetWorkItem` on archived history,
   paginated event/turn history) read canonical SQLite tables directly in
   read-only transactions without activating unloaded agents, mutating resident
@@ -241,8 +292,8 @@ entire `AgentSnapshot` across network or tool waits.
 
 | Class | Examples | Residency and authority |
 | --- | --- | --- |
-| Current business facts | identity/control, execution bindings, nonterminal WorkItems, active tasks/waits/timers/triggers, pending input obligations | Resident while loaded; reconstructed from canonical SQLite tables |
-| Continuity working set | admitted operator anchor, recent turns/messages/briefs/tool summaries, selected episode previews | Resident in fixed-count rolling selector windows; updated incrementally on commit |
+| Current business facts | identity/control, execution bindings, nonterminal WorkItems, active tasks/waits/timers/triggers, pending input obligations | Resident on `AgentSnapshot` while loaded; reconstructed from canonical SQLite tables |
+| Continuity working set | admitted operator anchor, recent turns/messages/briefs/tool summaries, selected episode previews | Episode anchors remain resident on `AgentSnapshot`; `InputEvidence` windows/closures transition (`#6049`) from per-agent `ResidentInputEvidence` to short `DEFERRED` SQLite selector cuts + host-wide `VersionedEvidenceCache` (`256 MiB` default) |
 | Derived projections | readiness maps, by-ref indexes, token estimates | Rebuilt in memory from published facts; no durable authority |
 | Transient resources | child handles, HTTP clients, locks, cancellation tokens | Managed by runtime lifecycle; never serialized as business state |
 | Observed external resources | `AGENTS.md`, plan files, curated memory files, skills, config | Files/config remain canonical; memory holds epoch-tagged observations |

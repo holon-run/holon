@@ -691,7 +691,7 @@ pub fn config_schema() -> Vec<ConfigSchemaEntry> {
         ConfigSchemaEntry {
             key: "runtime.db_readers.preparation_max_connections",
             kind: "positive_integer",
-            description: "Reserved preparation reader limit shared across Agents in one Host. Both reader limits must total at most 64. Connections grow on demand; changes require daemon restart.",
+            description: "Reserved preparation reader limit shared across Agents in one Host (defaults to 8; falls back to legacy 4 when omitted alongside ordinary_max_connections in 57..=60). Both reader limits must total at most 64. Connections grow on demand; changes require daemon restart.",
             default: json!(DEFAULT_PREPARATION_MAX_CONNECTIONS),
             allowed_values: vec![],
         },

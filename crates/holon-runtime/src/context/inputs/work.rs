@@ -32,7 +32,7 @@ pub(crate) fn work_item(work: &CapturedWork, id: &str) -> Result<Option<WorkItem
         .transpose()
 }
 
-pub(super) fn active_waits(work: &CapturedWork) -> Result<Vec<WaitConditionRecord>> {
+pub(crate) fn active_waits(work: &CapturedWork) -> Result<Vec<WaitConditionRecord>> {
     if !work.live_complete {
         return Err(WorkReadError::IncompleteLive.into());
     }

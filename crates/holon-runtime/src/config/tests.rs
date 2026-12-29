@@ -34,7 +34,20 @@ fn runtime_db_readers_load_validation_and_restart_boundary() {
             .unwrap(),
         crate::runtime_db::RuntimeDbReaderConfig::new(8, 2).unwrap()
     );
-    for (ordinary, preparation) in [(0, 1), (1, 0), (63, 2), (u32::MAX, u32::MAX)] {
+    stored.runtime.db_readers.ordinary_max_connections = Some(60);
+    stored.runtime.db_readers.preparation_max_connections = None;
+    save_persisted_config_at(&path, &stored).unwrap();
+    let legacy_ordinary_60 = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    assert_eq!(
+        legacy_ordinary_60
+            .stored_config
+            .runtime
+            .db_readers
+            .resolve()
+            .unwrap(),
+        crate::runtime_db::RuntimeDbReaderConfig::new(60, 4).unwrap()
+    );
+    for (ordinary, preparation) in [(0, 1), (1, 0), (60, 8), (63, 2), (u32::MAX, u32::MAX)] {
         stored.runtime.db_readers.ordinary_max_connections = Some(ordinary);
         stored.runtime.db_readers.preparation_max_connections = Some(preparation);
         save_persisted_config_at(&path, &stored).unwrap();

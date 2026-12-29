@@ -167,7 +167,7 @@ async fn reader_limits_api_persists_for_restart_and_keeps_effective_pools() {
         host.runtime_db()
             .preparation_pool_stats_for_tests()
             .capacity,
-        4
+        8
     );
     assert_eq!(
         host.config()
@@ -209,6 +209,46 @@ async fn reader_limits_api_persists_for_restart_and_keeps_effective_pools() {
         .runtime
         .db_readers
         .is_empty());
+
+    // Compatibility: setting only `ordinary_max_connections = 60` while omitting
+    // `preparation_max_connections` resolves to `(60, 4)`, whereas explicit `60 + 8` is rejected.
+    let (status_60, accepted_60) = request(
+        &host,
+        "PATCH",
+        json!({"updates": [
+            {"key":"runtime.db_readers.ordinary_max_connections","value":60}
+        ]}),
+    )
+    .await;
+    assert_eq!(status_60, StatusCode::OK);
+    assert_eq!(accepted_60["changed"], true, "{accepted_60}");
+    assert_eq!(
+        crate::config::load_persisted_config_at(&path)
+            .unwrap()
+            .runtime
+            .db_readers
+            .resolve()
+            .unwrap(),
+        crate::runtime_db::RuntimeDbReaderConfig::new(60, 4).unwrap()
+    );
+    let (_, rejected_60_8) = request(
+        &host,
+        "PATCH",
+        json!({"updates": [
+            {"key":"runtime.db_readers.preparation_max_connections","value":8}
+        ]}),
+    )
+    .await;
+    assert_eq!(rejected_60_8["changed"], false, "{rejected_60_8}");
+    let (_, reset_60) = request(
+        &host,
+        "PATCH",
+        json!({"updates": [
+            {"key":"runtime.db_readers.ordinary_max_connections","unset":true}
+        ]}),
+    )
+    .await;
+    assert_eq!(reset_60["changed"], true, "{reset_60}");
     host.shutdown().await.unwrap();
 }
 
@@ -259,7 +299,7 @@ async fn reader_limits_api_validates_final_batch_in_either_order() {
         host.runtime_db()
             .preparation_pool_stats_for_tests()
             .capacity,
-        4
+        8
     );
     host.shutdown().await.unwrap();
 }

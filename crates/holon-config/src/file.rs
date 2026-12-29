@@ -1135,12 +1135,27 @@ impl RuntimeDbReadersConfigFile {
     }
 
     pub fn resolve(&self) -> Result<holon_storage::RuntimeDbReaderConfig> {
-        holon_storage::RuntimeDbReaderConfig::new(
-            self.ordinary_max_connections
-                .unwrap_or(holon_storage::DEFAULT_ORDINARY_MAX_CONNECTIONS),
-            self.preparation_max_connections
-                .unwrap_or(holon_storage::DEFAULT_PREPARATION_MAX_CONNECTIONS),
-        )
+        let ordinary = self
+            .ordinary_max_connections
+            .unwrap_or(holon_storage::DEFAULT_ORDINARY_MAX_CONNECTIONS);
+        let preparation = match self.preparation_max_connections {
+            Some(explicit) => explicit,
+            None => {
+                if u64::from(ordinary)
+                    + u64::from(holon_storage::DEFAULT_PREPARATION_MAX_CONNECTIONS)
+                    <= u64::from(holon_storage::MAX_READER_CONNECTIONS)
+                {
+                    holon_storage::DEFAULT_PREPARATION_MAX_CONNECTIONS
+                } else {
+                    // Preserve pre-Stage-2A configurations that set `ordinary_max_connections`
+                    // to `57..=60` while omitting `preparation_max_connections` (previously
+                    // resolved against the old default of 4 within the 64-connection ceiling).
+                    // Values > 60 still exceed 64 and fail `RuntimeDbReaderConfig::new`.
+                    holon_storage::LEGACY_PREPARATION_MAX_CONNECTIONS
+                }
+            }
+        };
+        holon_storage::RuntimeDbReaderConfig::new(ordinary, preparation)
     }
 }
 

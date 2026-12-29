@@ -48,9 +48,14 @@ and description.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `runtime.db_readers.ordinary_max_connections` | positive_integer | `16` | Shared ordinary read pool maximum |
-| `runtime.db_readers.preparation_max_connections` | positive_integer | `4` | Shared reserved preparation read pool maximum |
+| `runtime.db_readers.preparation_max_connections` | positive_integer | `8` | Shared reserved preparation read pool maximum |
 
-Both limits must be positive and total at most **64**. They apply to the
+Both limits must be positive and total at most **64**. When
+`runtime.db_readers.preparation_max_connections` is omitted and
+`ordinary_max_connections` is set to `57`–`60`, resolution falls back to the
+legacy `4`-connection preparation default so pre-upgrade configurations stay
+within 64; explicit combinations exceeding 64 (or omitted `ordinary_max_connections`
+above 60) are rejected. They apply to the
 RuntimeDb shared by all Agents in one Host, not separately to each Agent.
 Connections grow on demand up to each maximum and remain idle for reuse.
 The dedicated writer remains serialized. Higher limits allow more concurrent
@@ -59,7 +64,7 @@ slow queries or database write locks.
 
 ```bash
 holon config set runtime.db_readers.ordinary_max_connections 16
-holon config set runtime.db_readers.preparation_max_connections 4
+holon config set runtime.db_readers.preparation_max_connections 8
 ```
 
 Changes persist immediately and take effect after **daemon restart**. Runtime

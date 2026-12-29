@@ -96,7 +96,7 @@ pub use errors::{
 pub use read_scope::RuntimeDbReadScope;
 pub use reader_config::{
     RuntimeDbReaderConfig, DEFAULT_ORDINARY_MAX_CONNECTIONS, DEFAULT_PREPARATION_MAX_CONNECTIONS,
-    MAX_READER_CONNECTIONS,
+    LEGACY_PREPARATION_MAX_CONNECTIONS, MAX_READER_CONNECTIONS,
 };
 
 pub const RUNTIME_DB_BUSY_TIMEOUT: Duration = Duration::from_millis(30_000);

@@ -108,6 +108,10 @@ fn runtime_db_readers_config_round_trip_defaults_and_limits() {
     assert!(config.runtime.db_readers.is_empty());
     assert_eq!(
         config.runtime.db_readers.resolve().unwrap(),
+        RuntimeDbReaderConfig::new(16, 8).unwrap()
+    );
+    assert_eq!(
+        config.runtime.db_readers.resolve().unwrap(),
         RuntimeDbReaderConfig::default()
     );
     assert!(serde_json::to_value(&config)
@@ -115,7 +119,7 @@ fn runtime_db_readers_config_round_trip_defaults_and_limits() {
         .get("runtime")
         .is_none());
     let schema = config_schema();
-    for (key, default) in [(ordinary, 16), (preparation, 4)] {
+    for (key, default) in [(ordinary, 16), (preparation, 8)] {
         assert_eq!(
             schema
                 .iter()
@@ -145,6 +149,43 @@ fn runtime_db_readers_config_round_trip_defaults_and_limits() {
     unset_config_key(&mut config, preparation).unwrap();
     assert!(config.runtime.db_readers.is_empty());
     assert!(config.runtime.is_empty());
+
+    // Omitted `preparation_max_connections` uses 8 up to `ordinary = 56`,
+    // preserves legacy 4 for `ordinary` in `57..=60` (e.g. `ordinary = 60`),
+    // and still rejects explicit `60 + 8` or omitted `ordinary >= 61`.
+    set_config_key(&mut config, ordinary, "56").unwrap();
+    assert_eq!(
+        config.runtime.db_readers.resolve().unwrap(),
+        RuntimeDbReaderConfig::new(56, 8).unwrap()
+    );
+    for legacy_ordinary in 57..=60 {
+        set_config_key(&mut config, ordinary, &legacy_ordinary.to_string()).unwrap();
+        assert_eq!(get_config_key(&config, preparation).unwrap(), Value::Null);
+        assert_eq!(
+            config.runtime.db_readers.resolve().unwrap(),
+            RuntimeDbReaderConfig::new(legacy_ordinary, 4).unwrap()
+        );
+    }
+    let persisted_only_ordinary_60: HolonConfigFile =
+        serde_json::from_str(r#"{"runtime":{"db_readers":{"ordinary_max_connections":60}}}"#)
+            .unwrap();
+    assert_eq!(
+        persisted_only_ordinary_60
+            .runtime
+            .db_readers
+            .resolve()
+            .unwrap(),
+        RuntimeDbReaderConfig::new(60, 4).unwrap()
+    );
+    assert!(set_config_key(&mut config, preparation, "8").is_err());
+    let explicit_60_plus_8: HolonConfigFile = serde_json::from_str(
+        r#"{"runtime":{"db_readers":{"ordinary_max_connections":60,"preparation_max_connections":8}}}"#,
+    )
+    .unwrap();
+    assert!(explicit_60_plus_8.runtime.db_readers.resolve().is_err());
+    assert!(set_config_key(&mut config, ordinary, "61").is_err());
+    unset_config_key(&mut config, ordinary).unwrap();
+    assert!(config.runtime.db_readers.is_empty());
 }
 
 #[test]
