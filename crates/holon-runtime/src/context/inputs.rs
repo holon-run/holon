@@ -587,6 +587,15 @@ fn legacy_completion_texts(
 }
 
 impl ContextInputs for CachedScopedEvidenceReader<'_> {
+    fn input_budget(
+        &self,
+    ) -> Option<(
+        crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+        crate::runtime::resident_input_evidence::InputEvidenceScope,
+    )> {
+        CachedScopedEvidenceReader::input_budget(self)
+    }
+
     fn reference_warning_deduper(&self) -> Option<&super::RecentTurnReferenceWarningDeduper> {
         CachedScopedEvidenceReader::reference_warning_deduper(self)
     }
@@ -841,6 +850,13 @@ impl ContextInputs for CachedScopedEvidenceReader<'_> {
         fallback()
     }
 
+    fn recovery_source(
+        &self,
+        message: &MessageEnvelope,
+    ) -> Result<Option<crate::runtime::provider_recovery::ProviderRecoverySource>> {
+        CachedScopedEvidenceReader::recovery_source(self, message)
+    }
+
     fn execution_protocol_state(&self, agent_id: &str) -> Result<Option<ExecutionProtocolState>> {
         CachedScopedEvidenceReader::execution_protocol_state(self, agent_id)
     }
@@ -936,6 +952,7 @@ fn project_scoped_history_transcripts(
 }
 
 /// Input/evidence and Work reads use selected resident allocations.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ResidentContextInputs<'a> {
     captured: &'a CapturedInputEvidence,
     work: &'a CapturedWork,
@@ -945,6 +962,7 @@ pub(crate) struct ResidentContextInputs<'a> {
     state: &'a AgentState,
     triggers: &'a [ExternalTriggerRecord],
 }
+#[cfg_attr(not(test), allow(dead_code))]
 impl<'a> ResidentContextInputs<'a> {
     pub(crate) fn new(
         captured: &'a CapturedInputEvidence,

@@ -5023,6 +5023,16 @@ impl RuntimeHandle {
             );
             roots.insert(Key::new(Family::Message, &message.id));
         }
+        if let Some(binding) = &guard.state.current_execution_binding {
+            roots.insert(Key::new(Family::Message, &binding.source_message_id));
+            roots.insert(Key::new(Family::Turn, &binding.turn_id));
+            if let Some(attempt_id) = &binding.activation_id {
+                roots.insert(Key::new(Family::Attempt, attempt_id));
+            }
+            if let Some(work_item_id) = &binding.work_item_id {
+                roots.insert(Key::new(Family::WorkExecution, work_item_id));
+            }
+        }
         if let Some(ExecutionAdmissionProvenance::Canonical { activation_id, .. }) =
             execution_admission_provenance.as_ref()
         {
@@ -5032,22 +5042,30 @@ impl RuntimeHandle {
             {
                 // A claim may reserve this ID before the body exists. Presence
                 // only selects a root; preparation still checks its qualification.
-                replay_turn_selected = self.inner.runtime_db.transaction(|tx| {
-                    crate::runtime_db::input_evidence_snapshot::optional_turn_present_tx(
-                        tx,
-                        &guard.input_evidence_scope(),
-                        source_turn_id,
-                    )
-                })?;
+                let scope = guard.input_evidence_scope();
+                replay_turn_selected = self.inner.runtime_db.read_for_preparation_labelled(
+                    "turn.begin_interactive_optional_replay_turn",
+                    |tx| {
+                        crate::runtime_db::input_evidence_snapshot::optional_turn_present_tx(
+                            tx,
+                            &scope,
+                            source_turn_id,
+                        )
+                    },
+                )?;
                 if replay_turn_selected {
                     roots.insert(Key::new(Family::Turn, source_turn_id));
                 }
             }
         }
-        guard
-            .prepare_owner_inputs(roots, Default::default())
-            .await?;
-        let inputs = guard.capture_input_evidence()?;
+        let inputs = guard.capture_scoped_input_roots_read(
+            "turn.begin_interactive_inputs",
+            roots,
+            Default::default(),
+            true,
+            None,
+            None,
+        )?;
         let execution = inputs.execution_state_if_initialized()?;
         // A payload Turn ID is a preallocation/replay hint. Only this captured
         // canonical assignment grants the previous Turn's body and terminal.
@@ -5252,20 +5270,6 @@ impl RuntimeHandle {
         } else {
             None
         };
-        if canonical_execution_binding.is_none() {
-            if let Some(work_item_id) = &binding_work_item_id {
-                // Earlier Audit ACKs trim roots to the old posture.
-                guard
-                    .prepare_owner_inputs(
-                        std::collections::BTreeSet::from([Key::new(
-                            Family::WorkExecution,
-                            work_item_id,
-                        )]),
-                        Default::default(),
-                    )
-                    .await?;
-            }
-        }
         // A payload hint reserves no historical Turn. Observe only occupancy;
         // loading its body here would turn an unrelated hint into replay proof.
         let hinted_turn_occupied = if assigned_source_turn.is_none()
@@ -5273,13 +5277,17 @@ impl RuntimeHandle {
             && terminal_source_turn.is_none()
         {
             match message.and_then(|message| normalized_turn_id(message.turn_id.as_deref())) {
-                Some(id) => self.inner.runtime_db.transaction(|tx| {
-                    crate::runtime_db::input_evidence_snapshot::optional_turn_present_tx(
-                        tx,
-                        &guard.input_evidence_scope(),
-                        &id,
-                    )
-                })?,
+                Some(id) => {
+                    let scope = guard.input_evidence_scope();
+                    self.inner.runtime_db.read_for_preparation_labelled(
+                        "turn.begin_interactive_hint_turn_present",
+                        |tx| {
+                            crate::runtime_db::input_evidence_snapshot::optional_turn_present_tx(
+                                tx, &scope, &id,
+                            )
+                        },
+                    )?
+                }
                 None => false,
             }
         } else {

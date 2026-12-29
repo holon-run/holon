@@ -330,6 +330,8 @@ pub struct RuntimeDb {
         std::sync::Arc<input_evidence_snapshot::InputPreparationFailureTracker>,
     #[cfg(test)]
     preview_before_return_checkpoint: std::sync::Arc<PreviewBeforeReturnCheckpoint>,
+    #[cfg(test)]
+    provider_before_send_checkpoint: std::sync::Arc<PreviewBeforeReturnCheckpoint>,
 }
 
 #[cfg(test)]
@@ -550,6 +552,8 @@ impl RuntimeDb {
             input_preparation_failures: std::sync::Arc::default(),
             #[cfg(test)]
             preview_before_return_checkpoint: std::sync::Arc::default(),
+            #[cfg(test)]
+            provider_before_send_checkpoint: std::sync::Arc::default(),
         })
     }
 
@@ -604,6 +608,8 @@ impl RuntimeDb {
             input_preparation_failures: std::sync::Arc::default(),
             #[cfg(test)]
             preview_before_return_checkpoint: std::sync::Arc::default(),
+            #[cfg(test)]
+            provider_before_send_checkpoint: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         let current_version: i64 = db.connection()?.query_row(
@@ -661,6 +667,8 @@ impl RuntimeDb {
             input_preparation_failures: std::sync::Arc::default(),
             #[cfg(test)]
             preview_before_return_checkpoint: std::sync::Arc::default(),
+            #[cfg(test)]
+            provider_before_send_checkpoint: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         let current_version = db.current_schema_version()?;
@@ -730,6 +738,8 @@ impl RuntimeDb {
             input_preparation_failures: std::sync::Arc::default(),
             #[cfg(test)]
             preview_before_return_checkpoint: std::sync::Arc::default(),
+            #[cfg(test)]
+            provider_before_send_checkpoint: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         db.writer.activate_sidecar_protection()?;
@@ -800,6 +810,8 @@ impl RuntimeDb {
             input_preparation_failures: std::sync::Arc::default(),
             #[cfg(test)]
             preview_before_return_checkpoint: std::sync::Arc::default(),
+            #[cfg(test)]
+            provider_before_send_checkpoint: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         db.writer.activate_sidecar_protection()?;
@@ -1056,6 +1068,29 @@ impl RuntimeDb {
         {
             self.preview_before_return_checkpoint.reached.notify_one();
             self.preview_before_return_checkpoint
+                .release
+                .notified()
+                .await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn provider_before_send_checkpoint_for_tests(
+        &self,
+    ) -> &std::sync::Arc<PreviewBeforeReturnCheckpoint> {
+        &self.provider_before_send_checkpoint
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn await_provider_before_send_checkpoint_for_tests(&self) {
+        use std::sync::atomic::Ordering;
+        if self
+            .provider_before_send_checkpoint
+            .armed
+            .swap(false, Ordering::SeqCst)
+        {
+            self.provider_before_send_checkpoint.reached.notify_one();
+            self.provider_before_send_checkpoint
                 .release
                 .notified()
                 .await;

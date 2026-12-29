@@ -2559,6 +2559,39 @@ impl RuntimeHandle {
                     break ProviderRoundDispatch::Completed(Err(error));
                 }
             }
+            #[cfg(test)]
+            self.inner
+                .runtime_db
+                .await_provider_before_send_checkpoint_for_tests()
+                .await;
+            if let Some(deletion_fence) = input.prompt.deletion_fence.as_ref() {
+                let verdict = deletion_fence.verify_before_return(&self.inner.runtime_db, true);
+                let invalidation_error: Option<anyhow::Error> = match verdict {
+                    Ok(crate::runtime_db::cached_scoped_evidence_reader::PreviewDeletionVerdict::Valid) => None,
+                    Ok(crate::runtime_db::cached_scoped_evidence_reader::PreviewDeletionVerdict::AgentDeletingOrRetired {
+                        status,
+                        deleting_in_progress,
+                    }) => Some(
+                        crate::runtime_db::cached_scoped_evidence_reader::PreviewAgentDeletingOrRetiredError {
+                            scope: deletion_fence.scope().clone(),
+                            status,
+                            deleting_in_progress,
+                        }
+                        .into(),
+                    ),
+                    Ok(crate::runtime_db::cached_scoped_evidence_reader::PreviewDeletionVerdict::TurnOrEvidenceDeletedConcurrently) => Some(
+                        crate::runtime_db::cached_scoped_evidence_reader::PromptInvalidatedBeforeProviderDispatchError {
+                            scope: deletion_fence.scope().clone(),
+                        }
+                        .into(),
+                    ),
+                    Err(error) => Some(error),
+                };
+                if let Some(error) = invalidation_error {
+                    let error = attach_carried_provider_attempts(retained_attempts.as_ref(), error);
+                    break ProviderRoundDispatch::Completed(Err(error));
+                }
+            }
             let result = self
                 .complete_turn_with_timing(provider.clone(), request.clone(), side_effect_boundary)
                 .await;
@@ -6875,7 +6908,8 @@ impl<'a> TurnExecution<'a> {
                         ProviderRoundDispatch::Completed(Err(error))
                             if super::super::provider_admission::is_continuation_input_changed(
                                 error,
-                            ) =>
+                            ) || error.is::<crate::runtime_db::cached_scoped_evidence_reader::PreviewAgentDeletingOrRetiredError>()
+                                || error.is::<crate::runtime_db::cached_scoped_evidence_reader::PromptInvalidatedBeforeProviderDispatchError>() =>
                         {
                             ProviderRequestOutcome::Aborted
                         }
@@ -7926,7 +7960,8 @@ impl<'a> TurnExecution<'a> {
                         ProviderRoundDispatch::Completed(Err(error))
                             if super::super::provider_admission::is_continuation_input_changed(
                                 error,
-                            ) =>
+                            ) || error.is::<crate::runtime_db::cached_scoped_evidence_reader::PreviewAgentDeletingOrRetiredError>()
+                                || error.is::<crate::runtime_db::cached_scoped_evidence_reader::PromptInvalidatedBeforeProviderDispatchError>() =>
                         {
                             ProviderRequestOutcome::Aborted
                         }

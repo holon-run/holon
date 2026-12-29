@@ -465,3 +465,27 @@ async fn final_tool_loan_refuses_foreign_ledger_changed_body_and_pruned_record()
     assert!(error.to_string().contains("unavailable"), "{error:#}");
     Ok(())
 }
+
+#[tokio::test]
+async fn capture_run_once_propagates_task_domain_current_sqlite_error_instead_of_retrying_as_race(
+) -> Result<()> {
+    let harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    let (_, session) = runtime.begin_task_birth_session().await?;
+    runtime.runtime_db().transaction(|tx| {
+        tx.execute_batch(
+            "ALTER TABLE task_domain_current RENAME TO task_domain_current_broken_for_test;",
+        )?;
+        Ok(())
+    })?;
+    let error = runtime
+        .capture_run_once(&session)
+        .err()
+        .context("missing task_domain_current table must surface SQLite error")?;
+    let rendered = format!("{error:#}");
+    assert!(
+        rendered.contains("no such table: task_domain_current"),
+        "expected underlying SQLite error instead of generic retry exhaustion, got: {rendered}"
+    );
+    Ok(())
+}
