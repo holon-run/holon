@@ -6,14 +6,14 @@ use super::*;
 use crate::runtime::force_delete_gate::LiveExecutionGateBlocked;
 use crate::runtime_db::force_delete::{
     build_execution_blockers, commit_force_delete_tx, evaluate_force_delete_target_tx,
-    validate_force_delete_reason, CommitForceDeleteOutcome, CommitForceDeleteParams,
-    ForceDeleteScopeToken, ForceDeleteTargetEvaluation,
+    preflight_force_delete_admission_tx, validate_force_delete_reason, CommitForceDeleteOutcome,
+    CommitForceDeleteParams, ForceDeletePreflightOutcome, ForceDeleteScopeToken,
+    ForceDeleteTargetEvaluation,
 };
 use crate::types::{
     AgentDeletionRecordView, ForceDeleteArchiveDisposition, ForceDeleteDescendantScope,
     ForceDeleteExternalResourceSummary, ForceDeletePendingWorkSummary, ForceDeletePreview,
 };
-use rusqlite::OptionalExtension;
 
 #[derive(Debug, Clone)]
 pub struct ForceDeleteSubmitOptions {
@@ -248,6 +248,9 @@ impl RuntimeHost {
                     target_live.as_ref(),
                 ));
                 for desc in &mut affected_descendants {
+                    if desc.preserve_existing_in_flight_job.is_some() {
+                        continue;
+                    }
                     let desc_live = match self
                         .loaded_runtime_for_force_delete(&desc.identity.agent_id)
                         .await
@@ -440,7 +443,7 @@ impl RuntimeHost {
         // Pre-discover candidate agent IDs so we lock bootstrap & mutation scopes
         // in deterministic sorted order.
         let default_agent_id = self.config().default_agent_id.clone();
-        let mut scope_ids: Vec<(String, u64)> = self
+        let scope_ids: Vec<(String, u64)> = self
             .runtime_db()
             .with_read(|connection| {
                 let tx = connection.unchecked_transaction()?;
@@ -463,8 +466,8 @@ impl RuntimeHost {
                         scopes.push((desc.identity.agent_id, desc.identity.incarnation));
                     }
                 }
-                scopes.sort_by(|a, b| a.0.cmp(&b.0));
-                scopes.dedup_by(|a, b| a.0 == b.0);
+                scopes.sort();
+                scopes.dedup();
                 Ok(scopes)
             })
             .map_err(PublicAgentError::Runtime)?;
@@ -478,8 +481,10 @@ impl RuntimeHost {
 
         // Re-check if any cascaded descendant appeared or reincarnated before locking;
         // if so, reject cleanly and require re-preview so locks always cover 100% of scope.
+        // Non-`Evaluated` rejections fall through to the under-lock preflight so their
+        // exact conflict/eligibility error code is returned without aborting any run.
         if options.cascade_supervised_children {
-            let latest_scopes: Vec<(String, u64)> = self
+            let latest_scopes: Option<Vec<(String, u64)>> = self
                 .runtime_db()
                 .with_read(|connection| {
                     let tx = connection.unchecked_transaction()?;
@@ -492,68 +497,168 @@ impl RuntimeHost {
                         options.archive,
                         Utc::now(),
                     )?;
-                    let mut scopes = vec![(agent_id.to_owned(), options.expected_incarnation)];
-                    if let ForceDeleteTargetEvaluation::Evaluated {
+                    let ForceDeleteTargetEvaluation::Evaluated {
                         affected_descendants,
                         ..
                     } = eval
-                    {
-                        for desc in affected_descendants {
-                            scopes.push((desc.identity.agent_id, desc.identity.incarnation));
-                        }
+                    else {
+                        return Ok(None);
+                    };
+                    let mut scopes = vec![(agent_id.to_owned(), options.expected_incarnation)];
+                    for desc in affected_descendants {
+                        scopes.push((desc.identity.agent_id, desc.identity.incarnation));
                     }
                     scopes.sort();
                     scopes.dedup();
-                    Ok(scopes)
+                    Ok(Some(scopes))
                 })
                 .map_err(PublicAgentError::Runtime)?;
-            let mut locked_scopes = scope_ids.clone();
-            locked_scopes.sort();
-            locked_scopes.dedup();
-            if latest_scopes != locked_scopes {
+            if let Some(latest_scopes) = latest_scopes {
+                if latest_scopes != scope_ids {
+                    return Err(forbidden(
+                        "force_delete_scope_changed: supervised descendant set or incarnation changed before admission lock completed; re-run --force --dry-run and confirm again".into(),
+                    ));
+                }
+            }
+        }
+
+        // Under-lock preflight BEFORE waiting on `MutationOwner` reservations or
+        // aborting any live run: verify target existence/eligibility, existing-job
+        // conflicts, cascade requirements, and `confirmation_token` scope so
+        // rejected requests never block on or stop active turns.
+        let preflight = self
+            .runtime_db()
+            .with_read(|connection| {
+                let tx = connection.unchecked_transaction()?;
+                preflight_force_delete_admission_tx(
+                    &tx,
+                    agent_id,
+                    &default_agent_id,
+                    options.expected_incarnation,
+                    options.cascade_supervised_children,
+                    options.archive,
+                    parsed_token.as_ref(),
+                    Utc::now(),
+                )
+            })
+            .map_err(PublicAgentError::Runtime)?;
+
+        let mut confirmed_facts = match preflight {
+            ForceDeletePreflightOutcome::ExistingMatchingJob { identity, job } => {
+                return Ok((identity, job, false));
+            }
+            ForceDeletePreflightOutcome::Rejected {
+                code,
+                not_found,
+                message,
+                next_steps,
+            } => {
+                if not_found {
+                    return Err(PublicAgentError::NotFound {
+                        agent_id: agent_id.to_owned(),
+                    });
+                }
+                let suffix = if next_steps.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | next steps: {}", next_steps.join("; "))
+                };
+                return Err(forbidden(format!("{code}: {message}{suffix}")));
+            }
+            ForceDeletePreflightOutcome::Confirmed {
+                target,
+                affected_descendants,
+            } => {
+                let mut all = Vec::with_capacity(1 + affected_descendants.len());
+                all.push(target);
+                for desc in affected_descendants {
+                    if desc.preserve_existing_in_flight_job.is_none() {
+                        all.push(desc);
+                    }
+                }
+                all.sort_by(|a, b| a.identity.agent_id.cmp(&b.identity.agent_id));
+                all
+            }
+        };
+
+        for facts_entry in &confirmed_facts {
+            if scope_ids
+                .binary_search(&(
+                    facts_entry.identity.agent_id.clone(),
+                    facts_entry.identity.incarnation,
+                ))
+                .is_err()
+            {
                 return Err(forbidden(
                     "force_delete_scope_changed: supervised descendant set or incarnation changed before admission lock completed; re-run --force --dry-run and confirm again".into(),
                 ));
             }
         }
 
-        // Only reserve mutation scopes for identities that currently exist at
-        // the expected incarnation; missing/stale targets fail cleanly in commit.
-        let existing_scopes: Vec<(String, u64)> = self
-            .runtime_db()
-            .with_read(|connection| {
-                let mut valid = Vec::new();
-                for (id, inc) in &scope_ids {
-                    let found: Option<u64> = connection
-                        .query_row(
-                            "SELECT COALESCE(json_extract(payload_json, '$.incarnation'), 1)
-                             FROM agent_identities WHERE agent_id = ?1",
-                            [id],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if found == Some(*inc) {
-                        valid.push((id.clone(), *inc));
+        // Pre-check non-abortable live execution blockers across the confirmed
+        // scope before sending `StopAfterAbort` to any loaded runtime.
+        let mut pre_abort_runtimes = Vec::new();
+        let mut pre_abort_blockers = Vec::new();
+        for facts_entry in &mut confirmed_facts {
+            let id = facts_entry.identity.agent_id.clone();
+            if let Some(runtime) = self.loaded_runtime_for_force_delete(&id).await {
+                if let Some(live) = runtime
+                    .peek_force_delete_live_execution(&mut facts_entry.execution)
+                    .await
+                {
+                    let non_abortable = !live.live_task_ids.is_empty()
+                        || live.exiting_or_in_flight == Some("runtime_exiting")
+                        || (matches!(
+                            live.exiting_or_in_flight,
+                            Some("resource_refresh_exit_pending" | "in_flight_admission")
+                        ) && live.run_id.is_none());
+                    if non_abortable {
+                        pre_abort_blockers.extend(build_execution_blockers(
+                            &facts_entry.execution,
+                            Some(&live),
+                        ));
                     }
                 }
-                Ok(valid)
-            })
-            .map_err(PublicAgentError::Runtime)?;
-        scope_ids = existing_scopes;
+                pre_abort_runtimes.push(runtime);
+            }
+        }
+        if !pre_abort_blockers.is_empty() {
+            let details = pre_abort_blockers
+                .iter()
+                .map(|b| format!("{} [steps: {}]", b.message, b.recovery_steps.join(" -> ")))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(forbidden(format!(
+                "force_delete_active_execution: {details}"
+            )));
+        }
 
-        let mut reservations = if scope_ids.is_empty() {
+        // Only abort active LLM runs on the validated, token-confirmed scope.
+        // Aborting releases each active turn's `MutationOwner` so the subsequent
+        // reservation acquisition cannot deadlock on an active provider call.
+        for runtime in &pre_abort_runtimes {
+            runtime.abort_live_run_for_force_delete().await;
+        }
+
+        let mut mutation_scope_ids: Vec<(String, u64)> = confirmed_facts
+            .iter()
+            .map(|f| (f.identity.agent_id.clone(), f.identity.incarnation))
+            .collect();
+        mutation_scope_ids.sort();
+        mutation_scope_ids.dedup();
+
+        let mut reservations = if mutation_scope_ids.is_empty() {
             Vec::new()
         } else {
-            self.reserve_mutation_scopes(&scope_ids)
+            self.reserve_mutation_scopes(&mutation_scope_ids)
                 .await
                 .map_err(PublicAgentError::Runtime)?
         };
         let _home_guard = self.inner.agent_home_cleanup_lock.lock().await;
 
         let mut loaded_runtimes = Vec::new();
-        for (id, _) in &scope_ids {
+        for (id, _) in &mutation_scope_ids {
             if let Some(runtime) = self.loaded_runtime_for_force_delete(id).await {
-                runtime.abort_live_run_for_force_delete().await;
                 loaded_runtimes.push((id.clone(), runtime));
             }
         }
@@ -597,7 +702,27 @@ impl RuntimeHost {
                             created,
                             fenced_identities,
                             ..
-                        } => Ok((target_identity, target_job, created, fenced_identities)),
+                        } => {
+                            if created
+                                && fenced_identities.iter().any(|identity| {
+                                    mutation_scope_ids
+                                        .binary_search(&(
+                                            identity.agent_id.clone(),
+                                            identity.incarnation,
+                                        ))
+                                        .is_err()
+                                })
+                            {
+                                return Err(anyhow::Error::new(ForceDeleteRejection {
+                                    code: "force_delete_scope_changed",
+                                    not_found: false,
+                                    message: "supervised descendant set or incarnation changed before commit; re-run --force --dry-run and confirm again".into(),
+                                    next_steps: Vec::new(),
+                                    execution_blockers: Vec::new(),
+                                }));
+                            }
+                            Ok((target_identity, target_job, created, fenced_identities))
+                        }
                         CommitForceDeleteOutcome::Rejected {
                             code,
                             not_found,

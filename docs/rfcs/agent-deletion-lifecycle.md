@@ -1245,13 +1245,18 @@ control-plane escape hatches enforce convergent post-admission semantics:
    private history tables are provably empty.
 3. **Full-state `--force` takeover & `agents_quarantine` reincarnation safety**:
    `holon agent delete <id> --force` accepts any non-default target even when
-   `canonical_relations` are missing/unresolved, aborts live turns before
-   admission, reconciles unloaded `unknown_execution` running projections, and
-   takes over stopped/stuck deletion jobs (`NeedsAttention`, `Quarantined`,
+   `canonical_relations` are missing/unresolved, validates target eligibility,
+   cascade requirements, existing-job policy conflicts, confirmation-token
+   scope, and non-abortable live blockers under admission locks before aborting
+   live turns on the confirmed scope (never aborting runs on rejected requests),
+   reconciles unloaded `unknown_execution` running projections, and takes over
+   stopped/stuck deletion jobs (`NeedsAttention`, `Quarantined`,
    `RetryableFailed`, or missing-job `Deleting`/`Deleted`) in place on the
    original `deletion_id` (recording `"force_delete_takeover"`, while keeping
-   mutual exclusion for actively running non-force jobs and archive-enabled
-   quarantined `Archive` retries). On `--force` jobs, `#5574` conflicting
+   mutual exclusion for in-flight jobs with a different policy, preserving
+   matching in-flight cascaded force-delete jobs untouched, and rejecting
+   bypasses of stopped archive-enabled `Archive` jobs or `--no-archive` strips
+   on existing archive-enabled jobs). On `--force` jobs, `#5574` conflicting
    `execution_root_entries` rows are isolated automatically as
    `registration_conflict_retained` in `deletion_resources`, shared blocking
    records (`content_reports`, `work_item_delegations`) are detached with host

@@ -2497,3 +2497,489 @@ async fn force_delete_takes_over_stuck_index_job_and_quarantines_linked_checkout
 
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn force_delete_rejections_preserve_live_runs_and_confirmed_scope_aborts_cleanly() {
+    struct GatedTurnProvider {
+        entered: std::sync::Mutex<std::collections::BTreeSet<String>>,
+        entered_notify: Notify,
+        release: tokio::sync::watch::Receiver<bool>,
+    }
+
+    #[async_trait]
+    impl AgentProvider for GatedTurnProvider {
+        async fn complete_turn(
+            &self,
+            request: ProviderTurnRequest,
+        ) -> Result<ProviderTurnResponse> {
+            let agent_id = request
+                .prompt_frame
+                .cache
+                .as_ref()
+                .unwrap()
+                .agent_id
+                .clone();
+            self.entered.lock().unwrap().insert(agent_id);
+            self.entered_notify.notify_waiters();
+            let mut rx = self.release.clone();
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            StubProvider::new("turn completed undisturbed")
+                .complete_turn(request)
+                .await
+        }
+    }
+
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let provider = Arc::new(GatedTurnProvider {
+        entered: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+        entered_notify: Notify::new(),
+        release: release_rx,
+    });
+    let (_home, host) = test_host_with_provider(provider.clone());
+
+    let parent = retained_cleanup_fixture(&host, "live-abort-gate-parent");
+    let child_1 = seed_supervised_child(&host, &parent.agent_id, "live-abort-gate-child-1");
+
+    // Mint a confirmation token before child_2 exists.
+    let stale_preview = host
+        .preview_force_delete_agent(&parent.agent_id, Some(parent.incarnation), true, false)
+        .await
+        .unwrap();
+    assert!(stale_preview.eligible, "{stale_preview:?}");
+    let stale_token = stale_preview
+        .confirmation_token
+        .clone()
+        .expect("preview token");
+
+    // Add a new supervised child after preview so `stale_token` is out-of-scope.
+    let child_2 = seed_supervised_child(&host, &parent.agent_id, "live-abort-gate-child-2");
+
+    let parent_rt = host.get_operator_agent(&parent.agent_id).await.unwrap();
+    parent_rt.wait_for_bootstrap().await.unwrap();
+    let child_2_rt = host.get_operator_agent(&child_2.agent_id).await.unwrap();
+    child_2_rt.wait_for_bootstrap().await.unwrap();
+
+    for (id, rt) in [
+        (&parent.agent_id, &parent_rt),
+        (&child_2.agent_id, &child_2_rt),
+    ] {
+        rt.enqueue(MessageEnvelope::new(
+            id,
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "keep running unless force delete is admitted".into(),
+            },
+        ))
+        .await
+        .unwrap();
+    }
+
+    // Wait until BOTH parent and child_2 are actively executing inside complete_turn.
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let notified = provider.entered_notify.notified();
+            {
+                let entered = provider.entered.lock().unwrap();
+                if entered.contains(&parent.agent_id) && entered.contains(&child_2.agent_id) {
+                    break;
+                }
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("both parent and child_2 turns must enter complete_turn");
+
+    // 1. Omitting `--cascade-supervised-children` rejects with `force_delete_blocked_descendants`
+    //    WITHOUT aborting parent's active run.
+    let mut no_cascade_opts = force_opts(parent.incarnation, "missing cascade", false, None);
+    no_cascade_opts.archive = false;
+    let err_no_cascade = host
+        .begin_force_delete_agent(&parent.agent_id, no_cascade_opts)
+        .await
+        .expect_err("must reject missing cascade");
+    assert!(
+        err_no_cascade
+            .to_string()
+            .contains("force_delete_blocked_descendants"),
+        "{err_no_cascade}"
+    );
+
+    // 2. Submitting `--cascade-supervised-children` with `stale_token` rejects with
+    //    `force_delete_scope_changed` WITHOUT aborting parent or newly added child_2!
+    let mut stale_token_opts =
+        force_opts(parent.incarnation, "stale token", true, Some(stale_token));
+    stale_token_opts.archive = false;
+    let err_stale_token = host
+        .begin_force_delete_agent(&parent.agent_id, stale_token_opts)
+        .await
+        .expect_err("must reject stale confirmation token");
+    assert!(
+        err_stale_token
+            .to_string()
+            .contains("force_delete_scope_changed"),
+        "{err_stale_token}"
+    );
+
+    // 3. Stale incarnation also rejects before any abort.
+    let mut bad_inc_opts = force_opts(parent.incarnation + 1, "bad incarnation", true, None);
+    bad_inc_opts.archive = false;
+    let err_bad_inc = host
+        .begin_force_delete_agent(&parent.agent_id, bad_inc_opts)
+        .await
+        .expect_err("must reject stale incarnation");
+    assert!(
+        err_bad_inc
+            .to_string()
+            .contains("force_delete_stale_incarnation"),
+        "{err_bad_inc}"
+    );
+
+    // Release the provider gate: both parent and child_2 must finish their original
+    // live turns uninterrupted and publish their Briefs!
+    release_tx.send(true).unwrap();
+    wait_for_brief_count(&parent_rt, 1).await;
+    wait_for_brief_count(&child_2_rt, 1).await;
+    assert_eq!(
+        host.agent_identity_record(&parent.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Active
+    );
+    assert_eq!(
+        host.agent_identity_record(&child_2.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Active
+    );
+
+    // 4. Now hold the gate closed again, start a second live turn on parent & child_2,
+    //    preview the full current scope, and confirm that an admitted force delete
+    //    aborts the confirmed live runs and converges all 3 identities to Deleted.
+    release_tx.send(false).unwrap();
+    provider.entered.lock().unwrap().clear();
+    for (id, rt) in [
+        (&parent.agent_id, &parent_rt),
+        (&child_2.agent_id, &child_2_rt),
+    ] {
+        rt.enqueue(MessageEnvelope::new(
+            id,
+            MessageKind::OperatorPrompt,
+            MessageOrigin::Operator {
+                actor_id: None,
+                actor_display_name: None,
+            },
+            AuthorityClass::OperatorInstruction,
+            Priority::Normal,
+            MessageBody::Text {
+                text: "second live turn to be aborted on confirmed force delete".into(),
+            },
+        ))
+        .await
+        .unwrap();
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let notified = provider.entered_notify.notified();
+            {
+                let entered = provider.entered.lock().unwrap();
+                if entered.contains(&parent.agent_id) && entered.contains(&child_2.agent_id) {
+                    break;
+                }
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("second live turns must enter complete_turn");
+
+    let fresh_preview = host
+        .preview_force_delete_agent(&parent.agent_id, Some(parent.incarnation), true, false)
+        .await
+        .unwrap();
+    assert!(fresh_preview.eligible, "{fresh_preview:?}");
+    let mut valid_opts = force_opts(
+        parent.incarnation,
+        "confirmed cascade abort",
+        true,
+        fresh_preview.confirmation_token,
+    );
+    valid_opts.archive = false;
+    let (_, parent_job, created) = host
+        .begin_force_delete_agent(&parent.agent_id, valid_opts)
+        .await
+        .unwrap();
+    assert!(created);
+
+    for desc_id in [&child_1.agent_id, &child_2.agent_id] {
+        let cjob = host
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(desc_id)
+            .unwrap()
+            .unwrap();
+        host.execute_deletion_job(cjob).await.unwrap();
+    }
+    host.execute_deletion_job(parent_job).await.unwrap();
+    for id in [&parent.agent_id, &child_1.agent_id, &child_2.agent_id] {
+        assert_eq!(
+            host.agent_identity_record(id).unwrap().unwrap().status,
+            AgentRegistryStatus::Deleted
+        );
+    }
+
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn force_delete_cascade_protects_descendant_in_flight_policy_and_archive_quarantine() {
+    let (_home, host) = test_host();
+
+    // Part 1: Child has an in-flight (`Running`) archive-enabled force-delete job.
+    // - Conflicting parent `--force --cascade-supervised-children --no-archive`
+    //   must reject with `force_delete_existing_job_conflict` leaving child's
+    //   Running status, archive_path, and audit completely unchanged.
+    // - Matching parent `--force --cascade-supervised-children` (archive=true)
+    //   must succeed on parent while preserving child's Running job, archive_path,
+    //   and original audit untouched (never resetting Running -> Pending).
+    let parent = retained_cleanup_fixture(&host, "cascade-inflight-parent");
+    let child = seed_supervised_child(&host, &parent.agent_id, "cascade-inflight-child");
+
+    let (_, mut child_job, _) = host
+        .begin_force_delete_agent(
+            &child.agent_id,
+            force_opts(
+                child.incarnation,
+                "child original archive force delete",
+                false,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(child_job.archive_path.is_some());
+    child_job.status = AgentDeletionStatus::Running;
+    child_job.phase = AgentDeletionPhase::Workspace;
+    host.runtime_db()
+        .agent_deletions()
+        .update(&child_job)
+        .unwrap();
+    let child_job_before = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(&child.agent_id)
+        .unwrap()
+        .unwrap();
+    let child_record_before = host
+        .operator_agent_deletion_record(&child_job.deletion_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(child_job_before.status, AgentDeletionStatus::Running);
+
+    let conflict_preview = host
+        .preview_force_delete_agent(&parent.agent_id, Some(parent.incarnation), true, false)
+        .await
+        .unwrap();
+    assert!(!conflict_preview.eligible, "{conflict_preview:?}");
+    assert_eq!(
+        conflict_preview.reason_code,
+        "force_delete_existing_job_conflict"
+    );
+
+    let mut conflict_opts = force_opts(
+        parent.incarnation,
+        "parent no-archive against child archive Running job",
+        true,
+        None,
+    );
+    conflict_opts.archive = false;
+    let conflict_err = host
+        .begin_force_delete_agent(&parent.agent_id, conflict_opts)
+        .await
+        .expect_err("must reject conflicting --no-archive cascade against Running archive child");
+    assert!(
+        conflict_err
+            .to_string()
+            .contains("force_delete_existing_job_conflict"),
+        "{conflict_err}"
+    );
+    assert_eq!(
+        host.agent_identity_record(&parent.agent_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        AgentRegistryStatus::Active
+    );
+    let child_job_after_reject = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(&child.agent_id)
+        .unwrap()
+        .unwrap();
+    let child_record_after_reject = host
+        .operator_agent_deletion_record(&child_job.deletion_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(child_job_after_reject.status, AgentDeletionStatus::Running);
+    assert_eq!(
+        child_job_after_reject.archive_path,
+        child_job_before.archive_path
+    );
+    assert_eq!(
+        child_job_after_reject.updated_at,
+        child_job_before.updated_at
+    );
+    assert_eq!(
+        child_record_after_reject.force_delete_audit,
+        child_record_before.force_delete_audit
+    );
+    assert_eq!(
+        child_record_after_reject.recovery_decisions,
+        child_record_before.recovery_decisions
+    );
+
+    // Matching policy (archive = true) preserves child's Running job, archive_path, and audit!
+    let matching_preview = host
+        .preview_force_delete_agent(&parent.agent_id, Some(parent.incarnation), true, true)
+        .await
+        .unwrap();
+    assert!(matching_preview.eligible, "{matching_preview:?}");
+    let (_, parent_job, parent_created) = host
+        .begin_force_delete_agent(
+            &parent.agent_id,
+            force_opts(
+                parent.incarnation,
+                "parent matching archive cascade",
+                true,
+                matching_preview.confirmation_token,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(parent_created);
+    assert_eq!(parent_job.status, AgentDeletionStatus::Pending);
+
+    let child_job_after_match = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(&child.agent_id)
+        .unwrap()
+        .unwrap();
+    let child_record_after_match = host
+        .operator_agent_deletion_record(&child_job.deletion_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        child_job_after_match.deletion_id,
+        child_job_before.deletion_id
+    );
+    assert_eq!(
+        child_job_after_match.status,
+        AgentDeletionStatus::Running,
+        "matching in-flight child job must not be reset to Pending"
+    );
+    assert_eq!(
+        child_job_after_match.archive_path,
+        child_job_before.archive_path
+    );
+    assert_eq!(
+        child_record_after_match.force_delete_audit,
+        child_record_before.force_delete_audit
+    );
+    assert!(child_record_after_match.recovery_decisions.is_empty());
+
+    // Part 2: Child parked in `Quarantined / Archive` must reject parent cascade
+    // bypass under BOTH archive=true AND archive=false (`--no-archive`), keeping
+    // child's Quarantined status, archive_path, and audit unchanged.
+    let parent_q = retained_cleanup_fixture(&host, "cascade-q-archive-parent");
+    let child_q = seed_supervised_child(&host, &parent_q.agent_id, "cascade-q-archive-child");
+    let (_, mut q_job, _) = host
+        .begin_force_delete_agent(
+            &child_q.agent_id,
+            force_opts(child_q.incarnation, "child archive quarantine", false, None),
+        )
+        .await
+        .unwrap();
+    let q_archive_path = q_job.archive_path.clone().expect("archive path");
+    q_job.attempts = DELETION_MAX_ATTEMPTS - 1;
+    host.runtime_db().agent_deletions().update(&q_job).unwrap();
+    fs::create_dir_all(q_archive_path.parent().unwrap()).unwrap();
+    fs::write(&q_archive_path, b"corrupt-partial-archive").unwrap();
+    assert!(host.execute_deletion_job(q_job.clone()).await.is_err());
+
+    let q_before = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(&child_q.agent_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_before.status, AgentDeletionStatus::Quarantined);
+    assert_eq!(q_before.phase, AgentDeletionPhase::Archive);
+    let q_record_before = host
+        .operator_agent_deletion_record(&q_before.deletion_id)
+        .unwrap()
+        .unwrap();
+
+    for archive_flag in [true, false] {
+        let p = host
+            .preview_force_delete_agent(
+                &parent_q.agent_id,
+                Some(parent_q.incarnation),
+                true,
+                archive_flag,
+            )
+            .await
+            .unwrap();
+        assert!(!p.eligible, "archive={archive_flag}: {p:?}");
+        assert_eq!(p.reason_code, "force_delete_existing_job_conflict");
+
+        let mut opts = force_opts(
+            parent_q.incarnation,
+            "attempt cascade bypass of child Archive quarantine",
+            true,
+            None,
+        );
+        opts.archive = archive_flag;
+        let err = host
+            .begin_force_delete_agent(&parent_q.agent_id, opts)
+            .await
+            .expect_err("must reject cascade bypass of child Archive quarantine");
+        assert!(
+            err.to_string()
+                .contains("force_delete_existing_job_conflict"),
+            "archive={archive_flag}: {err}"
+        );
+    }
+
+    let q_after = host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(&child_q.agent_id)
+        .unwrap()
+        .unwrap();
+    let q_record_after = host
+        .operator_agent_deletion_record(&q_before.deletion_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_after.status, AgentDeletionStatus::Quarantined);
+    assert_eq!(q_after.phase, AgentDeletionPhase::Archive);
+    assert_eq!(q_after.archive_path, q_before.archive_path);
+    assert_eq!(
+        q_record_after.force_delete_audit,
+        q_record_before.force_delete_audit
+    );
+
+    host.shutdown().await.unwrap();
+}

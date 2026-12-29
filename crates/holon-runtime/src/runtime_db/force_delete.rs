@@ -171,6 +171,7 @@ impl DurableExecutionFacts {
 pub(crate) struct AgentForceDeleteFacts {
     pub(crate) identity: AgentIdentityRecord,
     pub(crate) existing_stopped_job: Option<AgentDeletionJob>,
+    pub(crate) preserve_existing_in_flight_job: Option<AgentDeletionJob>,
     pub(crate) original_sleeping_until: Option<DateTime<Utc>>,
     pub(crate) pending_work: ForceDeletePendingWorkSummary,
     pub(crate) execution: DurableExecutionFacts,
@@ -494,6 +495,7 @@ fn collect_agent_facts_tx(
     Ok(AgentForceDeleteFacts {
         identity,
         existing_stopped_job: None,
+        preserve_existing_in_flight_job: None,
         original_sleeping_until,
         pending_work: ForceDeletePendingWorkSummary {
             sleeping_until: original_sleeping_until,
@@ -548,6 +550,112 @@ fn existing_job_recovery_steps(
     steps
 }
 
+enum ExistingForceJobDisposition {
+    AlreadyDeletedClean,
+    MatchingInFlight(AgentDeletionJob),
+    Conflict {
+        job: AgentDeletionJob,
+        message: String,
+        next_steps: Vec<String>,
+    },
+    Takeover(AgentDeletionJob),
+    StartFresh,
+}
+
+fn classify_existing_job_for_force_tx(
+    tx: &Transaction<'_>,
+    identity: &AgentIdentityRecord,
+    job: AgentDeletionJob,
+    cascade_matches_policy: bool,
+    archive_enabled: bool,
+    descendant_context: bool,
+) -> Result<ExistingForceJobDisposition> {
+    let agent_id = identity.agent_id.as_str();
+    let subject = if descendant_context {
+        format!("cascaded descendant {agent_id}")
+    } else {
+        format!("agent {agent_id}")
+    };
+    if identity.status == AgentRegistryStatus::Deleted
+        && job.status == AgentDeletionStatus::Completed
+        && super::agent_deletion_cleanup::assert_private_history_cleared_tx(tx, agent_id).is_ok()
+    {
+        return Ok(ExistingForceJobDisposition::AlreadyDeletedClean);
+    }
+
+    let same_force_policy = job.force_delete_audit.is_some()
+        && job.mode == AgentDeletionMode::Delete
+        && cascade_matches_policy
+        && job.archive_path.is_some() == archive_enabled;
+    let in_flight = matches!(
+        job.status,
+        AgentDeletionStatus::Pending | AgentDeletionStatus::Running
+    );
+    if same_force_policy && in_flight {
+        return Ok(ExistingForceJobDisposition::MatchingInFlight(job));
+    }
+    if in_flight {
+        let next_steps = existing_job_recovery_steps(agent_id, identity, &job);
+        let message = format!(
+            "force_delete_existing_job_conflict: {} already has in-flight deletion job {} with a different policy (mode={:?}, status={:?}, phase={:?}, cascade={}, archive={}, force={}); existing jobs are not upgraded while running",
+            subject,
+            job.deletion_id,
+            job.mode,
+            job.status,
+            job.phase,
+            job.cascade_supervised_children,
+            job.archive_path.is_some(),
+            job.force_delete_audit.is_some()
+        );
+        return Ok(ExistingForceJobDisposition::Conflict {
+            job,
+            message,
+            next_steps,
+        });
+    }
+
+    let protected_archive_stop = matches!(
+        job.status,
+        AgentDeletionStatus::Quarantined | AgentDeletionStatus::NeedsAttention
+    ) && job.phase == AgentDeletionPhase::Archive
+        && job.archive_path.is_some();
+    if protected_archive_stop {
+        let next_steps = existing_job_recovery_steps(agent_id, identity, &job);
+        let message = format!(
+            "force_delete_existing_job_conflict: {} already has stopped archive job {} (status={:?}, phase=Archive); retry archive via `--resolve retry-archive` or cancel via `--resolve abandon` first",
+            subject, job.deletion_id, job.status
+        );
+        return Ok(ExistingForceJobDisposition::Conflict {
+            job,
+            message,
+            next_steps,
+        });
+    }
+
+    if job.archive_path.is_some() && !archive_enabled {
+        let next_steps = existing_job_recovery_steps(agent_id, identity, &job);
+        let message = format!(
+            "force_delete_existing_job_conflict: {} already has archive-enabled deletion job {} (status={:?}, phase={:?}); `--no-archive` cannot strip archival from an existing job",
+            subject, job.deletion_id, job.status, job.phase
+        );
+        return Ok(ExistingForceJobDisposition::Conflict {
+            job,
+            message,
+            next_steps,
+        });
+    }
+
+    if !matches!(
+        job.status,
+        AgentDeletionStatus::Completed | AgentDeletionStatus::Abandoned
+    ) || identity.status != AgentRegistryStatus::Active
+    {
+        return Ok(ExistingForceJobDisposition::Takeover(job));
+    }
+
+    Ok(ExistingForceJobDisposition::StartFresh)
+}
+
 pub(crate) fn evaluate_force_delete_target_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
@@ -595,84 +703,56 @@ pub(crate) fn evaluate_force_delete_target_tx(
     }
 
     // Existing non-active identity or existing deletion job:
-    // - Actively running non-force jobs (`Pending | Running` without force_delete_audit)
-    //   keep mutual exclusion so concurrent ordinary/force admissions never race.
+    // - Actively running jobs with a different policy (`Pending | Running`) keep
+    //   mutual exclusion so concurrent ordinary/force admissions never race or
+    //   overwrite an in-flight force-delete policy/audit.
     // - Already-completed, provably cleared Deleted tombstones are not applicable.
-    // - Quarantined force-delete Archive stops keep archive protection unless the
-    //   operator waives archival (`archive_enabled = false`) or uses `retry-archive`.
+    // - Stopped archive-enabled `Archive` jobs and `--no-archive` against any
+    //   archive-enabled job reject bypass so admitted archival is never stripped.
     // - All other stopped/stuck jobs (`NeedsAttention`, `Quarantined`, `RetryableFailed`)
     //   or orphaned `Deleting`/`Deleted` identities are taken over in-place by `--force`.
     let mut takeover_target_job: Option<AgentDeletionJob> = None;
     if identity.status != AgentRegistryStatus::Active || existing_job.is_some() {
         if let Some(job) = existing_job {
-            if identity.status == AgentRegistryStatus::Deleted
-                && job.status == AgentDeletionStatus::Completed
-                && super::agent_deletion_cleanup::assert_private_history_cleared_tx(tx, agent_id)
-                    .is_ok()
-            {
-                return Ok(ForceDeleteTargetEvaluation::NotApplicable {
-                    identity: Some(identity),
-                    reason_code: "force_delete_identity_not_active",
-                    message: format!("agent {agent_id} is already deleted and verified clean"),
-                    next_steps: vec![format!("inspect `holon agent status {agent_id}`")],
-                });
-            }
-            let same_force_policy = job.force_delete_audit.is_some()
-                && job.mode == AgentDeletionMode::Delete
-                && job.cascade_supervised_children == cascade_supervised_children
-                && job.archive_path.is_some() == archive_enabled;
-            let in_flight = matches!(
-                job.status,
-                AgentDeletionStatus::Pending | AgentDeletionStatus::Running
-            );
-            if same_force_policy && in_flight {
-                return Ok(ForceDeleteTargetEvaluation::ExistingMatchingForceJob { identity, job });
-            }
-            if in_flight {
-                let next_steps = existing_job_recovery_steps(agent_id, &identity, &job);
-                let message = format!(
-                    "force_delete_existing_job_conflict: agent {} already has in-flight deletion job {} with a different policy (mode={:?}, cascade={}, archive={}, force={}); existing jobs are not upgraded while running",
-                    agent_id,
-                    job.deletion_id,
-                    job.mode,
-                    job.cascade_supervised_children,
-                    job.archive_path.is_some(),
-                    job.force_delete_audit.is_some()
-                );
-                return Ok(ForceDeleteTargetEvaluation::ExistingConflictingJob {
-                    identity,
+            let cascade_matches = job.cascade_supervised_children == cascade_supervised_children;
+            match classify_existing_job_for_force_tx(
+                tx,
+                &identity,
+                job,
+                cascade_matches,
+                archive_enabled,
+                false,
+            )? {
+                ExistingForceJobDisposition::AlreadyDeletedClean => {
+                    return Ok(ForceDeleteTargetEvaluation::NotApplicable {
+                        identity: Some(identity),
+                        reason_code: "force_delete_identity_not_active",
+                        message: format!("agent {agent_id} is already deleted and verified clean"),
+                        next_steps: vec![format!("inspect `holon agent status {agent_id}`")],
+                    });
+                }
+                ExistingForceJobDisposition::MatchingInFlight(job) => {
+                    return Ok(ForceDeleteTargetEvaluation::ExistingMatchingForceJob {
+                        identity,
+                        job,
+                    });
+                }
+                ExistingForceJobDisposition::Conflict {
                     job,
                     message,
                     next_steps,
-                });
-            }
-            let protected_archive_quarantine = job.force_delete_audit.is_some()
-                && job.status == AgentDeletionStatus::Quarantined
-                && job.phase == AgentDeletionPhase::Archive
-                && job.archive_path.is_some()
-                && archive_enabled;
-            if protected_archive_quarantine {
-                let mut next_steps = existing_job_recovery_steps(agent_id, &identity, &job);
-                next_steps.push(format!(
-                    "or waive archival explicitly with: holon agent delete {agent_id} --force --no-archive --reason \"<reason>\""
-                ));
-                let message = format!(
-                    "force_delete_existing_job_conflict: agent {} already has quarantined archive job {} (phase=Archive); retry archive or pass --no-archive to waive archival",
-                    agent_id, job.deletion_id
-                );
-                return Ok(ForceDeleteTargetEvaluation::ExistingConflictingJob {
-                    identity,
-                    job,
-                    message,
-                    next_steps,
-                });
-            }
-            if !matches!(
-                job.status,
-                AgentDeletionStatus::Completed | AgentDeletionStatus::Abandoned
-            ) || identity.status != AgentRegistryStatus::Active
-            {
-                takeover_target_job = Some(job);
+                } => {
+                    return Ok(ForceDeleteTargetEvaluation::ExistingConflictingJob {
+                        identity,
+                        job,
+                        message,
+                        next_steps,
+                    });
+                }
+                ExistingForceJobDisposition::Takeover(job) => {
+                    takeover_target_job = Some(job);
+                }
+                ExistingForceJobDisposition::StartFresh => {}
             }
         } else if identity.status == AgentRegistryStatus::Deleted
             && super::agent_deletion_cleanup::assert_private_history_cleared_tx(tx, agent_id)
@@ -727,8 +807,6 @@ pub(crate) fn evaluate_force_delete_target_tx(
                     next_steps: vec![],
                 });
             }
-            // If any descendant already has a conflicting non-force/parked job,
-            // reject before partial deletion.
             let desc_job = tx
                 .query_row(
                     "SELECT payload_json FROM agent_deletion_jobs WHERE agent_id = ?1",
@@ -738,60 +816,69 @@ pub(crate) fn evaluate_force_delete_target_tx(
                 .optional()?
                 .map(|raw| serde_json::from_str::<AgentDeletionJob>(&raw))
                 .transpose()?;
-            if desc.status != AgentRegistryStatus::Active {
-                if let Some(job) = desc_job {
-                    if job.status == AgentDeletionStatus::Completed
-                        && super::agent_deletion_cleanup::assert_private_history_cleared_tx(
-                            tx,
-                            &desc.agent_id,
-                        )
-                        .is_ok()
-                    {
-                        continue;
-                    }
-                    if matches!(
-                        job.status,
-                        AgentDeletionStatus::Pending | AgentDeletionStatus::Running
-                    ) && job.force_delete_audit.is_none()
-                    {
-                        let next_steps = existing_job_recovery_steps(&desc.agent_id, &desc, &job);
+            let grandchildren = direct_supervised_cascade_children_tx(tx, &desc.agent_id)?;
+            if let Some(job) = desc_job {
+                let cascade_matches = grandchildren.is_empty() || job.cascade_supervised_children;
+                match classify_existing_job_for_force_tx(
+                    tx,
+                    &desc,
+                    job,
+                    cascade_matches,
+                    archive_enabled,
+                    true,
+                )? {
+                    ExistingForceJobDisposition::AlreadyDeletedClean => continue,
+                    ExistingForceJobDisposition::Conflict {
+                        job,
+                        message,
+                        next_steps,
+                    } => {
                         return Ok(ForceDeleteTargetEvaluation::ExistingConflictingJob {
                             identity,
-                            job: job.clone(),
-                            message: format!(
-                                "force_delete_existing_job_conflict: cascaded descendant {} already has in-flight deletion job {} (mode={:?}, status={:?}, phase={:?})",
-                                desc.agent_id, job.deletion_id, job.mode, job.status, job.phase
-                            ),
+                            job,
+                            message,
                             next_steps,
                         });
                     }
-                    let grandchildren = direct_supervised_cascade_children_tx(tx, &desc.agent_id)?;
-                    for gc in grandchildren {
-                        if !visited.contains(&gc.agent_id) {
-                            queue.push_back(gc);
+                    ExistingForceJobDisposition::MatchingInFlight(job) => {
+                        for gc in grandchildren {
+                            if !visited.contains(&gc.agent_id) {
+                                queue.push_back(gc);
+                            }
                         }
+                        let mut desc_facts = collect_agent_facts_tx(tx, desc, now)?;
+                        desc_facts.preserve_existing_in_flight_job = Some(job);
+                        affected_descendants.push(desc_facts);
+                        continue;
                     }
-                    let mut desc_facts = collect_agent_facts_tx(tx, desc, now)?;
-                    desc_facts.existing_stopped_job = Some(job);
-                    affected_descendants.push(desc_facts);
-                    continue;
+                    ExistingForceJobDisposition::Takeover(job) => {
+                        for gc in grandchildren {
+                            if !visited.contains(&gc.agent_id) {
+                                queue.push_back(gc);
+                            }
+                        }
+                        let mut desc_facts = collect_agent_facts_tx(tx, desc, now)?;
+                        desc_facts.existing_stopped_job = Some(job);
+                        affected_descendants.push(desc_facts);
+                        continue;
+                    }
+                    ExistingForceJobDisposition::StartFresh => {}
                 }
+            } else if desc.status == AgentRegistryStatus::Deleted
+                && super::agent_deletion_cleanup::assert_private_history_cleared_tx(
+                    tx,
+                    &desc.agent_id,
+                )
+                .is_ok()
+            {
+                continue;
             }
-            let grandchildren = direct_supervised_cascade_children_tx(tx, &desc.agent_id)?;
             for gc in grandchildren {
                 if !visited.contains(&gc.agent_id) {
                     queue.push_back(gc);
                 }
             }
-            let mut desc_facts = collect_agent_facts_tx(tx, desc, now)?;
-            if desc_job.as_ref().is_some_and(|j| {
-                !matches!(
-                    j.status,
-                    AgentDeletionStatus::Completed | AgentDeletionStatus::Abandoned
-                )
-            }) {
-                desc_facts.existing_stopped_job = desc_job;
-            }
+            let desc_facts = collect_agent_facts_tx(tx, desc, now)?;
             affected_descendants.push(desc_facts);
         }
         affected_descendants.sort_by(|a, b| a.identity.agent_id.cmp(&b.identity.agent_id));
@@ -1040,6 +1127,135 @@ pub(crate) enum CommitForceDeleteOutcome {
     },
 }
 
+pub(crate) enum ForceDeletePreflightOutcome {
+    ExistingMatchingJob {
+        identity: AgentIdentityRecord,
+        job: AgentDeletionJob,
+    },
+    Rejected {
+        code: &'static str,
+        not_found: bool,
+        message: String,
+        next_steps: Vec<String>,
+    },
+    Confirmed {
+        target: AgentForceDeleteFacts,
+        affected_descendants: Vec<AgentForceDeleteFacts>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn preflight_force_delete_admission_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    default_agent_id: &str,
+    expected_incarnation: u64,
+    cascade_supervised_children: bool,
+    archive_enabled: bool,
+    confirmation_token: Option<&ForceDeleteScopeToken>,
+    now: DateTime<Utc>,
+) -> Result<ForceDeletePreflightOutcome> {
+    let eval = evaluate_force_delete_target_tx(
+        tx,
+        agent_id,
+        default_agent_id,
+        Some(expected_incarnation),
+        cascade_supervised_children,
+        archive_enabled,
+        now,
+    )?;
+
+    match eval {
+        ForceDeleteTargetEvaluation::NotFound => Ok(ForceDeletePreflightOutcome::Rejected {
+            code: "agent_not_found",
+            not_found: true,
+            message: format!("agent {agent_id} not found"),
+            next_steps: Vec::new(),
+        }),
+        ForceDeleteTargetEvaluation::NotApplicable {
+            reason_code,
+            message,
+            next_steps,
+            ..
+        } => Ok(ForceDeletePreflightOutcome::Rejected {
+            code: reason_code,
+            not_found: false,
+            message,
+            next_steps,
+        }),
+        ForceDeleteTargetEvaluation::StaleIncarnation { message, .. } => {
+            Ok(ForceDeletePreflightOutcome::Rejected {
+                code: "force_delete_stale_incarnation",
+                not_found: false,
+                message,
+                next_steps: vec![format!(
+                    "re-preview current incarnation: holon agent delete {agent_id} --force --dry-run"
+                )],
+            })
+        }
+        ForceDeleteTargetEvaluation::ExistingMatchingForceJob { identity, job } => {
+            Ok(ForceDeletePreflightOutcome::ExistingMatchingJob { identity, job })
+        }
+        ForceDeleteTargetEvaluation::ExistingConflictingJob {
+            message,
+            next_steps,
+            ..
+        } => Ok(ForceDeletePreflightOutcome::Rejected {
+            code: "force_delete_existing_job_conflict",
+            not_found: false,
+            message,
+            next_steps,
+        }),
+        ForceDeleteTargetEvaluation::Evaluated {
+            target,
+            direct_supervised_children,
+            affected_descendants,
+            scope_token,
+        } => {
+            if !cascade_supervised_children && !direct_supervised_children.is_empty() {
+                let names: Vec<String> = direct_supervised_children
+                    .iter()
+                    .map(|c| format!("{}@{}", c.agent_id, c.incarnation))
+                    .collect();
+                return Ok(ForceDeletePreflightOutcome::Rejected {
+                    code: "force_delete_blocked_descendants",
+                    not_found: false,
+                    message: format!(
+                        "agent {agent_id} still has actively supervised children ({}); force delete refuses to remove descendants without --cascade-supervised-children",
+                        names.join(", ")
+                    ),
+                    next_steps: vec![format!(
+                        "handle supervised children individually first, or re-preview with cascade: holon agent delete {agent_id} --force --cascade-supervised-children --dry-run"
+                    )],
+                });
+            }
+
+            if let Some(expected_scope) = confirmation_token {
+                if let Err(err) = expected_scope.verify_against(&scope_token) {
+                    return Ok(ForceDeletePreflightOutcome::Rejected {
+                        code: "force_delete_scope_changed",
+                        not_found: false,
+                        message: format!("{err:#}"),
+                        next_steps: vec![format!(
+                            "re-run read-only preview and confirm the updated scope: holon agent delete {agent_id} --force{} --dry-run",
+                            if cascade_supervised_children {
+                                " --cascade-supervised-children"
+                            } else {
+                                ""
+                            }
+                        )],
+                    });
+                }
+            }
+
+            Ok(ForceDeletePreflightOutcome::Confirmed {
+                target,
+                affected_descendants,
+            })
+        }
+    }
+}
+
 /// Atomically establish the durable deletion barrier (`Active -> Deleting`),
 /// persist the deletion job(s), handoff policy row(s), and durable
 /// `agent_force_delete_requested` audit record(s) in ONE transaction.
@@ -1049,49 +1265,19 @@ pub(crate) fn commit_force_delete_tx(
     params: &CommitForceDeleteParams<'_>,
 ) -> Result<CommitForceDeleteOutcome> {
     let now = Utc::now();
-    let eval = evaluate_force_delete_target_tx(
+    let preflight = preflight_force_delete_admission_tx(
         tx,
         params.agent_id,
         params.default_agent_id,
-        Some(params.expected_incarnation),
+        params.expected_incarnation,
         params.cascade_supervised_children,
         params.archive_enabled,
+        params.confirmation_token,
         now,
     )?;
 
-    match eval {
-        ForceDeleteTargetEvaluation::NotFound => Ok(CommitForceDeleteOutcome::Rejected {
-            code: "agent_not_found",
-            not_found: true,
-            message: format!("agent {} not found", params.agent_id),
-            next_steps: Vec::new(),
-            execution_blockers: Vec::new(),
-        }),
-        ForceDeleteTargetEvaluation::NotApplicable {
-            reason_code,
-            message,
-            next_steps,
-            ..
-        } => Ok(CommitForceDeleteOutcome::Rejected {
-            code: reason_code,
-            not_found: false,
-            message,
-            next_steps,
-            execution_blockers: Vec::new(),
-        }),
-        ForceDeleteTargetEvaluation::StaleIncarnation { message, .. } => {
-            Ok(CommitForceDeleteOutcome::Rejected {
-                code: "force_delete_stale_incarnation",
-                not_found: false,
-                message,
-                next_steps: vec![format!(
-                    "re-preview current incarnation: holon agent delete {} --force --dry-run",
-                    params.agent_id
-                )],
-                execution_blockers: Vec::new(),
-            })
-        }
-        ForceDeleteTargetEvaluation::ExistingMatchingForceJob { identity, job } => {
+    match preflight {
+        ForceDeletePreflightOutcome::ExistingMatchingJob { identity, job } => {
             Ok(CommitForceDeleteOutcome::Committed {
                 target_identity: identity.clone(),
                 target_job: job,
@@ -1100,66 +1286,22 @@ pub(crate) fn commit_force_delete_tx(
                 cascaded_jobs: Vec::new(),
             })
         }
-        ForceDeleteTargetEvaluation::ExistingConflictingJob {
+        ForceDeletePreflightOutcome::Rejected {
+            code,
+            not_found,
             message,
             next_steps,
-            ..
         } => Ok(CommitForceDeleteOutcome::Rejected {
-            code: "force_delete_existing_job_conflict",
-            not_found: false,
+            code,
+            not_found,
             message,
             next_steps,
             execution_blockers: Vec::new(),
         }),
-        ForceDeleteTargetEvaluation::Evaluated {
+        ForceDeletePreflightOutcome::Confirmed {
             target,
-            direct_supervised_children,
             affected_descendants,
-            scope_token,
         } => {
-            if !params.cascade_supervised_children && !direct_supervised_children.is_empty() {
-                let names: Vec<String> = direct_supervised_children
-                    .iter()
-                    .map(|c| format!("{}@{}", c.agent_id, c.incarnation))
-                    .collect();
-                return Ok(CommitForceDeleteOutcome::Rejected {
-                    code: "force_delete_blocked_descendants",
-                    not_found: false,
-                    message: format!(
-                        "agent {} still has actively supervised children ({}); force delete refuses to remove descendants without --cascade-supervised-children",
-                        params.agent_id,
-                        names.join(", ")
-                    ),
-                    next_steps: vec![
-                        format!(
-                            "handle supervised children individually first, or re-preview with cascade: holon agent delete {} --force --cascade-supervised-children --dry-run",
-                            params.agent_id
-                        ),
-                    ],
-                    execution_blockers: Vec::new(),
-                });
-            }
-
-            if let Some(expected_scope) = params.confirmation_token {
-                if let Err(err) = expected_scope.verify_against(&scope_token) {
-                    return Ok(CommitForceDeleteOutcome::Rejected {
-                        code: "force_delete_scope_changed",
-                        not_found: false,
-                        message: format!("{err:#}"),
-                        next_steps: vec![format!(
-                            "re-run read-only preview and confirm the updated scope: holon agent delete {} --force{} --dry-run",
-                            params.agent_id,
-                            if params.cascade_supervised_children {
-                                " --cascade-supervised-children"
-                            } else {
-                                ""
-                            }
-                        )],
-                        execution_blockers: Vec::new(),
-                    });
-                }
-            }
-
             // Re-verify durable execution facts across EVERY affected agent
             // inside the transaction. Note that `admit_force_delete_reserved_many`
             // has already proven zero live in-memory runs or unhanded-off live
@@ -1168,7 +1310,9 @@ pub(crate) fn commit_force_delete_tx(
             // and `Quiesce` will force-settle with an explicit audit receipt.
             let mut blockers = build_execution_blockers(&target.execution, None);
             for desc in &affected_descendants {
-                blockers.extend(build_execution_blockers(&desc.execution, None));
+                if desc.preserve_existing_in_flight_job.is_none() {
+                    blockers.extend(build_execution_blockers(&desc.execution, None));
+                }
             }
             for ((agent, task), command) in params.commands {
                 let blocker = blockers
@@ -1223,6 +1367,10 @@ pub(crate) fn commit_force_delete_tx(
             fenced_identities.push(target_result.0.clone());
 
             for desc in &affected_descendants {
+                if let Some(existing_in_flight) = &desc.preserve_existing_in_flight_job {
+                    cascaded_jobs.push(existing_in_flight.clone());
+                    continue;
+                }
                 let desc_cascade = *has_children_in_scope
                     .get(&desc.identity.agent_id)
                     .unwrap_or(&false);
@@ -1371,7 +1519,7 @@ fn fence_single_force_delete_tx(
         } else {
             AgentDeletionMode::Delete
         };
-        if !params.archive_enabled {
+        if !params.archive_enabled && job.archive_path.is_none() {
             job.archive_path = None;
         } else if job.archive_path.is_none()
             && !super::agent_deletion_cleanup::private_history_cleanup_started_tx(tx, &agent_id)?
@@ -1399,7 +1547,13 @@ fn fence_single_force_delete_tx(
         job.completed_at = None;
         job.workspace_conflict = None;
         job.quarantine = None;
-        job.force_delete_audit = Some(audit.clone());
+        if let Some(existing_audit) = job.force_delete_audit.as_mut() {
+            existing_audit
+                .command_leases
+                .extend(audit.command_leases.clone());
+        } else {
+            job.force_delete_audit = Some(audit.clone());
+        }
         job.updated_at = commit_at;
 
         if identity.status == AgentRegistryStatus::Deleting {
