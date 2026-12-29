@@ -1,5 +1,9 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("runtime host is no longer available")]
+pub(crate) struct RuntimeHostUnavailable;
+
 impl RuntimeHostBridge {
     pub(crate) async fn drain_task_worktree_child(
         &self,
@@ -73,10 +77,7 @@ impl RuntimeHostBridge {
         Ok(self.host()?.inner.input_evidence_budget.clone())
     }
     pub(super) fn host(&self) -> Result<RuntimeHost> {
-        let inner = self
-            .inner
-            .upgrade()
-            .ok_or_else(|| anyhow!("runtime host is no longer available"))?;
+        let inner = self.inner.upgrade().ok_or(RuntimeHostUnavailable)?;
         Ok(RuntimeHost { inner })
     }
 

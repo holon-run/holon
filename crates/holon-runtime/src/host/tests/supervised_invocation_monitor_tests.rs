@@ -1212,7 +1212,12 @@ async fn supervised_invocation_diagnostic_retries_after_storage_recovers() {
     for field in [
         "operation=\"persist\"",
         "stage=\"resolve\"",
-        "reason=MissingInvocationBinding",
+        "persist_step=\"task_transition\"",
+        "persist_status=\"failed\"",
+        "resolution_reason=MissingInvocationBinding",
+        "domain=Storage",
+        "code=\"runtime_db_constraint\"",
+        "retryable=false",
         "sqlite_code=19",
         "sqlite_extended_code=1811",
     ] {
@@ -1253,6 +1258,30 @@ async fn supervised_invocation_diagnostic_retries_after_storage_recovers() {
     .expect("unchanged diagnostic must retry after storage recovery");
     assert_eq!(diagnostic["reason"], "missing_invocation_binding");
     assert_eq!(diagnostic["state"], "recovery_blocked");
+    let recovered_message = "persisted supervised invocation diagnostic after retry";
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !logs().contains(recovered_message) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("diagnostic backfill recovery should be logged");
+    let captured_after_recovery = logs();
+    let recovery_line = captured_after_recovery
+        .lines()
+        .find(|line| line.contains(recovered_message))
+        .unwrap();
+    for field in [
+        "operation=\"persist\"",
+        "stage=\"resolve\"",
+        "persist_status=\"recovered\"",
+        "resolution_reason=MissingInvocationBinding",
+    ] {
+        assert!(
+            recovery_line.contains(field),
+            "missing {field}: {recovery_line}"
+        );
+    }
     // Persisted diagnostics are deduplicated across subsequent polls.
     let persisted = parent.storage().latest_task_record(&task.id).unwrap();
     tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -1261,6 +1290,475 @@ async fn supervised_invocation_diagnostic_retries_after_storage_recovers() {
         persisted
     );
     assert_eq!(logs().matches(persist_message).count(), 1);
+    assert_eq!(logs().matches(recovered_message).count(), 1);
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn supervised_invocation_resolve_failure_persists_sanitized_diagnostic_after_storage_recovers()
+{
+    use tracing::instrument::WithSubscriber;
+
+    let output = Arc::new(InvocationDiagnosticLog::default());
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(output.clone())
+        .finish();
+    let (_home, host, mut task) = source_bound_invocation_fixture();
+    let parent = host.default_runtime().await.unwrap();
+    task.recovery = Some(TaskRecoverySpec::ChildAgentTask {
+        summary: "reattach without replay".into(),
+        prompt: "must never be replayed".into(),
+        authority_class: AuthorityClass::OperatorInstruction,
+        workspace_mode: ChildAgentWorkspaceMode::Inherit,
+        lifecycle_disposition: crate::types::AgentLifecycleDisposition::Retain,
+    });
+    crate::runtime::write_child_task_for_test(&parent, &task)
+        .await
+        .unwrap();
+    // Corrupt the child execution attempt payload (valid JSON for SQLite's
+    // expression index, invalid ExecutionAttempt) so both resolve and
+    // supervised_invocation_observation fail with ResolutionFailed.
+    let original_payload: String = host
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT payload_json FROM execution_protocol_attempts WHERE agent_id = 'source-bound-child' LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE execution_protocol_attempts SET payload_json = '{}' WHERE agent_id = 'source-bound-child'",
+            [],
+        )
+        .unwrap();
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_recovery_diagnostic BEFORE INSERT ON tasks
+             WHEN NEW.task_id = 'task-source-bound'
+               AND json_extract(NEW.payload_json, '$.detail.recovery_diagnostic') IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'private resolve persist trigger detail'); END;",
+        )
+        .unwrap();
+    parent
+        .recover_supervised_child_tasks(vec![task.clone()])
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+    let logs = || output.text();
+    let persist_message = "could not persist supervised invocation diagnostic";
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !logs().contains(persist_message) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("persist-resolve ResolutionFailed failure should be logged");
+    let captured = logs();
+    let failure = captured
+        .lines()
+        .find(|line| line.contains(persist_message))
+        .unwrap();
+    for field in [
+        "operation=\"persist\"",
+        "stage=\"resolve\"",
+        "persist_step=\"task_transition\"",
+        "persist_status=\"failed\"",
+        "resolution_reason=ResolutionFailed",
+        "domain=Storage",
+        "code=\"runtime_db_constraint\"",
+        "retryable=false",
+        "sqlite_code=19",
+        "sqlite_extended_code=1811",
+    ] {
+        assert!(failure.contains(field), "missing {field}: {failure}");
+    }
+    assert!(!failure.contains("private resolve persist trigger detail"));
+
+    // Restore parent task writes while child resolution is still broken:
+    // the monitor must still backfill recovery_diagnostic with a sanitized
+    // degraded canonical_observation rather than losing recovery evidence.
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_recovery_diagnostic;")
+        .unwrap();
+    let diagnostic = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let current = parent
+                .storage()
+                .latest_task_record(&task.id)
+                .unwrap()
+                .unwrap();
+            if let Some(diagnostic) = current
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.get("recovery_diagnostic"))
+            {
+                break diagnostic.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("ResolutionFailed diagnostic must backfill once parent storage recovers");
+    assert_eq!(diagnostic["reason"], "resolution_failed");
+    assert_eq!(diagnostic["state"], "recovery_blocked");
+    assert_eq!(diagnostic["stage"], "resolve");
+    assert_eq!(
+        diagnostic["canonical_observation"]["observation_unavailable"],
+        true
+    );
+    assert_eq!(diagnostic["canonical_observation"]["error_domain"], "unknown");
+    assert_eq!(
+        diagnostic["canonical_observation"]["error_code"],
+        "runtime_error"
+    );
+    let recovered_message = "persisted supervised invocation diagnostic after retry";
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !logs().contains(recovered_message) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("ResolutionFailed backfill recovery should be logged");
+    let recovery_line = logs()
+        .lines()
+        .find(|line| line.contains(recovered_message))
+        .unwrap()
+        .to_string();
+    assert!(
+        recovery_line.contains("resolution_reason=ResolutionFailed")
+            && recovery_line.contains("persist_status=\"recovered\""),
+        "{recovery_line}"
+    );
+    // Restore the child execution payload: the monitor still owns recovery
+    // and converges the task to Completed without duplicate delivery.
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE execution_protocol_attempts SET payload_json = ?1 WHERE agent_id = 'source-bound-child'",
+            rusqlite::params![original_payload],
+        )
+        .unwrap();
+    let terminal = wait_for_terminal_task(&parent, &task.id).await;
+    assert_eq!(terminal.status, TaskStatus::Completed);
+    assert!(terminal
+        .detail
+        .as_ref()
+        .unwrap()
+        .get("recovery_diagnostic")
+        .is_none());
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn supervised_invocation_terminal_race_skips_diagnostic_without_resurrection_or_error_log() {
+    use tracing::instrument::WithSubscriber;
+
+    let output = Arc::new(InvocationDiagnosticLog::default());
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(output.clone())
+        .finish();
+    let (_home, host, mut task) = source_bound_invocation_fixture();
+    let parent = host.default_runtime().await.unwrap();
+    task.detail.as_mut().unwrap()["source_message_id"] = json!("missing-source");
+    task.recovery = Some(TaskRecoverySpec::ChildAgentTask {
+        summary: "terminal race must not resurrect".into(),
+        prompt: "must never be replayed".into(),
+        authority_class: AuthorityClass::OperatorInstruction,
+        workspace_mode: ChildAgentWorkspaceMode::Inherit,
+        lifecycle_disposition: crate::types::AgentLifecycleDisposition::Retain,
+    });
+    crate::runtime::write_child_task_for_test(&parent, &task)
+        .await
+        .unwrap();
+    // Complete the task before recovery starts while both child resolution and
+    // diagnostic writes would otherwise fail.
+    let mut completed = task.clone();
+    completed.status = TaskStatus::Completed;
+    completed.updated_at = Utc::now();
+    crate::runtime::write_child_task_for_test(&parent, &completed)
+        .await
+        .unwrap();
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE execution_protocol_attempts SET payload_json = '{}' WHERE agent_id = 'source-bound-child'",
+            [],
+        )
+        .unwrap();
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_recovery_diagnostic BEFORE INSERT ON tasks
+             WHEN NEW.task_id = 'task-source-bound'
+               AND json_extract(NEW.payload_json, '$.detail.recovery_diagnostic') IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'should never fire on terminal task'); END;",
+        )
+        .unwrap();
+    parent
+        .recover_supervised_child_tasks(vec![task.clone()])
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let current = parent
+        .storage()
+        .latest_task_record(&task.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.status, TaskStatus::Completed);
+    assert!(current
+        .detail
+        .as_ref()
+        .unwrap()
+        .get("recovery_diagnostic")
+        .is_none());
+    let captured = output.text();
+    assert!(
+        !captured.contains("could not persist supervised invocation diagnostic"),
+        "{captured}"
+    );
+    assert!(
+        !captured.contains("could not resolve supervised invocation"),
+        "{captured}"
+    );
+
+    // Mid-poll terminal race: task starts Running with a rejecting diagnostic
+    // trigger, then transitions to terminal (Cancelled via stop_task) while
+    // the monitor is active; once terminal, no further persist errors or
+    // backfill recovery are emitted and the terminal task is never resurrected.
+    let (_home2, host2, mut task2) = source_bound_invocation_fixture();
+    let parent2 = host2.default_runtime().await.unwrap();
+    task2.detail.as_mut().unwrap()["source_message_id"] = json!("missing-source");
+    task2.recovery = Some(TaskRecoverySpec::ChildAgentTask {
+        summary: "mid-poll terminal race".into(),
+        prompt: "must never be replayed".into(),
+        authority_class: AuthorityClass::OperatorInstruction,
+        workspace_mode: ChildAgentWorkspaceMode::Inherit,
+        lifecycle_disposition: crate::types::AgentLifecycleDisposition::Retain,
+    });
+    crate::runtime::write_child_task_for_test(&parent2, &task2)
+        .await
+        .unwrap();
+    let output2 = Arc::new(InvocationDiagnosticLog::default());
+    let subscriber2 = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(output2.clone())
+        .finish();
+    host2
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_recovery_diagnostic BEFORE INSERT ON tasks
+             WHEN NEW.task_id = 'task-source-bound'
+               AND json_extract(NEW.payload_json, '$.detail.recovery_diagnostic') IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'mid-poll reject trigger'); END;",
+        )
+        .unwrap();
+    parent2
+        .recover_supervised_child_tasks(vec![task2.clone()])
+        .with_subscriber(subscriber2)
+        .await
+        .unwrap();
+    let stopped2 = parent2
+        .stop_task(&task2.id, &AuthorityClass::OperatorInstruction)
+        .await
+        .unwrap();
+    assert_eq!(stopped2.status, TaskStatus::Cancelled);
+    host2
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_recovery_diagnostic;")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let final_task2 = parent2
+        .storage()
+        .latest_task_record(&task2.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(final_task2.status, TaskStatus::Cancelled);
+    assert!(final_task2
+        .detail
+        .as_ref()
+        .unwrap()
+        .get("recovery_diagnostic")
+        .is_none());
+    let captured2 = output2.text();
+    assert!(
+        !captured2.contains("persisted supervised invocation diagnostic after retry"),
+        "terminal task must not log diagnostic recovery: {captured2}"
+    );
+    host2.shutdown().await.unwrap();
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn supervised_invocation_diagnostic_persist_retries_are_bounded_and_retain_monitor() {
+    use tracing::instrument::WithSubscriber;
+
+    let output = Arc::new(InvocationDiagnosticLog::default());
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(output.clone())
+        .finish();
+    let (_home, host, mut task) = source_bound_invocation_fixture();
+    let parent = host.default_runtime().await.unwrap();
+    task.recovery = Some(TaskRecoverySpec::ChildAgentTask {
+        summary: "bounded diagnostic retry".into(),
+        prompt: "must never be replayed".into(),
+        authority_class: AuthorityClass::OperatorInstruction,
+        workspace_mode: ChildAgentWorkspaceMode::Inherit,
+        lifecycle_disposition: crate::types::AgentLifecycleDisposition::Retain,
+    });
+    crate::runtime::write_child_task_for_test(&parent, &task)
+        .await
+        .unwrap();
+    let original_payload: String = host
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT payload_json FROM execution_protocol_attempts WHERE agent_id = 'source-bound-child' LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE execution_protocol_attempts SET payload_json = '{}' WHERE agent_id = 'source-bound-child'",
+            [],
+        )
+        .unwrap();
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_recovery_diagnostic BEFORE INSERT ON tasks
+             WHEN NEW.task_id = 'task-source-bound'
+               AND json_extract(NEW.payload_json, '$.detail.recovery_diagnostic') IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'persistent diagnostic storage fault'); END;",
+        )
+        .unwrap();
+    parent
+        .recover_supervised_child_tasks(vec![task.clone()])
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+    let logs = || output.text();
+    let exhausted_message = "exhausted supervised invocation diagnostic persistence retries";
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !logs().contains(exhausted_message) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("diagnostic persistence retries must reach bounded exhaustion");
+    // Give additional poll cycles after exhaustion to confirm no unbounded retry storm.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let captured = logs();
+    assert_eq!(
+        captured
+            .matches("could not persist supervised invocation diagnostic")
+            .count(),
+        1,
+        "{captured}"
+    );
+    assert_eq!(captured.matches(exhausted_message).count(), 1, "{captured}");
+    let exhausted_line = captured
+        .lines()
+        .find(|line| line.contains(exhausted_message))
+        .unwrap();
+    for field in [
+        "operation=\"persist\"",
+        "stage=\"resolve\"",
+        "persist_step=\"task_transition\"",
+        "persist_status=\"abandoned\"",
+        "persist_attempts=4",
+        "persist_max_attempts=4",
+        "resolution_reason=ResolutionFailed",
+        "domain=Storage",
+        "code=\"runtime_db_constraint\"",
+    ] {
+        assert!(
+            exhausted_line.contains(field),
+            "missing {field}: {exhausted_line}"
+        );
+    }
+    let failure_line = captured
+        .lines()
+        .find(|line| line.contains("could not persist supervised invocation diagnostic"))
+        .unwrap();
+    assert!(
+        !failure_line.contains("persistent diagnostic storage fault"),
+        "{failure_line}"
+    );
+    assert!(
+        !exhausted_line.contains("persistent diagnostic storage fault"),
+        "{exhausted_line}"
+    );
+    for line in captured
+        .lines()
+        .filter(|line| line.contains("supervised invocation diagnostic"))
+    {
+        assert!(
+            !line.contains("persistent diagnostic storage fault"),
+            "supervised invocation diagnostic log leaked raw SQLite text: {line}"
+        );
+    }
+
+    // Restore child execution payload and drop the diagnostic trigger; the
+    // retained monitor finishes the task once with zero duplicate deliveries.
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_recovery_diagnostic;")
+        .unwrap();
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE execution_protocol_attempts SET payload_json = ?1 WHERE agent_id = 'source-bound-child'",
+            rusqlite::params![original_payload],
+        )
+        .unwrap();
+    let terminal = wait_for_terminal_task(&parent, &task.id).await;
+    assert_eq!(terminal.status, TaskStatus::Completed);
+    let results = host
+        .runtime_db()
+        .messages()
+        .all(Some(&task.agent_id))
+        .unwrap()
+        .into_iter()
+        .filter(|message| {
+            message.kind == crate::types::MessageKind::TaskResult
+                && matches!(&message.origin, crate::types::MessageOrigin::Task { task_id } if task_id == &task.id)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 1);
     host.shutdown().await.unwrap();
 }
 

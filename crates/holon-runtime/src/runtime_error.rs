@@ -896,7 +896,80 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
                     source_chain,
                 };
             }
-            _ => {}
+            crate::runtime_db::task_snapshot::TaskSnapshotError::RetiredScope => {
+                return RuntimeErrorDescriptor {
+                    domain: RuntimeErrorDomain::Conflict,
+                    code: "task_scope_retired".into(),
+                    retryable: false,
+                    operator_message: "task scope retired or has no state".into(),
+                    recovery_hint: None,
+                    safe_context: runtime_db_failure_context(error),
+                    source_chain: Vec::new(),
+                };
+            }
+            crate::runtime_db::task_snapshot::TaskSnapshotError::ForeignRecord(key) => {
+                let mut safe_context = runtime_db_failure_context(error);
+                safe_context.insert("task_family".into(), format!("{:?}", key.family));
+                safe_context.insert("record_id".into(), key.id.clone());
+                return RuntimeErrorDescriptor {
+                    domain: RuntimeErrorDomain::Task,
+                    code: "task_foreign_record".into(),
+                    retryable: false,
+                    operator_message: "task belongs to another agent".into(),
+                    recovery_hint: None,
+                    safe_context,
+                    source_chain: Vec::new(),
+                };
+            }
+            crate::runtime_db::task_snapshot::TaskSnapshotError::NeedsPreparation(key) => {
+                let mut safe_context = runtime_db_failure_context(error);
+                safe_context.insert("task_family".into(), format!("{:?}", key.family));
+                safe_context.insert("record_id".into(), key.id.clone());
+                return RuntimeErrorDescriptor {
+                    domain: RuntimeErrorDomain::Storage,
+                    code: "task_needs_preparation".into(),
+                    retryable: false,
+                    operator_message: "task domain requires preparation".into(),
+                    recovery_hint: None,
+                    safe_context,
+                    source_chain: Vec::new(),
+                };
+            }
+            crate::runtime_db::task_snapshot::TaskSnapshotError::CoverageNeedsPreparation => {
+                return RuntimeErrorDescriptor {
+                    domain: RuntimeErrorDomain::Storage,
+                    code: "task_coverage_needs_preparation".into(),
+                    retryable: false,
+                    operator_message: "task coverage requires preparation".into(),
+                    recovery_hint: None,
+                    safe_context: runtime_db_failure_context(error),
+                    source_chain: Vec::new(),
+                };
+            }
+            crate::runtime_db::task_snapshot::TaskSnapshotError::LegacyImportPending => {
+                return RuntimeErrorDescriptor {
+                    domain: RuntimeErrorDomain::Storage,
+                    code: "task_legacy_import_pending".into(),
+                    retryable: false,
+                    operator_message: "task legacy import is not sealed".into(),
+                    recovery_hint: None,
+                    safe_context: runtime_db_failure_context(error),
+                    source_chain: Vec::new(),
+                };
+            }
+            crate::runtime_db::task_snapshot::TaskSnapshotError::ResourceExhausted(detail) => {
+                let mut safe_context = runtime_db_failure_context(error);
+                safe_context.insert("detail".into(), (*detail).to_string());
+                return RuntimeErrorDescriptor {
+                    domain: RuntimeErrorDomain::Storage,
+                    code: "task_resource_exhausted".into(),
+                    retryable: false,
+                    operator_message: "task domain resource budget exceeded".into(),
+                    recovery_hint: None,
+                    safe_context,
+                    source_chain: Vec::new(),
+                };
+            }
         }
     }
 
@@ -1136,6 +1209,81 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
             }
             _ => {}
         }
+    }
+
+    if error.chain().any(|source| {
+        source
+            .downcast_ref::<crate::host::RuntimeHostUnavailable>()
+            .is_some()
+    }) {
+        return RuntimeErrorDescriptor {
+            domain: RuntimeErrorDomain::Runtime,
+            code: "runtime_host_unavailable".into(),
+            retryable: false,
+            operator_message: "runtime host is no longer available".into(),
+            recovery_hint: None,
+            safe_context: BTreeMap::new(),
+            source_chain: Vec::new(),
+        };
+    }
+
+    if let Some(join_error) = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<tokio::task::JoinError>())
+    {
+        let code = if join_error.is_cancelled() {
+            "runtime_task_cancelled"
+        } else {
+            "runtime_task_panicked"
+        };
+        return RuntimeErrorDescriptor {
+            domain: RuntimeErrorDomain::Runtime,
+            code: code.into(),
+            retryable: false,
+            operator_message: "runtime background task did not complete".into(),
+            recovery_hint: None,
+            safe_context: BTreeMap::new(),
+            source_chain: Vec::new(),
+        };
+    }
+
+    if error
+        .chain()
+        .any(|source| source.downcast_ref::<rusqlite::Error>().is_some())
+        || nested_persistence_failure.is_some()
+    {
+        let sqlite_code =
+            crate::runtime_db::persistence::sqlite_extended_code(error).map(|code| code & 0xff);
+        let (code, operator_message) = match sqlite_code {
+            Some(rusqlite::ffi::SQLITE_FULL) => ("runtime_db_full", "runtime database is full"),
+            Some(rusqlite::ffi::SQLITE_CONSTRAINT) => (
+                "runtime_db_constraint",
+                "runtime database constraint failed",
+            ),
+            Some(rusqlite::ffi::SQLITE_READONLY) => {
+                ("runtime_db_readonly", "runtime database is read-only")
+            }
+            Some(rusqlite::ffi::SQLITE_CORRUPT | rusqlite::ffi::SQLITE_NOTADB) => {
+                ("runtime_db_corrupt", "runtime database integrity error")
+            }
+            Some(rusqlite::ffi::SQLITE_IOERR | rusqlite::ffi::SQLITE_CANTOPEN) => {
+                ("runtime_db_io_error", "runtime database I/O error")
+            }
+            Some(rusqlite::ffi::SQLITE_ABORT) => {
+                ("runtime_db_aborted", "runtime database operation aborted")
+            }
+            _ => ("runtime_db_error", "runtime database operation failed"),
+        };
+        // Never copy raw SQLite engine text (e.g., trigger RAISE payloads or file paths).
+        return RuntimeErrorDescriptor {
+            domain: RuntimeErrorDomain::Storage,
+            code: code.into(),
+            retryable: false,
+            operator_message: operator_message.into(),
+            recovery_hint: None,
+            safe_context: runtime_db_failure_context(error),
+            source_chain: Vec::new(),
+        };
     }
 
     if let Some(io_error) = error

@@ -904,3 +904,51 @@ fn canonical_and_revision_mismatch_errors_are_typed_and_retryable_unless_indeter
     let descriptor = describe_runtime_error(&wrapped_indeterminate);
     assert!(!descriptor.retryable);
 }
+
+#[test]
+fn non_locked_sqlite_host_unavailable_and_task_snapshot_errors_have_stable_sanitized_codes() {
+    use crate::runtime::resident_task::{TaskFamily, TaskKey};
+    use crate::runtime_db::task_snapshot::TaskSnapshotError;
+
+    let sqlite_trigger = AnyhowError::new(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error {
+            code: rusqlite::ffi::ErrorCode::ConstraintViolation,
+            extended_code: 1811,
+        },
+        Some("private trigger detail /secret/runtime.db".into()),
+    ));
+    let descriptor = describe_runtime_error(&sqlite_trigger);
+    assert_eq!(descriptor.domain, RuntimeErrorDomain::Storage);
+    assert_eq!(descriptor.code, "runtime_db_constraint");
+    assert!(!descriptor.retryable);
+    assert_eq!(descriptor.safe_context["sqlite_code"], "19");
+    assert_eq!(descriptor.safe_context["sqlite_extended_code"], "1811");
+    assert!(descriptor.source_chain.is_empty());
+    let serialized = serde_json::to_string(&descriptor).unwrap();
+    assert!(!serialized.contains("private trigger detail"));
+    assert!(!serialized.contains("/secret/runtime.db"));
+
+    let host_gone =
+        AnyhowError::new(crate::host::RuntimeHostUnavailable).context("sensitive caller context");
+    let descriptor = describe_runtime_error(&host_gone);
+    assert_eq!(descriptor.domain, RuntimeErrorDomain::Runtime);
+    assert_eq!(descriptor.code, "runtime_host_unavailable");
+    assert!(!descriptor.retryable);
+    assert!(descriptor.source_chain.is_empty());
+
+    let retired = AnyhowError::new(TaskSnapshotError::RetiredScope);
+    let descriptor = describe_runtime_error(&retired);
+    assert_eq!(descriptor.domain, RuntimeErrorDomain::Conflict);
+    assert_eq!(descriptor.code, "task_scope_retired");
+    assert!(!descriptor.retryable);
+
+    let foreign = AnyhowError::new(TaskSnapshotError::ForeignRecord(TaskKey::new(
+        TaskFamily::Task,
+        "task-foreign",
+    )));
+    let descriptor = describe_runtime_error(&foreign);
+    assert_eq!(descriptor.domain, RuntimeErrorDomain::Task);
+    assert_eq!(descriptor.code, "task_foreign_record");
+    assert!(!descriptor.retryable);
+    assert_eq!(descriptor.safe_context["record_id"], "task-foreign");
+}

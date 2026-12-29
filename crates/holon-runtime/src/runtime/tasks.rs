@@ -91,38 +91,255 @@ enum ChildInvocationRecoveryStage {
     Commit,
 }
 
-enum ChildInvocationDiagnosticFailure {
-    Resolve,
-    Persist(ChildInvocationRecoveryStage),
+impl ChildInvocationRecoveryStage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Resolve => "resolve",
+            Self::Commit => "commit",
+        }
+    }
 }
 
-fn log_supervised_invocation_failure(
-    failure: ChildInvocationDiagnosticFailure,
-    task_id: &str,
-    child_agent_id: &str,
-    reason: ChildInvocationReason,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildInvocationPersistStep {
+    TaskRecord,
+    Observation,
+    OriginalValidation,
+    TaskTransition,
+}
+
+impl ChildInvocationPersistStep {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::TaskRecord => "task_record",
+            Self::Observation => "observation",
+            Self::OriginalValidation => "original_validation",
+            Self::TaskTransition => "task_transition",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ChildInvocationPersistError {
+    step: ChildInvocationPersistStep,
+    error: anyhow::Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildInvocationDiagnosticPersistOutcome {
+    Persisted,
+    Unchanged,
+    SkippedTerminalOrAbsent,
+}
+
+enum ChildInvocationDiagnosticFailure {
+    Resolve,
+    Persist {
+        stage: ChildInvocationRecoveryStage,
+        step: ChildInvocationPersistStep,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiagnosticPersistLogStatus {
+    Failed,
+    Retrying,
+    Recovered,
+    Abandoned,
+}
+
+impl DiagnosticPersistLogStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Failed => "failed",
+            Self::Retrying => "retrying",
+            Self::Recovered => "recovered",
+            Self::Abandoned => "abandoned",
+        }
+    }
+}
+
+const DIAGNOSTIC_PERSIST_MAX_ATTEMPTS: u32 = 4;
+const DIAGNOSTIC_PERSIST_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+const DIAGNOSTIC_PERSIST_MAX_BACKOFF: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiagnosticPersistDecision {
+    FirstFailureRetryScheduled { attempt: u32, max_attempts: u32 },
+    RetryFailed { attempt: u32, max_attempts: u32 },
+    PermanentFailureAbandoned { attempt: u32 },
+    RetryBudgetExhausted { attempts: u32, max_attempts: u32 },
+}
+
+#[derive(Debug)]
+struct DiagnosticPersistTracker {
+    persisted: Option<(ChildInvocationRecoveryState, ChildInvocationReason)>,
+    failing_target: Option<(ChildInvocationRecoveryState, ChildInvocationReason)>,
+    failures: u32,
+    next_retry_at: Option<tokio::time::Instant>,
+    next_backoff: Duration,
+    abandoned: bool,
+    max_attempts: u32,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+}
+
+impl DiagnosticPersistTracker {
+    fn new() -> Self {
+        Self::with_limits(
+            DIAGNOSTIC_PERSIST_MAX_ATTEMPTS,
+            DIAGNOSTIC_PERSIST_INITIAL_BACKOFF,
+            DIAGNOSTIC_PERSIST_MAX_BACKOFF,
+        )
+    }
+
+    fn with_limits(max_attempts: u32, initial_backoff: Duration, max_backoff: Duration) -> Self {
+        Self {
+            persisted: None,
+            failing_target: None,
+            failures: 0,
+            next_retry_at: None,
+            next_backoff: initial_backoff,
+            abandoned: false,
+            max_attempts: max_attempts.max(1),
+            initial_backoff,
+            max_backoff,
+        }
+    }
+
+    fn reset_failure_state(
+        &mut self,
+        target: (ChildInvocationRecoveryState, ChildInvocationReason),
+    ) {
+        self.failing_target = Some(target);
+        self.failures = 0;
+        self.next_retry_at = None;
+        self.next_backoff = self.initial_backoff;
+        self.abandoned = false;
+    }
+
+    fn should_attempt(
+        &mut self,
+        target: (ChildInvocationRecoveryState, ChildInvocationReason),
+        now: tokio::time::Instant,
+    ) -> bool {
+        if self.persisted == Some(target) {
+            return false;
+        }
+        if self.failing_target != Some(target) {
+            self.reset_failure_state(target);
+            return true;
+        }
+        if self.abandoned {
+            return false;
+        }
+        self.next_retry_at.is_none_or(|deadline| now >= deadline)
+    }
+
+    fn record_success(
+        &mut self,
+        target: (ChildInvocationRecoveryState, ChildInvocationReason),
+    ) -> u32 {
+        let prior_failures = if self.failing_target == Some(target) {
+            self.failures
+        } else {
+            0
+        };
+        self.persisted = Some(target);
+        self.failing_target = None;
+        self.failures = 0;
+        self.next_retry_at = None;
+        self.next_backoff = self.initial_backoff;
+        self.abandoned = false;
+        prior_failures
+    }
+
+    fn record_failure(
+        &mut self,
+        target: (ChildInvocationRecoveryState, ChildInvocationReason),
+        now: tokio::time::Instant,
+        permanent: bool,
+    ) -> DiagnosticPersistDecision {
+        if self.failing_target != Some(target) {
+            self.reset_failure_state(target);
+        }
+        self.failures = self.failures.saturating_add(1);
+        if permanent {
+            self.abandoned = true;
+            self.next_retry_at = None;
+            return if self.failures == 1 {
+                DiagnosticPersistDecision::PermanentFailureAbandoned { attempt: 1 }
+            } else {
+                DiagnosticPersistDecision::RetryBudgetExhausted {
+                    attempts: self.failures,
+                    max_attempts: self.max_attempts,
+                }
+            };
+        }
+        if self.failures >= self.max_attempts {
+            self.abandoned = true;
+            self.next_retry_at = None;
+            return DiagnosticPersistDecision::RetryBudgetExhausted {
+                attempts: self.failures,
+                max_attempts: self.max_attempts,
+            };
+        }
+        self.next_retry_at = Some(now + self.next_backoff);
+        self.next_backoff = (self.next_backoff * 2).min(self.max_backoff);
+        if self.failures == 1 {
+            DiagnosticPersistDecision::FirstFailureRetryScheduled {
+                attempt: 1,
+                max_attempts: self.max_attempts,
+            }
+        } else {
+            DiagnosticPersistDecision::RetryFailed {
+                attempt: self.failures,
+                max_attempts: self.max_attempts,
+            }
+        }
+    }
+}
+
+fn is_permanent_diagnostic_persist_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::host::RuntimeHostUnavailable>()
+            .is_some()
+            || cause
+                .downcast_ref::<RuntimeMutationIdentityRetired>()
+                .is_some()
+            || matches!(
+                cause.downcast_ref::<mutation_owner::MutationOwnerError>(),
+                Some(mutation_owner::MutationOwnerError::Replaced)
+            )
+            || matches!(
+                cause.downcast_ref::<crate::runtime_db::task_snapshot::TaskSnapshotError>(),
+                Some(
+                    crate::runtime_db::task_snapshot::TaskSnapshotError::RetiredScope
+                        | crate::runtime_db::task_snapshot::TaskSnapshotError::ForeignRecord(_)
+                )
+            )
+    })
+}
+
+struct SanitizedSupervisedInvocationError {
+    domain: RuntimeErrorDomain,
+    code: String,
+    retryable: bool,
+    operator_message: String,
+    db_operation: Option<String>,
+    phase: Option<String>,
+    table: Option<String>,
+    sqlite_code: Option<i32>,
+    sqlite_extended_code: Option<i32>,
+}
+
+fn classify_supervised_invocation_error(
     error: &anyhow::Error,
-) {
-    let (operation, stage, message) = match failure {
-        ChildInvocationDiagnosticFailure::Resolve => (
-            "resolve",
-            "resolve",
-            "could not resolve supervised invocation",
-        ),
-        ChildInvocationDiagnosticFailure::Persist(stage) => (
-            "persist",
-            match stage {
-                ChildInvocationRecoveryStage::Resolve => "resolve",
-                ChildInvocationRecoveryStage::Commit => "commit",
-            },
-            "could not persist supervised invocation diagnostic; original monitor retains recovery responsibility",
-        ),
-    };
+) -> SanitizedSupervisedInvocationError {
     let descriptor = describe_runtime_error(error);
     let context = &descriptor.safe_context;
-    // Generic SQLite errors (e.g. trigger aborts) are not otherwise classified
-    // by the descriptor. Use typed write metadata, never the engine's text.
-    let write = error.downcast_ref::<crate::runtime_db::PersistenceFailure>();
+    let write = holon_storage::persistence::persistence_failure(error);
     let extended = crate::runtime_db::persistence::sqlite_extended_code(error);
     let sqlite_code = context
         .get("sqlite_code")
@@ -142,22 +359,224 @@ fn log_supervised_invocation_failure(
     } else {
         sanitize_runtime_error_text(&descriptor.operator_message)
     };
-    tracing::error!(
-        task_id,
-        child_agent_id,
-        reason = ?reason,
-        operation,
-        stage,
-        domain = ?descriptor.domain,
-        code = descriptor.code.as_str(),
-        retryable = descriptor.retryable,
-        operator_message = operator_message.as_str(),
-        db_operation = context.get("operation").map(String::as_str).or_else(|| write.and_then(|failure| failure.operation())),
-        phase = context.get("phase").map(String::as_str).or_else(|| write.map(|failure| failure.phase().as_str())),
-        table = context.get("table").map(String::as_str).or_else(|| write.and_then(|failure| failure.table())),
+    SanitizedSupervisedInvocationError {
+        domain: descriptor.domain,
+        code: descriptor.code,
+        retryable: descriptor.retryable,
+        operator_message,
+        db_operation: context.get("operation").cloned().or_else(|| {
+            write
+                .and_then(|failure| failure.operation())
+                .map(str::to_owned)
+        }),
+        phase: context
+            .get("phase")
+            .cloned()
+            .or_else(|| write.map(|failure| failure.phase().as_str().to_owned())),
+        table: context
+            .get("table")
+            .cloned()
+            .or_else(|| write.and_then(|failure| failure.table()).map(str::to_owned)),
         sqlite_code,
         sqlite_extended_code,
-        "{message}"
+    }
+}
+
+fn degraded_supervised_invocation_observation(error: &anyhow::Error) -> serde_json::Value {
+    let classified = classify_supervised_invocation_error(error);
+    let mut value = serde_json::json!({
+        "observation_unavailable": true,
+        "error_domain": format!("{:?}", classified.domain).to_ascii_lowercase(),
+        "error_code": classified.code,
+        "retryable": classified.retryable,
+    });
+    if let Some(code) = classified.sqlite_code {
+        value["sqlite_code"] = serde_json::json!(code);
+    }
+    if let Some(code) = classified.sqlite_extended_code {
+        value["sqlite_extended_code"] = serde_json::json!(code);
+    }
+    value
+}
+
+fn log_supervised_invocation_failure(
+    failure: ChildInvocationDiagnosticFailure,
+    task_id: &str,
+    child_agent_id: &str,
+    reason: ChildInvocationReason,
+    error: &anyhow::Error,
+) {
+    let classified = classify_supervised_invocation_error(error);
+    match failure {
+        ChildInvocationDiagnosticFailure::Resolve => {
+            tracing::error!(
+                task_id,
+                child_agent_id,
+                reason = ?reason,
+                operation = "resolve",
+                stage = "resolve",
+                domain = ?classified.domain,
+                code = classified.code.as_str(),
+                retryable = classified.retryable,
+                operator_message = classified.operator_message.as_str(),
+                db_operation = classified.db_operation.as_deref(),
+                phase = classified.phase.as_deref(),
+                table = classified.table.as_deref(),
+                sqlite_code = classified.sqlite_code,
+                sqlite_extended_code = classified.sqlite_extended_code,
+                "could not resolve supervised invocation"
+            );
+        }
+        ChildInvocationDiagnosticFailure::Persist { stage, step } => {
+            tracing::error!(
+                task_id,
+                child_agent_id,
+                resolution_reason = ?reason,
+                operation = "persist",
+                stage = stage.as_str(),
+                persist_step = step.as_str(),
+                persist_status = DiagnosticPersistLogStatus::Failed.as_str(),
+                domain = ?classified.domain,
+                code = classified.code.as_str(),
+                retryable = classified.retryable,
+                operator_message = classified.operator_message.as_str(),
+                db_operation = classified.db_operation.as_deref(),
+                phase = classified.phase.as_deref(),
+                table = classified.table.as_deref(),
+                sqlite_code = classified.sqlite_code,
+                sqlite_extended_code = classified.sqlite_extended_code,
+                "could not persist supervised invocation diagnostic; original monitor retains recovery responsibility"
+            );
+        }
+    }
+}
+
+fn log_supervised_invocation_persist_decision(
+    stage: ChildInvocationRecoveryStage,
+    step: ChildInvocationPersistStep,
+    task_id: &str,
+    child_agent_id: &str,
+    reason: ChildInvocationReason,
+    error: &anyhow::Error,
+    decision: DiagnosticPersistDecision,
+) {
+    let classified = classify_supervised_invocation_error(error);
+    match decision {
+        DiagnosticPersistDecision::FirstFailureRetryScheduled {
+            attempt,
+            max_attempts,
+        } => {
+            tracing::error!(
+                task_id,
+                child_agent_id,
+                resolution_reason = ?reason,
+                operation = "persist",
+                stage = stage.as_str(),
+                persist_step = step.as_str(),
+                persist_status = DiagnosticPersistLogStatus::Failed.as_str(),
+                persist_attempt = attempt,
+                persist_max_attempts = max_attempts,
+                domain = ?classified.domain,
+                code = classified.code.as_str(),
+                retryable = classified.retryable,
+                operator_message = classified.operator_message.as_str(),
+                db_operation = classified.db_operation.as_deref(),
+                phase = classified.phase.as_deref(),
+                table = classified.table.as_deref(),
+                sqlite_code = classified.sqlite_code,
+                sqlite_extended_code = classified.sqlite_extended_code,
+                "could not persist supervised invocation diagnostic; original monitor retains recovery responsibility"
+            );
+        }
+        DiagnosticPersistDecision::PermanentFailureAbandoned { attempt } => {
+            tracing::error!(
+                task_id,
+                child_agent_id,
+                resolution_reason = ?reason,
+                operation = "persist",
+                stage = stage.as_str(),
+                persist_step = step.as_str(),
+                persist_status = DiagnosticPersistLogStatus::Abandoned.as_str(),
+                persist_attempt = attempt,
+                persist_max_attempts = 1_u32,
+                domain = ?classified.domain,
+                code = classified.code.as_str(),
+                retryable = classified.retryable,
+                operator_message = classified.operator_message.as_str(),
+                db_operation = classified.db_operation.as_deref(),
+                phase = classified.phase.as_deref(),
+                table = classified.table.as_deref(),
+                sqlite_code = classified.sqlite_code,
+                sqlite_extended_code = classified.sqlite_extended_code,
+                "could not persist supervised invocation diagnostic; original monitor retains recovery responsibility"
+            );
+        }
+        DiagnosticPersistDecision::RetryFailed {
+            attempt,
+            max_attempts,
+        } => {
+            tracing::debug!(
+                task_id,
+                child_agent_id,
+                resolution_reason = ?reason,
+                operation = "persist",
+                stage = stage.as_str(),
+                persist_step = step.as_str(),
+                persist_status = DiagnosticPersistLogStatus::Retrying.as_str(),
+                persist_attempt = attempt,
+                persist_max_attempts = max_attempts,
+                domain = ?classified.domain,
+                code = classified.code.as_str(),
+                retryable = classified.retryable,
+                "retrying supervised invocation diagnostic persistence"
+            );
+        }
+        DiagnosticPersistDecision::RetryBudgetExhausted {
+            attempts,
+            max_attempts,
+        } => {
+            tracing::warn!(
+                task_id,
+                child_agent_id,
+                resolution_reason = ?reason,
+                operation = "persist",
+                stage = stage.as_str(),
+                persist_step = step.as_str(),
+                persist_status = DiagnosticPersistLogStatus::Abandoned.as_str(),
+                persist_attempts = attempts,
+                persist_max_attempts = max_attempts,
+                domain = ?classified.domain,
+                code = classified.code.as_str(),
+                retryable = classified.retryable,
+                operator_message = classified.operator_message.as_str(),
+                db_operation = classified.db_operation.as_deref(),
+                phase = classified.phase.as_deref(),
+                table = classified.table.as_deref(),
+                sqlite_code = classified.sqlite_code,
+                sqlite_extended_code = classified.sqlite_extended_code,
+                "exhausted supervised invocation diagnostic persistence retries; original monitor retains recovery responsibility"
+            );
+        }
+    }
+}
+
+fn log_supervised_invocation_persist_recovered(
+    stage: ChildInvocationRecoveryStage,
+    task_id: &str,
+    child_agent_id: &str,
+    reason: ChildInvocationReason,
+    prior_failures: u32,
+) {
+    tracing::info!(
+        task_id,
+        child_agent_id,
+        resolution_reason = ?reason,
+        operation = "persist",
+        stage = stage.as_str(),
+        persist_status = DiagnosticPersistLogStatus::Recovered.as_str(),
+        prior_failures,
+        persist_attempts = prior_failures.saturating_add(1),
+        "persisted supervised invocation diagnostic after retry"
     );
 }
 
@@ -2221,6 +2640,14 @@ impl RuntimeHandle {
         })
     }
 
+    async fn task_is_terminal_or_absent(&self, task_id: &str) -> bool {
+        match self.task_record(task_id).await {
+            Ok(None) => true,
+            Ok(Some(task)) => task_state_reducer::is_terminal_task_status(&task.status),
+            Err(_) => false,
+        }
+    }
+
     async fn persist_child_invocation_diagnostic(
         &self,
         task_id: &str,
@@ -2229,16 +2656,45 @@ impl RuntimeHandle {
         stage: ChildInvocationRecoveryStage,
         retry_attempt: u32,
         original: Option<&Arc<super::OriginalChildTaskProducer>>,
-    ) -> Result<()> {
-        let Some(mut task) = self.task_record(task_id).await? else {
-            return Ok(());
+    ) -> std::result::Result<ChildInvocationDiagnosticPersistOutcome, ChildInvocationPersistError>
+    {
+        let Some(mut task) =
+            self.task_record(task_id)
+                .await
+                .map_err(|error| ChildInvocationPersistError {
+                    step: ChildInvocationPersistStep::TaskRecord,
+                    error,
+                })?
+        else {
+            return Ok(ChildInvocationDiagnosticPersistOutcome::SkippedTerminalOrAbsent);
         };
         if task_state_reducer::is_terminal_task_status(&task.status) {
-            return Ok(());
+            return Ok(ChildInvocationDiagnosticPersistOutcome::SkippedTerminalOrAbsent);
         }
         let incarnation = task.target().and_then(|target| target.incarnation);
         let observation = match &self.inner.host_bridge {
-            Some(bridge) => bridge.supervised_invocation_observation(&task).await?,
+            Some(bridge) => match bridge.supervised_invocation_observation(&task).await {
+                Ok(observation) => observation,
+                Err(error) => {
+                    if self.task_is_terminal_or_absent(task_id).await {
+                        return Ok(
+                            ChildInvocationDiagnosticPersistOutcome::SkippedTerminalOrAbsent,
+                        );
+                    }
+                    if stage == ChildInvocationRecoveryStage::Resolve
+                        && reason == ChildInvocationReason::ResolutionFailed
+                    {
+                        // Resolution already failed on the child observation path; persist a
+                        // sanitized failure placeholder rather than losing recovery evidence.
+                        degraded_supervised_invocation_observation(&error)
+                    } else {
+                        return Err(ChildInvocationPersistError {
+                            step: ChildInvocationPersistStep::Observation,
+                            error,
+                        });
+                    }
+                }
+            },
             None => serde_json::Value::Null,
         };
         let mut diagnostic = serde_json::json!({
@@ -2254,16 +2710,22 @@ impl RuntimeHandle {
             "canonical_observation": observation,
         });
         if let Some(source) = original {
-            source.source_view()?.validate_generation(&task)?;
-            let frozen = source
-                .frozen_terminal()?
-                .context("original terminal diagnostic lacks frozen result")?;
+            let frozen = (|| -> Result<_> {
+                source.source_view()?.validate_generation(&task)?;
+                source
+                    .frozen_terminal()?
+                    .context("original terminal diagnostic lacks frozen result")
+            })()
+            .map_err(|error| ChildInvocationPersistError {
+                step: ChildInvocationPersistStep::OriginalValidation,
+                error,
+            })?;
             diagnostic["original_mutation_nonce"] = serde_json::json!(frozen.nonce);
             diagnostic["original_lease_id"] = serde_json::json!(source.address().lease_id);
         }
         let mut detail = task.detail.clone().unwrap_or_else(|| serde_json::json!({}));
         if detail.get("recovery_diagnostic") == Some(&diagnostic) {
-            return Ok(());
+            return Ok(ChildInvocationDiagnosticPersistOutcome::Unchanged);
         }
         detail["recovery_diagnostic"] = diagnostic;
         task.detail = Some(detail);
@@ -2275,7 +2737,22 @@ impl RuntimeHandle {
         if let Some(source) = original {
             transition = transition.with_original_child_diagnostic(source);
         }
-        self.apply_task_transition(transition).await
+        match self.apply_task_transition_record(transition).await {
+            Ok(persisted) if task_state_reducer::is_terminal_task_status(&persisted.status) => {
+                Ok(ChildInvocationDiagnosticPersistOutcome::SkippedTerminalOrAbsent)
+            }
+            Ok(_) => Ok(ChildInvocationDiagnosticPersistOutcome::Persisted),
+            Err(error) => {
+                if self.task_is_terminal_or_absent(task_id).await {
+                    Ok(ChildInvocationDiagnosticPersistOutcome::SkippedTerminalOrAbsent)
+                } else {
+                    Err(ChildInvocationPersistError {
+                        step: ChildInvocationPersistStep::TaskTransition,
+                        error,
+                    })
+                }
+            }
+        }
     }
 
     async fn await_supervised_child_monitor_result(
@@ -2315,9 +2792,8 @@ impl RuntimeHandle {
                 &task.id,
             )]),
         };
-        let mut last_diagnostic = None;
+        let mut diagnostic_persist = DiagnosticPersistTracker::new();
         let mut resolution_failure_reported = false;
-        let mut diagnostic_write_failed = false;
         let mut poll_interval = Duration::from_millis(100);
         let mut task_roles = Vec::new();
         loop {
@@ -2333,10 +2809,19 @@ impl RuntimeHandle {
                 }
                 Err(error) => return Err(error),
             };
-            let current = super::task_reads::task_record(&read.tasks, &task.id)?.unwrap_or(task);
+            let current = match super::task_reads::task_record(&read.tasks, &task.id)? {
+                Some(current) => current,
+                None => {
+                    if self.task_is_terminal_or_absent(&task.id).await {
+                        return Ok(None);
+                    }
+                    task
+                }
+            };
             if task_state_reducer::is_terminal_task_status(&current.status) {
                 return Ok(None);
             }
+            let mut host_unavailable_error: Option<anyhow::Error> = None;
             let (state, reason) = match bridge
                 .resolve_supervised_invocation_with_roles(
                     current,
@@ -2355,14 +2840,29 @@ impl RuntimeHandle {
                     resolution_failure_reported = false;
                     (ChildInvocationRecoveryState::RecoveryBlocked, reason)
                 }
-                Err(error) => supervised_invocation_resolution_failure(
-                    &task.id,
-                    child_agent_id,
-                    &error,
-                    &mut resolution_failure_reported,
-                ),
+                Err(error) => {
+                    if self.task_is_terminal_or_absent(&task.id).await {
+                        return Ok(None);
+                    }
+                    let blocked = supervised_invocation_resolution_failure(
+                        &task.id,
+                        child_agent_id,
+                        &error,
+                        &mut resolution_failure_reported,
+                    );
+                    if error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<crate::host::RuntimeHostUnavailable>()
+                            .is_some()
+                    }) {
+                        host_unavailable_error = Some(error);
+                    }
+                    blocked
+                }
             };
-            if last_diagnostic != Some((state, reason)) {
+            let target = (state, reason);
+            let now = tokio::time::Instant::now();
+            if diagnostic_persist.should_attempt(target, now) {
                 match self
                     .persist_child_invocation_diagnostic(
                         &task.id,
@@ -2374,24 +2874,41 @@ impl RuntimeHandle {
                     )
                     .await
                 {
-                    Ok(()) => {
-                        last_diagnostic = Some((state, reason));
-                        diagnostic_write_failed = false;
+                    Ok(ChildInvocationDiagnosticPersistOutcome::SkippedTerminalOrAbsent) => {
+                        return Ok(None);
                     }
-                    Err(error) if !diagnostic_write_failed => {
-                        diagnostic_write_failed = true;
-                        log_supervised_invocation_failure(
-                            ChildInvocationDiagnosticFailure::Persist(
+                    Ok(
+                        ChildInvocationDiagnosticPersistOutcome::Persisted
+                        | ChildInvocationDiagnosticPersistOutcome::Unchanged,
+                    ) => {
+                        let prior_failures = diagnostic_persist.record_success(target);
+                        if prior_failures > 0 {
+                            log_supervised_invocation_persist_recovered(
                                 ChildInvocationRecoveryStage::Resolve,
-                            ),
+                                &task.id,
+                                child_agent_id,
+                                reason,
+                                prior_failures,
+                            );
+                        }
+                    }
+                    Err(failure) => {
+                        let permanent = is_permanent_diagnostic_persist_failure(&failure.error);
+                        let decision = diagnostic_persist.record_failure(target, now, permanent);
+                        log_supervised_invocation_persist_decision(
+                            ChildInvocationRecoveryStage::Resolve,
+                            failure.step,
                             &task.id,
                             child_agent_id,
                             reason,
-                            &error,
+                            &failure.error,
+                            decision,
                         );
                     }
-                    Err(_) => {}
                 }
+            }
+            if let Some(error) = host_unavailable_error {
+                return Err(error);
             }
             poll_interval =
                 Duration::from_millis(if state == ChildInvocationRecoveryState::Pending {
@@ -2843,7 +3360,7 @@ impl RuntimeHandle {
                 )
                 .await;
             if outcome.is_err() {
-                if let Err(error) = self
+                if let Err(failure) = self
                     .persist_child_invocation_diagnostic(
                         &task_record.id,
                         ChildInvocationRecoveryState::RecoveryBlocked,
@@ -2863,13 +3380,14 @@ impl RuntimeHandle {
                     .await
                 {
                     log_supervised_invocation_failure(
-                        ChildInvocationDiagnosticFailure::Persist(
-                            ChildInvocationRecoveryStage::Commit,
-                        ),
+                        ChildInvocationDiagnosticFailure::Persist {
+                            stage: ChildInvocationRecoveryStage::Commit,
+                            step: failure.step,
+                        },
                         &task_record.id,
                         &child_agent_id,
                         ChildInvocationReason::MonitorCommitFailed,
-                        &error,
+                        &failure.error,
                     );
                 }
             }
