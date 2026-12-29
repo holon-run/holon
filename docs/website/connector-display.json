@@ -263,6 +263,15 @@
       "zh-CN": {
         "summary": "Upbit 公共市场接口，免认证读取现货行情报价、K 线与订单簿数据。"
       }
+    },
+    "weibo": {
+      "zh-CN": {
+        "summary": "通过微博官方远程 MCP 服务读取公开微博正文、长文与用户信息（OAuth Device Code 认证，当前需预先手动注册客户端）。",
+        "note": "当前 Holon 的自动动态客户端注册与目录包 Device Code 一键登录尚不兼容微博，需先手动注册客户端并用 CLI 登录；步骤见包 README 与 holon#6058。"
+      },
+      "en": {
+        "summary": "Read public Weibo posts, long-form content, and user information through the official Weibo remote MCP server (OAuth Device Code; requires a pre-registered client on current Holon)."
+      }
     }
   }
 }

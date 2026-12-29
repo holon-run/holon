@@ -439,6 +439,7 @@ class ConnectorCatalogTests(unittest.TestCase):
                 "slack",
                 "todoist-mcp",
                 "upbit-public",
+                "weibo",
             ],
         )
         by_id = {e["id"]: e for e in catalog["connectors"]}

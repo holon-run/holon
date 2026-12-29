@@ -1,0 +1,17 @@
+formatVersion: 1
+id: weibo
+version: 0.1.0
+name: Weibo
+summary: Public Weibo posts, long-form content, and user information through the official Weibo remote MCP server.
+description: README.md
+protocol: mcp
+transport: streamable_http
+baseUrl: https://cli.weibo.com/mcp
+auth:
+  type: oauth
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-streamable-http

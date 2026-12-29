@@ -14,6 +14,7 @@
     "agentinbox-email-mcp",
     "agentinbox-gitea-mcp",
     "agentinbox-wecom-mcp",
+    "weibo",
     "grafana-mcp",
     "microsandbox-mcp",
     "matrix",
@@ -222,6 +223,9 @@
     ],
     "microsandbox-mcp": [
       "developer-tools"
+    ],
+    "weibo": [
+      "communication"
     ]
   }
 }
