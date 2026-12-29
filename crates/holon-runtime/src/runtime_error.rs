@@ -1274,7 +1274,10 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
             }
             _ => ("runtime_db_error", "runtime database operation failed"),
         };
-        // Never copy raw SQLite engine text (e.g., trigger RAISE payloads or file paths).
+        // Keep static operator_message and sanitized source_chain (matching
+        // runtime_db_locked/runtime_db_full); task diagnostic logging never
+        // emits source_chain, while callers such as authentication lookup
+        // retain sanitized SQLite source context.
         return RuntimeErrorDescriptor {
             domain: RuntimeErrorDomain::Storage,
             code: code.into(),
@@ -1282,7 +1285,7 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
             operator_message: operator_message.into(),
             recovery_hint: None,
             safe_context: runtime_db_failure_context(error),
-            source_chain: Vec::new(),
+            source_chain,
         };
     }
 

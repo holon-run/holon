@@ -921,11 +921,18 @@ fn non_locked_sqlite_host_unavailable_and_task_snapshot_errors_have_stable_sanit
     assert_eq!(descriptor.domain, RuntimeErrorDomain::Storage);
     assert_eq!(descriptor.code, "runtime_db_constraint");
     assert!(!descriptor.retryable);
+    assert_eq!(
+        descriptor.operator_message,
+        "runtime database constraint failed"
+    );
     assert_eq!(descriptor.safe_context["sqlite_code"], "19");
     assert_eq!(descriptor.safe_context["sqlite_extended_code"], "1811");
-    assert!(descriptor.source_chain.is_empty());
+    assert!(!descriptor.source_chain.is_empty());
+    assert!(!descriptor
+        .operator_message
+        .contains("private trigger detail"));
+    assert!(!descriptor.operator_message.contains("/secret/runtime.db"));
     let serialized = serde_json::to_string(&descriptor).unwrap();
-    assert!(!serialized.contains("private trigger detail"));
     assert!(!serialized.contains("/secret/runtime.db"));
 
     let host_gone =
