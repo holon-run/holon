@@ -2374,9 +2374,10 @@ impl RuntimeHost {
                 .await
             {
                 Ok(()) => {}
+                // Only explicit `--force` deletion auto-retains unresolved worktrees;
+                // non-force `CleanupRepair` must still park for operator resolution (#5388).
                 Err(err)
-                    if (job.mode == AgentDeletionMode::CleanupRepair
-                        || job.force_delete_audit.is_some())
+                    if job.force_delete_audit.is_some()
                         && (crate::types::deletion_failure::is_ownership_unresolved(&err)
                             || crate::types::deletion_failure::workspace_conflict_diagnostic(
                                 &err,
