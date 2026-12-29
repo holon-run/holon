@@ -276,12 +276,36 @@ holon --profile lab agent delete worker-1 --dry-run
 holon --profile lab agent delete worker-1 --yes
 
 # Messaging & provenance (Profile selects daemon only; roles resolve on remote)
-holon --profile lab prompt --agent peer-b "Summarize status"               # operator only
+holon --profile lab prompt --agent peer-b "Summarize status"               # lab login's operator
 holon --profile lab agent send --from peer-a peer-b "Check status"         # explicit --from
 holon --profile lab agent invoke --from peer-a --agent peer-b "Audit PR"   # explicit --from
 holon --profile lab agent invoke --from peer-a --new-subagent "Run checks" # child on remote
 holon --profile lab agent enqueue --agent peer-b "Continue verification"   # explicit --agent
 ```
+
+### Shared remote login (#6050)
+
+Choose the command by who should appear as sender, not by which program
+launches the CLI. A terminal, Holon or Codex using the same profile can issue
+`prompt --agent peer-b` as the authenticated remote operator. The remote node
+checks control access and target admission. The message records its admission
+as `operator_principal` and any declared local agent ID as `declared_caller_agent_id`.
+The latter is unverified tracing, not a sender, permission, or local task/turn
+binding. Its absence says nothing about human authorship. Never put credentials
+in message metadata. With a declaration, the CLI checks
+`GET /api/control/runtime/status` before writing. It requires `ok: true`,
+a nonzero control protocol version and either an exact product version match
+including a clean Git build ID or a stable release >= `0.66.0`. Reject
+`-dirty` IDs even when identical: the uncommitted changes can differ. Bare
+`0.65.x` versions and unverified beta/nightly builds are insufficient. Upgrade an
+older daemon rather than dropping the declaration or retrying the write.
+
+Use `agent send --from peer-a` for asynchronous acceptance (not completion)
+or `agent invoke --from peer-a` for delegation with its existing wait and
+`--new-subagent` rules. Both roles are remote. Until #6054, missing `--from`
+or `--from self` is a usage error, not a request to switch to `prompt`.
+No command falls back to local or retries an uncertain write; inspect the
+remote transcript before deciding whether to resend.
 
 ### Complete Mode Matrix (Verified Against `tests/snapshots/cli_command_tree.json`)
 
@@ -296,7 +320,7 @@ holon --profile lab agent enqueue --agent peer-b "Continue verification"   # exp
 | `agent {create,delete,deletion-repair,repair,rename,promote,start,stop,abort,model set/clear,acp-model set/clear/refresh,timezone set/clear,trigger url/rotate/revoke,reset-callback}`, `control` | `/api/control/agents/{id}/*`; explicit target required on remote (`agent rename self` rejected) | All previews, incarnations, confirmation tokens, bootstrap jobs, and deletion records belong to remote | No automatic retry on ambiguous write timeout (gives inspect guidance); local agent with same ID untouched |
 | `queue {messages,inspect,promote,inject,discard,dispositions,dead-letter ack}` | `/api/agents/{id}/queue/messages*`, `/api/control/agents/{id}/queue/dispositions`, `POST .../dead-letters/{msg}/ack` | Explicit `--agent` required (`--agent self` rejected with exit 2); `discard` preserves `--reason`/`--confirm`, `dead-letter ack` preserves `--incarnation` | Non-idempotent writes (`inject`, `discard`) never auto-retry and annotate uncertain transport errors with `queue inspect` guidance |
 | `task {run,input,stop}`, `work-item {create,pick,update,complete}`, `timer {create,edit,pause,resume,cancel}` | `/api/control/agents/{id}/{tasks,work-items,timers}*`; explicit `--agent` required on remote | `--report-file` / text read explicitly on client; `task run --workdir` is daemon-interpreted and rejects relative paths on remote; local `HOLON_CALLER_SOURCE_*` bindings are stripped | Preserves server admission and authority class; uncertain write timeouts never auto-replay |
-| `prompt` | `POST /api/control/agents/{id}/prompt`; explicit `--agent` required on remote | Human `OperatorInstruction` only | Agent caller context (`HOLON_CALLER_AGENT_ID`) calling remote `prompt` exits 2 with empty stdout and channel guidance (`agent send` / `agent invoke` / `agent enqueue`) before any network request |
+| `prompt` | `POST /api/control/agents/{id}/prompt`; explicit `--agent` required on remote | Remote operator `OperatorInstruction`; valid caller is trace-only | Malformed or partial caller or missing/invalid target exits 2 before networking with empty stdout. A known caller requires provenance support before POST. |
 | `agent send`, `agent invoke` | `POST /api/control/agents/{from}/{send-message,invoke}`; explicit `--from` required on remote even when local caller env is set | Sender/delegator and target roles resolve on selected remote node; local `HOLON_CALLER_SOURCE_*` stripped; `--stdin` / message text read on client | Missing `--from`, `self`, malformed caller env, or invalid target exits 2 with zero delivery; legal local caller A + explicit `--from B` is allowed; server audits `control_principal` separately from `declared_caller` |
 | `agent enqueue` | `POST /api/control/agents/{id}/enqueue`; explicit `--agent` required on remote even when local caller env is set | Target resolves on selected remote node; local `HOLON_CALLER_SOURCE_*` stripped | Before sending any write, reads `GET /api/control/runtime/status` to verify `control_protocol_version >= 1` and `product_version` matches proven #5828 baseline `>= v0.64.0-beta.20261224` (or `> 0.64.0` / exact same post-#5820 build); older, missing, or indistinguishable `0.64.0` builds are rejected before delivery with upgrade prompt (never probed with writes or redirected to another channel) |
 | `inbox *` (all 16 leaves), `connector *` (all 6 leaves) | `/api/control/agents/{id}/inbox/*`, `/api/control/agents/{id}/connectors*`, `/api/control/connectors/{id}/sessions*`; explicit `--agent` required on all agent-scoped leaves | `--args-stdin` reads explicit JSON object on client; `connector call` treated as potential remote write | Never falls back to local default or local caller; preserves remote bindings and approval/grant checks |

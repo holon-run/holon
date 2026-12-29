@@ -303,51 +303,66 @@ fn control_prompt_records_structured_materialized_attachments_in_message_metadat
         Some("notes.txt")
     );
 
-    let prepared = crate::runtime::AgentMessageDeliveryService::prepare_operator_control_prompt(
-        crate::types::AgentMessageSendRequest {
-            target_agent_id: "acp-1".into(),
-            content: MessageBody::Text {
-                text: "look at this screenshot".into(),
+    let prepare = |declaration| {
+        crate::runtime::AgentMessageDeliveryService::prepare_operator_control_prompt(
+            crate::types::AgentMessageSendRequest {
+                target_agent_id: "acp-1".into(),
+                content: MessageBody::Text {
+                    text: "look at this screenshot".into(),
+                },
+                client_idempotency_key: "req-att-1".into(),
+                correlation_id: None,
+                causation_id: None,
+                requested_priority: Some(Priority::Interject),
+                forward: false,
+                reply_context_id: None,
             },
-            client_idempotency_key: "req-att-1".into(),
-            correlation_id: None,
-            causation_id: None,
-            requested_priority: Some(Priority::Interject),
-            forward: false,
-            reply_context_id: None,
-        },
-        crate::types::AgentMessageCallerContext {
-            caller_principal: "operator".into(),
-            caller_agent_id: None,
-            principal_kind: crate::types::AgentMessagePrincipalKind::Operator,
-            route: "operator_control".into(),
-            origin: MessageOrigin::Operator {
-                actor_id: None,
-                actor_display_name: None,
+            crate::types::AgentMessageCallerContext {
+                caller_principal: "operator".into(),
+                caller_agent_id: None,
+                principal_kind: crate::types::AgentMessagePrincipalKind::Operator,
+                route: "operator_control".into(),
+                origin: MessageOrigin::Operator {
+                    actor_id: None,
+                    actor_display_name: None,
+                },
+                authority_class: AuthorityClass::OperatorInstruction,
+                delivery_surface: MessageDeliverySurface::HttpControlPrompt,
+                admission_context: AdmissionContext::LocalProcess,
+                current_turn_id: None,
+                current_task_id: None,
+                current_work_item_id: None,
+                inherited_routing_context: None,
+                routing_activation_id: None,
             },
-            authority_class: AuthorityClass::OperatorInstruction,
-            delivery_surface: MessageDeliverySurface::HttpControlPrompt,
-            admission_context: AdmissionContext::LocalProcess,
-            current_turn_id: None,
-            current_task_id: None,
-            current_work_item_id: None,
-            inherited_routing_context: None,
-            routing_activation_id: None,
-        },
-        None,
-        materialized.text,
-        None,
-        Some("req-att-1".into()),
-        23,
-        materialized.attachments.clone(),
-    )
-    .unwrap();
+            None,
+            materialized.text.clone(),
+            None,
+            Some("req-att-1".into()),
+            23,
+            materialized.attachments.clone(),
+            ("user:session-owner".into(), declaration),
+        )
+        .unwrap()
+    };
 
+    let anonymous = prepare(None);
+    let plain = anonymous.message().metadata.as_ref().unwrap();
+    assert_eq!(plain["operator_principal"], "user:session-owner");
+    assert!(plain.get("declared_caller_agent_id").is_none());
+    let prepared = prepare(Some("local-agent"));
+    assert_eq!(prepared.delivery_id(), anonymous.delivery_id());
+    assert_eq!(prepared.message().origin, anonymous.message().origin);
+    let route = prepared.message().routing_context.as_ref().unwrap();
+    assert!(route.sender_agent_id.is_none());
+    assert!(route.reply_to_agent_id.is_none());
     let meta = prepared
         .message()
         .metadata
         .as_ref()
         .expect("message metadata");
+    assert_eq!(meta["operator_principal"], "user:session-owner");
+    assert_eq!(meta["declared_caller_agent_id"], "local-agent");
     let recorded = meta["materialized_attachments"]
         .as_array()
         .expect("materialized_attachments array");

@@ -111,6 +111,7 @@ impl AgentMessageDeliveryService<'_> {
         client_request_id: Option<String>,
         caption_utf8_bytes: usize,
         materialized_attachments: Vec<MaterializedPromptAttachment>,
+        (operator_principal, declared_caller): (String, Option<&str>),
     ) -> Result<PreparedAgentMessageDelivery> {
         let mut prepared = Self::prepare(request, caller)?;
         prepared.message.kind = MessageKind::OperatorPrompt;
@@ -119,9 +120,14 @@ impl AgentMessageDeliveryService<'_> {
         prepared.message.work_item_id = work_item_id;
         let mut metadata = serde_json::json!({
             "control": true,
+            "operator_principal": operator_principal,
             "client_request_id": client_request_id,
             "control_prompt_caption_utf8_bytes": caption_utf8_bytes,
         });
+        // Unverified trace only; never part of routing, admission or idempotency.
+        if let Some(id) = declared_caller {
+            metadata["declared_caller_agent_id"] = serde_json::json!(id);
+        }
         if !materialized_attachments.is_empty() {
             metadata["materialized_attachments"] = serde_json::to_value(materialized_attachments)?;
         }

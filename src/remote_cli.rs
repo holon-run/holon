@@ -287,7 +287,7 @@ pub fn sanitize_remote_invocation_context(
 pub fn validate_remote_command(
     profile_name: &str,
     command: &Commands,
-    caller_context: Option<&AgentInvocationContext>,
+    _caller_context: Option<&AgentInvocationContext>,
 ) -> Result<RemoteExecutionDisposition> {
     match command {
         Commands::Docs { .. }
@@ -306,7 +306,7 @@ pub fn validate_remote_command(
     }
 
     reject_local_only_branch(profile_name, command)?;
-    validate_remote_targets_and_inputs(profile_name, command, caller_context)?;
+    validate_remote_targets_and_inputs(profile_name, command)?;
 
     Ok(RemoteExecutionDisposition::Remote(profile_name.to_string()))
 }
@@ -661,26 +661,9 @@ pub fn classify_remote_skill_source(
     Ok(RemoteSkillSource::Named(trimmed.to_string()))
 }
 
-fn validate_remote_targets_and_inputs(
-    profile_name: &str,
-    command: &Commands,
-    caller_context: Option<&AgentInvocationContext>,
-) -> Result<()> {
+fn validate_remote_targets_and_inputs(profile_name: &str, command: &Commands) -> Result<()> {
     match command {
         Commands::Prompt { agent, .. } => {
-            if let Some(ctx) = caller_context {
-                return Err(usage_error(
-                    ErrorKind::InvalidValue,
-                    format!(
-                        "`holon --profile {profile_name} prompt` is reserved for direct human operator instructions \
-                         and cannot be invoked from an agent caller context (declared caller `{}`). \
-                         Use `holon --profile {profile_name} agent send --from <sender> <target> <message>` for asynchronous messaging, \
-                         `holon --profile {profile_name} agent invoke --from <sender> --agent <target> <message>` (or `--new-subagent`) for delegation, \
-                         or `holon --profile {profile_name} agent enqueue --agent <target> <text>` for internal follow-up",
-                        ctx.caller_agent_id
-                    ),
-                ));
-            }
             require_remote_agent_flag(profile_name, "holon prompt", agent.as_deref())?;
         }
         Commands::Tail { agent, .. } => {
@@ -1184,6 +1167,7 @@ fn validate_remote_targets_and_inputs(
                     agent.as_deref(),
                 )?;
             }
+            // Until #6054, omitting --from is an error, never an implicit prompt.
             Some(AgentCommands::Send {
                 target_agent_id,
                 from,
@@ -1194,7 +1178,7 @@ fn validate_remote_targets_and_inputs(
                         ErrorKind::MissingRequiredArgument,
                         format!(
                             "remote profile `{profile_name}` requires explicit `--from <SENDER_AGENT_ID>` for `holon agent send`; \
-                             even with a local caller context, remote sender roles are resolved on profile `{profile_name}`"
+                             for an operator instruction use `holon --profile {profile_name} prompt --agent <target> <text>`"
                         ),
                     ));
                 };
@@ -1202,7 +1186,8 @@ fn validate_remote_targets_and_inputs(
                     return Err(usage_error(
                         ErrorKind::InvalidValue,
                         format!(
-                            "remote profile `{profile_name}` does not resolve `--from self` for `holon agent send`"
+                            "remote profile `{profile_name}` does not resolve `--from self` for `holon agent send`; \
+                             specify `--from <SENDER_AGENT_ID>` on the remote, or use `prompt --agent <target>` for an operator instruction"
                         ),
                     ));
                 }
@@ -1220,7 +1205,7 @@ fn validate_remote_targets_and_inputs(
                         ErrorKind::MissingRequiredArgument,
                         format!(
                             "remote profile `{profile_name}` requires explicit `--from <CALLER_AGENT_ID>` for `holon agent invoke`; \
-                             even with a local caller context, remote delegator roles are resolved on profile `{profile_name}`"
+                             for an operator instruction use `holon --profile {profile_name} prompt --agent <target> <text>`"
                         ),
                     ));
                 };
@@ -1228,7 +1213,8 @@ fn validate_remote_targets_and_inputs(
                     return Err(usage_error(
                         ErrorKind::InvalidValue,
                         format!(
-                            "remote profile `{profile_name}` does not resolve `--from self` for `holon agent invoke`"
+                            "remote profile `{profile_name}` does not resolve `--from self` for `holon agent invoke`; \
+                             specify `--from <CALLER_AGENT_ID>` on the remote, or use `prompt --agent <target>` for an operator instruction"
                         ),
                     ));
                 }
@@ -1348,6 +1334,57 @@ fn validate_remote_targets_and_inputs(
         | Commands::ModelsDev { .. } => {}
     }
     Ok(())
+}
+
+/// Older servers silently ignore the tracing header. Never probe with a write.
+pub async fn verify_remote_prompt_provenance(client: &LocalClient) -> Result<()> {
+    let status = client.runtime_status().await.map_err(|error| error.context(
+        "cannot verify prompt provenance; check profile credentials and permissions or upgrade the remote daemon"
+    ))?;
+    if !status.ok
+        || status.control_protocol_version == 0
+        || !supports_prompt_provenance(&status.product_version, env!("HOLON_VERSION"))
+    {
+        return Err(anyhow!(
+            "remote daemon cannot confirm prompt provenance; upgrade to the same clean Git build or a stable remote daemon >= 0.66.0 before sending a prompt with a declared caller"
+        ));
+    }
+    Ok(())
+}
+
+fn supports_prompt_provenance(version: &str, client: &str) -> bool {
+    // build.rs appends the Git revision when available. Identical bare
+    // manifest versions alone do not distinguish pre- and post-fix builds.
+    let release = if let Some((release, suffix)) = version.split_once(" (") {
+        let Some(sha) = suffix.strip_suffix(')') else {
+            return false;
+        };
+        // Different uncommitted changes can produce the same `-dirty` ID.
+        if !(7..=64).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        if version == client {
+            return true;
+        }
+        release
+    } else {
+        version
+    };
+    let mut parts = release.strip_prefix('v').unwrap_or(release).split('.');
+    let mut core = [0_u64; 3];
+    for component in &mut core {
+        let Some(part) = parts.next() else {
+            return false;
+        };
+        if !part.bytes().all(|b| b.is_ascii_digit()) || (part.starts_with('0') && part.len() > 1) {
+            return false;
+        }
+        let Ok(value) = part.parse() else {
+            return false;
+        };
+        *component = value;
+    }
+    parts.next().is_none() && core >= [0, 66, 0]
 }
 
 /// Verify via read-only `/api/control/runtime/status` that the remote daemon includes the #5828
