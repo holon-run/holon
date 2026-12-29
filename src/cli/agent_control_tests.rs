@@ -446,7 +446,8 @@ fn agent_list_filters_and_tree_parse_and_help_distinguish_lineage_from_supervisi
         .render_long_help()
         .to_string();
     assert!(
-        send_help.contains("required outside agent mode")
+        send_help.contains("local: defaults to caller, required outside agent mode")
+            && send_help.contains("remote: omit for a cross-node message")
             && !send_help.contains("configured default agent in operator mode"),
         "unexpected send help: {send_help}"
     );
@@ -456,7 +457,8 @@ fn agent_list_filters_and_tree_parse_and_help_distinguish_lineage_from_supervisi
         .render_long_help()
         .to_string();
     assert!(
-        invoke_help.contains("required outside agent mode")
+        invoke_help.contains("local: defaults to caller, required outside agent mode")
+            && invoke_help.contains("remote: omit for a cross-node invocation")
             && !invoke_help.contains("configured default agent in operator mode"),
         "unexpected invoke help: {invoke_help}"
     );

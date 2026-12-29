@@ -764,7 +764,7 @@ fn classified_json_output_support(path: &[&str]) -> Option<JsonOutputSupport> {
         // `--output auto|json|text` families.
         ("docs", _) => OutputFormat,
         ("work-item", ["list"]) => OutputFormat,
-        ("agent", ["list" | "tree" | "send" | "invoke" | "enqueue"]) => OutputFormat,
+        ("agent", ["list" | "tree" | "send" | "invoke" | "invocation" | "enqueue"]) => OutputFormat,
         ("memory", ["search" | "get"]) => OutputFormat,
         ("timer", ["get"]) => OutputFormat,
         ("workspace", ["status" | "switch"]) => OutputFormat,
@@ -3030,7 +3030,7 @@ pub enum AgentCommands {
         /// Read the message body from stdin
         #[arg(long)]
         stdin: bool,
-        /// Sender agent ID (local: defaults to caller; remote: omit for a cross-node message)
+        /// Sender agent ID (local: defaults to caller, required outside agent mode; remote: omit for a cross-node message)
         #[arg(long, value_name = "AGENT_ID")]
         from: Option<String>,
         /// Forward the currently active admitted agent message route
@@ -3078,7 +3078,7 @@ pub enum AgentCommands {
         /// Read the initial message from stdin
         #[arg(long)]
         stdin: bool,
-        /// Caller agent ID (local: defaults to caller; remote: omit for a cross-node invocation)
+        /// Caller agent ID (local: defaults to caller, required outside agent mode; remote: omit for a cross-node invocation)
         #[arg(long, value_name = "AGENT_ID")]
         from: Option<String>,
         /// Existing target agent ID to invoke

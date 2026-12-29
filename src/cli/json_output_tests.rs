@@ -149,6 +149,7 @@ fn json_output_support_classifies_each_output_family() {
         &["agent", "tree"],
         &["agent", "send"],
         &["agent", "invoke"],
+        &["agent", "invocation"],
         &["agent", "enqueue"],
         &["memory", "search"],
         &["memory", "get"],

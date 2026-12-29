@@ -74,12 +74,12 @@ pub fn classify_leaf_remote_policy(path: &[&str]) -> Option<RemoteLeafPolicy> {
         ("events", ["stream"]) => RemoteSupported,
         ("events", ["tail"]) => RemoteConditional, // `--offline` is local-only
 
-        // Agent plane (all 27 leaves map to daemon HTTP/Control APIs; explicit target enforced on remote).
+        // Agent plane: daemon HTTP/Control APIs with explicit remote targets.
         (
             "agent",
             ["abort" | "create" | "delete" | "deletion-repair" | "deletions" | "enqueue" | "get"
-            | "invoke" | "list" | "promote" | "rename" | "repair" | "reset-callback" | "send"
-            | "start" | "status" | "stop" | "tree"],
+            | "invocation" | "invoke" | "list" | "promote" | "rename" | "repair" | "reset-callback"
+            | "send" | "start" | "status" | "stop" | "tree"],
         )
         | ("agent", ["acp-model", "clear" | "get" | "refresh" | "set"])
         | ("agent", ["model", "clear" | "get" | "set"])
@@ -1167,7 +1167,7 @@ fn validate_remote_targets_and_inputs(profile_name: &str, command: &Commands) ->
                     agent.as_deref(),
                 )?;
             }
-            // Until #6054, omitting --from is an error, never an implicit prompt.
+            // Omitting --from selects cross-node delivery, never an implicit prompt.
             Some(AgentCommands::Send {
                 target_agent_id,
                 from,

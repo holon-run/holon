@@ -69,6 +69,10 @@ fn every_cli_leaf_command_has_explicit_remote_policy() {
         Some(RemoteLeafPolicy::RemoteConditional)
     );
     assert_eq!(
+        classify_leaf_remote_policy(&["agent", "invocation"]),
+        Some(RemoteLeafPolicy::RemoteSupported)
+    );
+    assert_eq!(
         classify_leaf_remote_policy(&["serve"]),
         Some(RemoteLeafPolicy::LocalOnly)
     );
@@ -189,6 +193,7 @@ fn remote_static_outputs_remain_local_and_local_only_modes_fail_with_exit_2() {
 #[test]
 fn remote_requires_explicit_targets_and_rejects_self_filters() {
     let caller_a = caller("peer-a");
+    let caller_b = caller("peer-b");
 
     // Missing explicit target or `self` selector rejected with exit 2 even when caller A exists.
     for rejected in [
@@ -306,8 +311,8 @@ fn remote_requires_explicit_targets_and_rejects_self_filters() {
         vec!["holon", "--profile", "lab", "workspace", "list"],
         vec!["holon", "--profile", "lab", "workspace", "status"],
         vec!["holon", "--profile", "lab", "debug", "prompt", "hello"],
-        // Remote send/invoke require explicit `--from` even with valid local caller A.
-        vec!["holon", "--profile", "lab", "agent", "send", "peer-b", "hi"],
+        // Cross-node delivery requires an explicit existing target; self is never resolved.
+        vec!["holon", "--profile", "lab", "agent", "send", "self", "hi"],
         vec![
             "holon",
             "--profile",
@@ -326,7 +331,7 @@ fn remote_requires_explicit_targets_and_rejects_self_filters() {
             "agent",
             "invoke",
             "--agent",
-            "peer-b",
+            "self",
             "hi",
         ],
         vec![
@@ -392,8 +397,20 @@ fn remote_requires_explicit_targets_and_rejects_self_filters() {
     )
     .unwrap();
 
-    // Valid remote send/invoke/enqueue with caller A targeting explicit role B are allowed (not a conflict).
+    // Omitting --from selects cross-node delivery regardless of local caller context.
     for allowed in [
+        vec!["holon", "--profile", "lab", "agent", "send", "peer-b", "hi"],
+        vec![
+            "holon",
+            "--profile",
+            "lab",
+            "agent",
+            "invoke",
+            "--agent",
+            "peer-b",
+            "hi",
+        ],
+        vec!["holon", "--profile", "lab", "agent", "invocation", "inv_1"],
         vec![
             "holon",
             "--profile",
@@ -440,7 +457,7 @@ fn remote_requires_explicit_targets_and_rejects_self_filters() {
         ],
     ] {
         let cli = Cli::try_parse_from(&allowed).unwrap();
-        for ctx in [None, Some(&caller_a)] {
+        for ctx in [None, Some(&caller_a), Some(&caller_b)] {
             validate_cli_profile_matrix_with_caller(cli.profile.as_deref(), &cli.command, ctx)
                 .unwrap_or_else(|err| {
                     panic!("expected {allowed:?} with ctx={ctx:?} to pass: {err}")
