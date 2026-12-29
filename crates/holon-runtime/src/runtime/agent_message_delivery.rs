@@ -257,6 +257,7 @@ impl AgentMessageDeliveryService<'_> {
             .clone()
             .unwrap_or_else(|| caller.caller_principal.clone());
         let record = AgentMessageDeliveryRecord {
+            remote: None,
             delivery_id,
             target_agent_id: request.target_agent_id,
             message_chain_id: None,

@@ -392,7 +392,7 @@ Capability policy answers which stable tool families an agent may use.
 Message policy answers which principals may discover or send messages to the
 agent. The first implementation is deny-by-default and evaluates these grants:
 
-- authenticated operator control;
+- authenticated operator control (including cross-node message admission);
 - supervising parent;
 - peer invocation of active persistent independent agents;
 - explicitly authorized peer agents;

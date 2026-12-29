@@ -37,6 +37,7 @@ fn database() -> Result<Connection> {
 fn accepted(id: &str) -> AgentMessageDeliveryRecord {
     let now = "2026-11-26T00:00:00Z".parse().unwrap();
     AgentMessageDeliveryRecord {
+        remote: None,
         delivery_id: id.into(),
         target_agent_id: "recipient".into(),
         message_chain_id: None,

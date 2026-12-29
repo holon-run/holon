@@ -326,8 +326,8 @@
         }
       ],
       "tool_count": 18,
-      "tool_description_chars": 11806,
-      "tool_description_estimated_tokens": 3015,
+      "tool_description_chars": 12099,
+      "tool_description_estimated_tokens": 3090,
       "tool_names": [
         "WaitFor",
         "CreateWorkItem",
@@ -841,8 +841,8 @@
         }
       ],
       "tool_count": 4,
-      "tool_description_chars": 3408,
-      "tool_description_estimated_tokens": 878,
+      "tool_description_chars": 3701,
+      "tool_description_estimated_tokens": 953,
       "tool_names": [
         "ExecCommand",
         "ApplyPatch",
@@ -1054,8 +1054,8 @@
         }
       ],
       "tool_count": 18,
-      "tool_description_chars": 12713,
-      "tool_description_estimated_tokens": 3262,
+      "tool_description_chars": 13006,
+      "tool_description_estimated_tokens": 3337,
       "tool_names": [
         "AdvisoryDecision",
         "WaitFor",

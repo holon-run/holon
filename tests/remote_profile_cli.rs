@@ -717,7 +717,7 @@ async fn remote_messaging_provenance_audit_tui_and_compat_guard() -> Result<()> 
     assert_eq!(local.requests(), 0);
     assert_eq!(remote.requests(), 0);
 
-    // 2. Missing `--from` on remote send/invoke or missing `--agent` on remote enqueue,
+    // 2. Invalid remote roles, targets or missing `--agent` on remote enqueue,
     // and malformed/partial caller env -> exit 2, empty stdout, ZERO requests.
     for bad in [
         vec!["--profile", "remote", "prompt", "hi"],
@@ -750,8 +750,7 @@ async fn remote_messaging_provenance_audit_tui_and_compat_guard() -> Result<()> 
             B,
             "hi",
         ],
-        vec!["--profile", "remote", "agent", "send", B, "hi"],
-        vec!["--profile", "remote", "agent", "invoke", "--agent", B, "hi"],
+        vec!["--profile", "remote", "agent", "invocation", "../invalid"],
         vec![
             "--profile",
             "remote",
@@ -790,6 +789,141 @@ async fn remote_messaging_provenance_audit_tui_and_compat_guard() -> Result<()> 
     assert!(partial_out.stdout.is_empty());
     assert_eq!(local.requests(), 0);
     assert_eq!(remote.requests(), 0);
+
+    // Only the authenticated profile owns an invocation. Even a local namesake
+    // cannot turn this message into a peer route or inherit operator authority.
+    let args = [
+        "--profile",
+        "remote-paired",
+        "agent",
+        "invoke",
+        "--agent",
+        B,
+        "concurrent",
+    ];
+    let (first, second) = tokio::try_join!(
+        home.cli_json(Some(A), "runtime_instruction", &args),
+        home.cli_json(Some(A), "runtime_instruction", &args),
+    )?;
+    assert_ne!(first["invocation_id"], second["invocation_id"]);
+    assert_ne!(first["message_id"], second["message_id"]);
+    let id = first["invocation_id"].as_str().unwrap();
+    for target in ["does-not-exist", "bad/id"] {
+        let out = home
+            .command(
+                Some(A),
+                "runtime_instruction",
+                &[
+                    "--profile",
+                    "remote-paired",
+                    "agent",
+                    "send",
+                    target,
+                    "denied",
+                ],
+            )
+            .output()
+            .await?;
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+    }
+    for caller in [None, Some(A), Some(B), Some("absent-peer")] {
+        for invoke in [false, true] {
+            let args = if invoke {
+                vec![
+                    "--profile",
+                    "remote-paired",
+                    "agent",
+                    "invoke",
+                    "--agent",
+                    B,
+                    "cross-node",
+                ]
+            } else {
+                vec![
+                    "--profile",
+                    "remote-paired",
+                    "agent",
+                    "send",
+                    B,
+                    "cross-node",
+                ]
+            };
+            let accepted = home.cli_json(caller, "operator_instruction", &args).await?;
+            let messages = remote.host.runtime_db().messages().recent(Some(B), 20)?;
+            let msg = messages
+                .iter()
+                .find(|m| accepted["message_id"] == m.id)
+                .unwrap();
+            assert_eq!(msg.authority_class, AuthorityClass::RuntimeInstruction);
+            assert!(msg.routing_context.is_none());
+            assert_eq!(
+                msg.source_refs["remote_source"],
+                if caller.is_some() {
+                    "remote_agent"
+                } else {
+                    "remote_client"
+                }
+            );
+            assert_eq!(
+                msg.source_refs
+                    .get("declared_caller_agent_id")
+                    .map(String::as_str),
+                caller
+            );
+            assert_eq!(
+                msg.metadata.as_ref().unwrap()["agent_message_delivery"]["caller_principal"],
+                format!("user:{paired_user_id}")
+            );
+            assert_eq!(accepted.get("invocation_id").is_some(), invoke);
+            let id = accepted["delivery_id"].as_str().unwrap();
+            if invoke {
+                assert_eq!(accepted["invocation_id"], id);
+                for wait in ["10", "0"] {
+                    let result = home
+                        .cli_json(
+                            None,
+                            "operator_instruction",
+                            &[
+                                "--profile",
+                                "remote-paired",
+                                "agent",
+                                "invocation",
+                                id,
+                                "--wait-ms",
+                                wait,
+                            ],
+                        )
+                        .await?;
+                    assert_eq!(result["message_id"], msg.id);
+                    assert_eq!(result["status"], "pending");
+                }
+            }
+            let denied = home
+                .command(
+                    caller,
+                    "runtime_instruction",
+                    &[
+                        "--profile",
+                        if invoke { "remote" } else { "remote-paired" },
+                        "agent",
+                        "invocation",
+                        id,
+                    ],
+                )
+                .output()
+                .await?;
+            assert!(!denied.status.success());
+            assert!(denied.stdout.is_empty());
+        }
+    }
+    assert!(remote
+        .host
+        .runtime_db()
+        .messages()
+        .recent(Some(A), 1)?
+        .is_empty());
+    assert_eq!(local.requests(), 0);
 
     // 3. A terminal, Holon and external processes share each login. Neither
     // process markers nor inherited authority determine operator identity.
@@ -1036,6 +1170,18 @@ async fn remote_messaging_provenance_audit_tui_and_compat_guard() -> Result<()> 
         tx.save(&doc)?;
     }
     for profile in ["unknown-profile", "signed-out", "remote-paired"] {
+        for args in [
+            vec!["--profile", profile, "agent", "invocation", id],
+            vec!["--profile", profile, "agent", "send", B, "denied"],
+        ] {
+            let denied = home
+                .command(Some(A), "runtime_instruction", &args)
+                .output()
+                .await?;
+            assert!(!denied.status.success());
+            assert!(denied.stdout.is_empty());
+            assert!(!String::from_utf8_lossy(&denied.stderr).contains(&credential));
+        }
         let out = home
             .command(
                 Some(A),
@@ -1166,6 +1312,26 @@ async fn remote_messaging_provenance_audit_tui_and_compat_guard() -> Result<()> 
             &format!("tok-{label}"),
             "t",
         )?;
+        for args in [
+            vec!["--profile", &prof_name, "agent", "send", B, "no fallback"],
+            vec![
+                "--profile",
+                &prof_name,
+                "agent",
+                "invoke",
+                "--agent",
+                B,
+                "no fallback",
+            ],
+        ] {
+            let out = home
+                .command(None, "operator_instruction", &args)
+                .output()
+                .await?;
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("cross-node"));
+        }
         let args = ["--profile", &prof_name, "prompt", "--agent", B, "hi"];
         let refused = home
             .command(Some(A), "runtime_instruction", &args)

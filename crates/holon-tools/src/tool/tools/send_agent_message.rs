@@ -11,7 +11,9 @@ pub const NAME: &str = crate::tool::names::SEND_AGENT_MESSAGE;
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendAgentMessageArgs {
-    pub agent_id: String,
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub remote_reply: bool,
     pub message: String,
     #[serde(default)]
     pub forward: bool,

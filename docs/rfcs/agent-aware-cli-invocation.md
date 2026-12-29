@@ -162,9 +162,13 @@ not a human operator at the keyboard.
 
 This does not reclassify events, runtime instructions, or agent messages.
 It neither changes [operator transport ingress](remote-operator-transport-and-delivery.md)
-nor permits selecting operator authority via a message field. Use explicit
-remote `--from` for `agent send` or `agent invoke`; the CLI never substitutes
-one channel for another. Omitted profiles and `--profile local` retain local
+nor permits selecting operator authority via a message field. Explicit
+remote `--from` selects an existing remote sender. Without it, `agent send`
+and existing-target `agent invoke` transfer only the validated declaration
+(`remote_agent`, otherwise `remote_client`), not a local role, task or turn.
+The server does not look up a namesake. `agent invocation` reads by handle
+under the same login; see [examples](remote-tui-access.md#cross-node-messages-6054).
+Omitted profiles and `--profile local` retain local
 caller and sender rules.
 
 ## Local self-operation and non-interactive confirmation (#5470)

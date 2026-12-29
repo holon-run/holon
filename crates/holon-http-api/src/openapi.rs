@@ -339,6 +339,18 @@ fn component_schemas() -> Map<String, Value> {
         component_schema_with_refs::<ControlPromptRequest>(),
     );
     schemas.insert(
+        "RemoteMessageRequest".into(),
+        component_schema::<holon_client::wire::RemoteMessageRequest>(),
+    );
+    schemas.insert(
+        "RemoteMessageReceipt".into(),
+        component_schema_with_refs::<holon_client::wire::RemoteMessageReceipt>(),
+    );
+    schemas.insert(
+        "RemoteInvocation".into(),
+        component_schema::<holon_client::wire::RemoteInvocation>(),
+    );
+    schemas.insert(
         "ControlAgentSendMessageRequest".into(),
         component_schema::<holon_client::wire::ControlAgentSendMessageRequest>(),
     );

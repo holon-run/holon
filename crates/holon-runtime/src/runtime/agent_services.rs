@@ -116,6 +116,21 @@ impl AgentCreationService<'_> {
 }
 
 impl AgentMessagingService<'_> {
+    pub(crate) async fn reply_remote(
+        &self,
+        turn_id: &str,
+        selector: Option<&str>,
+        reply: String,
+    ) -> Result<serde_json::Value> {
+        let _admission = self.runtime.execution_admission_lease()?;
+        let agent = self.runtime.agent_id().await?;
+        self.runtime
+            .inner
+            .runtime_db
+            .agent_message_deliveries()
+            .reply_remote(&agent, turn_id, selector, reply)
+    }
+
     pub async fn send(
         &self,
         request: AgentMessageSendRequest,

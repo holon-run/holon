@@ -30,6 +30,20 @@ Routing decides who receives a reply; it does not decide which delivery
 allowance is charged. Delivery chains and their shared allowance are defined by
 [agent identity relations and message delivery](./agent-identity-relations-and-message-delivery.md).
 
+## Remote invocation replies (#6054)
+
+An authenticated remote message has no local sender or peer reply route.
+Send cannot be answered implicitly. For invoke use `SendAgentMessage` with
+`remote_reply: true`, `message`, and no `agent_id` or forwarding. Select the
+admitted original `reply_context_id` when multiple routes exist. A claimed
+name or invocation ID cannot select a recipient. The same live turn, batch
+and durable delivery checks apply; stale contexts cannot settle a call.
+The target's delivery row binds principal, incarnation and original message
+in the queue transaction. Its ID doubles as the invoke handle. The first
+explicit reply commits on that row only, independent of task or turn outcome.
+Restart preserves it; target deletion retires it with the delivery ledger.
+See [query and wait examples](remote-tui-access.md#cross-node-messages-6054).
+
 ## Forwarding semantics
 
 For a direct delivery, the immediate sender is also the default reply target.

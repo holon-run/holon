@@ -4052,6 +4052,53 @@ async fn resolve_control_invocation_driver(
     Ok((driver, acp_model))
 }
 
+pub(super) async fn remote_message(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ApiJson(request): ApiJson<holon_client::wire::RemoteMessageRequest>,
+) -> Result<Json<holon_client::wire::RemoteMessageReceipt>, (StatusCode, Json<Value>)> {
+    let admission =
+        super::control_admission(&headers, &state).map_err(authentication_error_response)?;
+    let declared = declared_control_caller(&headers)?.map(str::to_owned);
+    if request.message.trim().is_empty()
+        || request.target_agent_id == "self"
+        || holon_domain::ids::validate_agent_id_format(&request.target_agent_id).is_err()
+    {
+        return Err(bad_request("invalid message or remote target"));
+    }
+    let receipt = state
+        .host
+        .remote_message(
+            operator_principal(admission),
+            request.target_agent_id,
+            request.message,
+            declared,
+            request.invoke,
+        )
+        .await
+        .map_err(|_| not_found("remote message target unavailable"))?;
+    Ok(Json(holon_client::wire::RemoteMessageReceipt {
+        invocation_id: request.invoke.then(|| receipt.delivery_id.clone()),
+        delivery: receipt,
+    }))
+}
+
+pub(super) async fn remote_invocation(
+    Path(id): Path<String>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let admission =
+        super::control_admission(&headers, &state).map_err(authentication_error_response)?;
+    declared_control_caller(&headers)?;
+    state
+        .host
+        .remote_invocation(&operator_principal(admission), &id)
+        .map_err(error_response)?
+        .map(Json)
+        .ok_or_else(|| not_found("remote invocation unavailable"))
+}
+
 pub async fn control_send_agent_message(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,
