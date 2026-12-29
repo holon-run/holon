@@ -2807,8 +2807,9 @@ pub enum AgentCommands {
     /// Inspect or explicitly repair historical deletion limbo (default dry-run;
     /// --apply requires the full evidence snapshot and confirmation token, or
     /// --all-stopped --confirmation-token for short-transaction batch repair).
-    /// finish_deleted_cleanup clears all local cursors, notifications and
-    /// inbox entries for the sealed ID, across observers and incarnations.
+    /// finish_deleted_cleanup clears all local cursors, notifications, inbox
+    /// entries, and target-scoped deletion_quiesce / agent_recreated audit rows
+    /// for the sealed ID across observers and incarnations (unrecoverable once applied).
     #[command(name = "deletion-repair")]
     DeletionRepair {
         #[arg(

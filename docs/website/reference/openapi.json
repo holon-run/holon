@@ -4247,6 +4247,27 @@
               "sealed_id_cleanup": {
                 "description": "All local projections cleared for the sealed ID, across observers and incarnations.",
                 "properties": {
+                  "agent_recreated_audits": {
+                    "default": 0,
+                    "description": "Target-scoped (`audit_events.agent_id = <agent_id>`) `agent_recreated`\n rows across incarnations queued for permanent deletion (#6047).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "audit_erasure_notice": {
+                    "description": "Explicit warning when target-scoped lifecycle `audit_events` rows will\n be permanently erased; only the sanitized host-scoped summary survives commit.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "deletion_quiesce_audits": {
+                    "default": 0,
+                    "description": "Target-scoped (`audit_events.agent_id = <agent_id>`) `deletion_quiesce`\n rows across incarnations queued for permanent deletion (#6047).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
                   "inbox_causes": {
                     "format": "uint64",
                     "minimum": 0,
@@ -4261,6 +4282,11 @@
                     "format": "uint64",
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "irreversible_audit_erasure": {
+                    "default": false,
+                    "description": "True when one or more target-scoped lifecycle `audit_events` rows will\n be permanently deleted without payload archival.",
+                    "type": "boolean"
                   },
                   "notifications": {
                     "format": "uint64",
@@ -9418,6 +9444,27 @@
               "sealed_id_cleanup": {
                 "description": "All local projections cleared for the sealed ID, across observers and incarnations.",
                 "properties": {
+                  "agent_recreated_audits": {
+                    "default": 0,
+                    "description": "Target-scoped (`audit_events.agent_id = <agent_id>`) `agent_recreated`\n rows across incarnations queued for permanent deletion (#6047).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "audit_erasure_notice": {
+                    "description": "Explicit warning when target-scoped lifecycle `audit_events` rows will\n be permanently erased; only the sanitized host-scoped summary survives commit.",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "deletion_quiesce_audits": {
+                    "default": 0,
+                    "description": "Target-scoped (`audit_events.agent_id = <agent_id>`) `deletion_quiesce`\n rows across incarnations queued for permanent deletion (#6047).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
                   "inbox_causes": {
                     "format": "uint64",
                     "minimum": 0,
@@ -9432,6 +9479,11 @@
                     "format": "uint64",
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "irreversible_audit_erasure": {
+                    "default": false,
+                    "description": "True when one or more target-scoped lifecycle `audit_events` rows will\n be permanently deleted without payload archival.",
+                    "type": "boolean"
                   },
                   "notifications": {
                     "format": "uint64",
@@ -37332,6 +37384,27 @@
                   "sealed_id_cleanup": {
                     "description": "All local projections cleared for the sealed ID, across observers and incarnations.",
                     "properties": {
+                      "agent_recreated_audits": {
+                        "default": 0,
+                        "description": "Target-scoped (`audit_events.agent_id = <agent_id>`) `agent_recreated`\n rows across incarnations queued for permanent deletion (#6047).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "audit_erasure_notice": {
+                        "description": "Explicit warning when target-scoped lifecycle `audit_events` rows will\n be permanently erased; only the sanitized host-scoped summary survives commit.",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "deletion_quiesce_audits": {
+                        "default": 0,
+                        "description": "Target-scoped (`audit_events.agent_id = <agent_id>`) `deletion_quiesce`\n rows across incarnations queued for permanent deletion (#6047).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
                       "inbox_causes": {
                         "format": "uint64",
                         "minimum": 0,
@@ -37346,6 +37419,11 @@
                         "format": "uint64",
                         "minimum": 0,
                         "type": "integer"
+                      },
+                      "irreversible_audit_erasure": {
+                        "default": false,
+                        "description": "True when one or more target-scoped lifecycle `audit_events` rows will\n be permanently deleted without payload archival.",
+                        "type": "boolean"
                       },
                       "notifications": {
                         "format": "uint64",

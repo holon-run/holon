@@ -8,6 +8,9 @@ use crate::types::{AgentDeletionMode, AgentDeletionRequiredInput};
 use holon_domain::SealedIdCleanup;
 use rusqlite::types::ValueRef;
 
+pub(super) const AUDIT_ERASURE_NOTICE: &str =
+    "Target-scoped deletion_quiesce and agent_recreated audit_events rows for this sealed agent_id across all incarnations will be permanently deleted without payload archival and cannot be recovered after commit; only the host-scoped cleanup summary will be retained.";
+
 pub(super) struct Assessment {
     pub counts: SealedIdCleanup,
     pub digest: String,
@@ -89,19 +92,26 @@ fn known_schema(tx: &Transaction<'_>) -> Result<bool> {
             let normalized = ddl.split_whitespace().collect::<String>();
             found = normalized.matches("references").count() == 1
                 && normalized.ends_with("foreignkey(principal_id,brief_id)referencesoperator_inbox_recent(principal_id,brief_id)ondeletecascade)");
-        } else if SEALED_PROJECTIONS
-            .into_iter()
-            .chain(["operator_inbox_causes"])
-            .any(|target| {
-                if kind == "trigger" {
-                    table.eq_ignore_ascii_case(target)
-                } else {
-                    // The inbox itself references briefs. Only inbound
-                    // edges can cascade when deleting an inbox row.
-                    ddl.split_once("references")
-                        .is_some_and(|(_, references)| references.contains(target))
-                }
-            })
+        } else if (kind == "trigger"
+            && table.eq_ignore_ascii_case("audit_events")
+            && ddl.contains("delete"))
+            || (kind == "table"
+                && ddl
+                    .split_once("references")
+                    .is_some_and(|(_, references)| references.contains("audit_events")))
+            || SEALED_PROJECTIONS
+                .into_iter()
+                .chain(["operator_inbox_causes"])
+                .any(|target| {
+                    if kind == "trigger" {
+                        table.eq_ignore_ascii_case(target)
+                    } else {
+                        // The inbox itself references briefs. Only inbound
+                        // edges can cascade when deleting an inbox row.
+                        ddl.split_once("references")
+                            .is_some_and(|(_, references)| references.contains(target))
+                    }
+                })
         {
             return Ok(false);
         }
@@ -115,7 +125,7 @@ fn known_cascades(tx: &Transaction<'_>) -> Result<bool> {
          FROM sqlite_schema s JOIN pragma_foreign_key_list(s.name) f
          WHERE s.type='table' AND lower(f.\"table\") IN
          ('agent_brief_read_cursors','memory_index_cursors','operator_notifications',
-          'operator_inbox_recent','operator_inbox_causes') ORDER BY f.seq",
+          'operator_inbox_recent','operator_inbox_causes','audit_events') ORDER BY f.seq",
     )?;
     let mut rows = statement.query([])?;
     for (seq, key) in ["principal_id", "brief_id"].iter().enumerate() {
@@ -169,12 +179,35 @@ pub(super) fn inspect(
     }
     let [read_cursors, index_cursors, notifications, inbox_records] = counts;
     let inbox_causes = snapshot(tx,id,&mut hash,"SELECT c.* FROM operator_inbox_causes c JOIN operator_inbox_recent r USING(principal_id,brief_id) WHERE r.agent_id=?1 ORDER BY c.rowid")?;
+    let (deletion_quiesce_audits, agent_recreated_audits) = if table_exists_tx(tx, "audit_events")?
+    {
+        let quiesce = snapshot(
+                tx,
+                id,
+                &mut hash,
+                "SELECT rowid, * FROM audit_events WHERE agent_id = ?1 AND kind = 'deletion_quiesce' ORDER BY rowid",
+            )?;
+        let recreated = snapshot(
+                tx,
+                id,
+                &mut hash,
+                "SELECT rowid, * FROM audit_events WHERE agent_id = ?1 AND kind = 'agent_recreated' ORDER BY rowid",
+            )?;
+        (quiesce, recreated)
+    } else {
+        (0, 0)
+    };
+    let irreversible_audit_erasure = deletion_quiesce_audits > 0 || agent_recreated_audits > 0;
     a.counts = SealedIdCleanup {
         read_cursors,
         index_cursors,
         notifications,
         inbox_records,
         inbox_causes,
+        deletion_quiesce_audits,
+        agent_recreated_audits,
+        irreversible_audit_erasure,
+        audit_erasure_notice: irreversible_audit_erasure.then(|| AUDIT_ERASURE_NOTICE.to_owned()),
     };
     for (table, sql) in [
         (
@@ -278,9 +311,20 @@ pub(super) fn apply(
     facts: &RepairFacts,
 ) -> Result<AgentDeletionRepairResponse> {
     let job = facts.job.as_ref().context("missing sealed cleanup job")?;
+    let sealed = facts
+        .deleted_finish
+        .as_ref()
+        .context("missing sealed cleanup assessment")?;
     let now = Utc::now();
     ensure!(known_cascades(tx)?, "unknown sealed cleanup cascade");
-    purge_sealed_projections_tx(tx, id, facts.identity.incarnation, now)?;
+    purge_sealed_projections_tx(
+        tx,
+        id,
+        facts.identity.incarnation,
+        sealed.counts.deletion_quiesce_audits,
+        sealed.counts.agent_recreated_audits,
+        now,
+    )?;
     let (identity, completed) = super::super::repositories::finalize_deletion_job_tx(tx, job)?;
     ensure!(
         identity.status == AgentRegistryStatus::Deleted

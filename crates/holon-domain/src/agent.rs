@@ -1926,6 +1926,22 @@ pub struct SealedIdCleanup {
     pub notifications: u64,
     pub inbox_records: u64,
     pub inbox_causes: u64,
+    /// Target-scoped (`audit_events.agent_id = <agent_id>`) `deletion_quiesce`
+    /// rows across incarnations queued for permanent deletion (#6047).
+    #[serde(default)]
+    pub deletion_quiesce_audits: u64,
+    /// Target-scoped (`audit_events.agent_id = <agent_id>`) `agent_recreated`
+    /// rows across incarnations queued for permanent deletion (#6047).
+    #[serde(default)]
+    pub agent_recreated_audits: u64,
+    /// True when one or more target-scoped lifecycle `audit_events` rows will
+    /// be permanently deleted without payload archival.
+    #[serde(default)]
+    pub irreversible_audit_erasure: bool,
+    /// Explicit warning when target-scoped lifecycle `audit_events` rows will
+    /// be permanently erased; only the sanitized host-scoped summary survives commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_erasure_notice: Option<String>,
 }
 
 /// Read-only preflight classification for explicit safe cleanup of an ephemeral

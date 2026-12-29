@@ -1085,3 +1085,246 @@ async fn deletion_list_detail_repair_and_admission_stay_consistent_over_http() {
 
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn http_deleted_cleanup_repair_previews_and_purges_lifecycle_audits() {
+    let (_home, host, tcp_app, _local_app) = auth_host_and_apps();
+    let db = host.runtime_db();
+    let target = "http-sealed-6047";
+
+    // Create and cleanly delete once so canonical relations, retired reservation,
+    // and tombstone exist, then seed the isomorphic #6047 stalled state.
+    host.spawn_daemon_deletion_coordinator();
+    let _created = host
+        .create_public_named_agent(target, None, None, None)
+        .await
+        .unwrap();
+    let (_, _, _) = host
+        .begin_public_agent_deletion(target, false, "operator")
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Ok((_, Some(j))) = host.operator_agent_deletion_status(target) {
+                if j.status == AgentDeletionStatus::Completed {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let now = Utc::now();
+    let mut tombstone = host.agent_identity_record(target).unwrap().unwrap();
+    tombstone.incarnation = 2;
+    tombstone.revision = 5;
+    let mut job = db
+        .agent_deletions()
+        .latest_for_agent(target)
+        .unwrap()
+        .unwrap();
+    job.deletion_id = "agentdel_http_6047".into();
+    job.mode = crate::types::AgentDeletionMode::CleanupRepair;
+    job.expected_identity_revision = 5;
+    job.status = AgentDeletionStatus::NeedsAttention;
+    job.phase = AgentDeletionPhase::Finalize;
+    job.completed_at = Some(now - chrono::Duration::days(2));
+    job.required_input = Some(crate::types::AgentDeletionRequiredInput::RepairReconcile);
+    job.last_error = Some("private history cleanup proof is missing".into());
+
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE agent_identities SET payload_json = ?2 WHERE agent_id = ?1",
+            rusqlite::params![target, serde_json::to_string(&tombstone)?],
+        )?;
+        tx.execute("DELETE FROM agent_deletion_jobs WHERE agent_id = ?1", [target])?;
+        tx.execute(
+            "INSERT INTO agent_deletion_jobs
+               (deletion_id, agent_id, status, phase, created_at, updated_at, completed_at, payload_json)
+             VALUES (?1, ?2, 'needs_attention', 'finalize', ?3, ?3, ?4, ?5)",
+            rusqlite::params![
+                &job.deletion_id,
+                target,
+                job.created_at.to_rfc3339(),
+                job.completed_at.unwrap().to_rfc3339(),
+                serde_json::to_string(&job)?,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM runtime_metadata WHERE key = ?1",
+            [format!("agent_deletion_cleanup:{target}")],
+        )?;
+        tx.execute(
+            "INSERT INTO agent_brief_read_cursors
+               (principal_id, visibility_scope_id, agent_id, event_log_epoch,
+                read_through_event_seq, revision, updated_at)
+             VALUES ('operator', 'private', ?1, 'epoch-http', 3, 1, '2026-10-22T04:07:00Z')",
+            [target],
+        )?;
+        tx.execute(
+            "INSERT INTO audit_events
+               (audit_event_id, event_seq, agent_id, kind, created_at, data_json, identity_incarnation)
+             VALUES
+               ('http_evt_q1', 1, ?1, 'deletion_quiesce', '2026-10-22T04:07:03.538Z',
+                '{\"secret\":\"HTTP_QUIESCE_SECRET_1\"}', NULL),
+               ('http_evt_rec', 2, ?1, 'agent_recreated', '2026-10-22T04:07:08.793Z',
+                '{\"incarnation\":2,\"secret\":\"HTTP_RECREATED_SECRET\"}', 2),
+               ('http_evt_q2', 3, ?1, 'deletion_quiesce', '2026-10-24T01:55:34.727Z',
+                '{\"secret\":\"HTTP_QUIESCE_SECRET_2\"}', NULL),
+               ('http_evt_other', 1, 'other-http-agent', 'deletion_quiesce', '2026-10-24T01:55:34.727Z',
+                '{\"agent_id\":\"other-http-agent\"}', NULL)",
+            [target],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let uri = format!("/api/control/agents/{target}/deletion/repair");
+
+    // 1. GET read-only preview returns both audit counts and irreversibility notice with zero writes.
+    let (status, preview) =
+        send_json(&tcp_app, "GET", &uri, Some("op-secret-5602"), None, None).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["diagnostic"]["safe_to_repair"], true);
+    assert_eq!(
+        preview["diagnostic"]["next_action"],
+        "finish_deleted_cleanup"
+    );
+    assert_eq!(
+        preview["diagnostic"]["sealed_id_cleanup"]["read_cursors"],
+        1
+    );
+    assert_eq!(
+        preview["diagnostic"]["sealed_id_cleanup"]["deletion_quiesce_audits"],
+        2
+    );
+    assert_eq!(
+        preview["diagnostic"]["sealed_id_cleanup"]["agent_recreated_audits"],
+        1
+    );
+    assert_eq!(
+        preview["diagnostic"]["sealed_id_cleanup"]["irreversible_audit_erasure"],
+        true
+    );
+    assert!(
+        preview["diagnostic"]["sealed_id_cleanup"]["audit_erasure_notice"]
+            .as_str()
+            .is_some_and(|s| s.contains("cannot be recovered"))
+    );
+    let preview_str = preview.to_string();
+    assert!(!preview_str.contains("HTTP_QUIESCE_SECRET_1"));
+    assert!(!preview_str.contains("HTTP_RECREATED_SECRET"));
+    assert!(!preview_str.contains("HTTP_QUIESCE_SECRET_2"));
+
+    // 2. POST with wrong confirmation token returns 409 Conflict without deleting any rows.
+    let mut apply_body = json!({
+        "expected_incarnation": preview["diagnostic"]["expected_incarnation"],
+        "deletion_id": preview["diagnostic"]["deletion_id"],
+        "observed_phase": preview["diagnostic"]["observed_phase"],
+        "identity_revision": preview["diagnostic"]["identity_revision"],
+        "job_revision": preview["diagnostic"]["job_revision"],
+        "evidence_revision": preview["diagnostic"]["evidence_revision"],
+        "evidence_hash": preview["diagnostic"]["evidence_hash"],
+        "confirmation_token": format!("deleted_cleanup_repair:{}", "0".repeat(64)),
+        "apply": true
+    });
+    let (bad_status, _bad_resp) = send_json(
+        &tcp_app,
+        "POST",
+        &uri,
+        Some("op-secret-5602"),
+        None,
+        Some(apply_body.clone()),
+    )
+    .await;
+    assert_eq!(bad_status, StatusCode::CONFLICT);
+    let target_rows_before: i64 = db
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1",
+            [target],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(target_rows_before, 3);
+
+    // 3. POST with matching confirmation token converges the job, clears target private audits,
+    //    is idempotent on replay, and unblocks HTTP same-ID agent creation.
+    apply_body["confirmation_token"] = preview["diagnostic"]["confirmation_token"].clone();
+    let (ok_status, applied) = send_json(
+        &tcp_app,
+        "POST",
+        &uri,
+        Some("op-secret-5602"),
+        None,
+        Some(apply_body.clone()),
+    )
+    .await;
+    assert_eq!(ok_status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["idempotent"], false);
+    assert_eq!(applied["after"]["deletion_status"], "completed");
+    let applied_str = applied.to_string();
+    assert!(!applied_str.contains("HTTP_QUIESCE_SECRET_1"));
+    assert!(!applied_str.contains("HTTP_RECREATED_SECRET"));
+
+    let (replay_status, replay) = send_json(
+        &tcp_app,
+        "POST",
+        &uri,
+        Some("op-secret-5602"),
+        None,
+        Some(apply_body.clone()),
+    )
+    .await;
+    assert_eq!(replay_status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["applied"], true);
+    assert_eq!(replay["idempotent"], true);
+
+    let (other_rows, target_rows): (i64, i64) = db
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM audit_events WHERE agent_id = 'other-http-agent'),
+                (SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1)",
+            [target],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(other_rows, 1);
+    assert_eq!(target_rows, 0);
+
+    let (create_status, created_resp) = send_json(
+        &tcp_app,
+        "POST",
+        &format!("/api/control/agents/{target}/create"),
+        Some("op-secret-5602"),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert!(
+        matches!(create_status, StatusCode::OK | StatusCode::ACCEPTED),
+        "status={create_status} body={created_resp}"
+    );
+    assert_eq!(created_resp["identity"]["incarnation"], 3, "{created_resp}");
+
+    let (stale_after_recreate, _) = send_json(
+        &tcp_app,
+        "POST",
+        &uri,
+        Some("op-secret-5602"),
+        None,
+        Some(apply_body),
+    )
+    .await;
+    assert_eq!(stale_after_recreate, StatusCode::CONFLICT);
+
+    host.shutdown().await.unwrap();
+}
