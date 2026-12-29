@@ -287,7 +287,11 @@ Within `prefetch_family_batch_tx` (`input_evidence_snapshot.rs`, chunk size up t
     from `4` in Stage 2A).
   - Operators can independently tune or revert this limit via
     `runtime.db_readers.preparation_max_connections` without changing code or
-    schema.
+    schema. When `preparation_max_connections` is omitted alongside a persisted
+    `ordinary_max_connections` in `57..=60`, configuration resolution preserves
+    the legacy fallback of `4` so pre-upgrade configurations remain valid within
+    the `64`-connection ceiling, while explicit pairs exceeding `64` are still
+    rejected.
 
 ## Database Schema & Index Discussion (No DB Changes in Phase 1)
 

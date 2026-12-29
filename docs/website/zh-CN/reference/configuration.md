@@ -40,7 +40,10 @@ Unix socket 时，只有显式设置了 `HOLON_HTTP_ADDR` 才会尝试 TCP。如
 | `runtime.db_readers.ordinary_max_connections` | 正整数 | `16` | 普通读池的连接上限 |
 | `runtime.db_readers.preparation_max_connections` | 正整数 | `8` | 准备阶段保留读池的连接上限 |
 
-两项都必须为正整数，合计不超过 **64**。一个 Host 内的所有 Agent 共享这两个池，
+两项都必须为正整数，合计不超过 **64**。当省略
+`runtime.db_readers.preparation_max_connections` 且 `ordinary_max_connections`
+设为 `57`–`60` 时，缺省解析沿用旧默认值 `4` 以兼容既有持久化配置并保持总上限不超
+64；显式配置合计超过 64（或省略准备池且普通池大于 60）仍会被拒绝。一个 Host 内的所有 Agent 共享这两个池，
 不会按 Agent 分别分配。连接按需增长，空闲后保留复用；专用写队列仍串行执行。
 更大的上限允许更多 SQL 并发，也可能增加内存、文件描述符和磁盘负载，不能代替慢查询
 或写锁问题的修复。
