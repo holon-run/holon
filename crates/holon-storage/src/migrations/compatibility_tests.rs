@@ -384,12 +384,303 @@ fn v158_to_v159_operator_index_is_additive_and_skips_backup() -> Result<()> {
 }
 
 #[test]
+fn v159_to_v160_tool_cache_header_index_covers_production_sql_reduces_overflow_reads_rolls_back_and_supports_bidirectional_writes(
+) -> Result<()> {
+    fn db_status_counter(conn: &Connection, op: i32, reset: bool) -> i32 {
+        let mut current = 0i32;
+        let mut highwater = 0i32;
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_db_status(
+                conn.handle(),
+                op,
+                &mut current,
+                &mut highwater,
+                i32::from(reset),
+            )
+        };
+        assert_eq!(rc, rusqlite::ffi::SQLITE_OK);
+        current
+    }
+
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("stage2b_v160.sqlite");
+    let mut db = Connection::open(&db_path)?;
+    db.execute_batch("PRAGMA page_size = 4096; PRAGMA journal_mode = WAL;")?;
+    ensure_migration_table(&db)?;
+    for step in MIGRATIONS
+        .iter()
+        .filter(|m| m.version < TOOL_EXECUTIONS_CACHE_HEADER_INDEX_VERSION)
+    {
+        apply_migration(&mut db, step, |_, _| Ok(()))?;
+    }
+    let plan = inspect_upgrade(&db)?;
+    assert_eq!(plan.current, 159);
+    assert!(!plan.verified_backup);
+
+    // Populate 16 overflow-spilling tool_executions rows (256 KiB payload_json
+    // each = ~64 overflow pages per row, with identity_incarnation and
+    // input_evidence_revision stored physically after payload_json), plus
+    // 1 foreign-incarnation row and 1 legacy NULL-incarnation row.
+    let large_payload = format!(r#"{{"id":"t","out":"{}"}}"#, "x".repeat(256 * 1024));
+    let mut ids = Vec::new();
+    {
+        let tx = db.transaction()?;
+        for i in 0..16 {
+            let id = format!("tool_overflow_{i:02}");
+            tx.execute(
+                "INSERT INTO tool_executions (
+                    evidence_id, agent_id, turn_id, kind, created_at,
+                    payload_json, content_hash, identity_incarnation,
+                    input_evidence_revision, input_evidence_birth_seq
+                 ) VALUES (?1, 'agent', 'turn-1', 'ExecCommand',
+                           '2026-12-29T00:00:00Z', ?2, 'sha256:ovf', 1, ?3, ?3)",
+                rusqlite::params![id, large_payload, i64::from(i + 1)],
+            )?;
+            ids.push(id);
+        }
+        tx.execute(
+            "INSERT INTO tool_executions (
+                evidence_id, agent_id, turn_id, kind, created_at,
+                payload_json, content_hash, identity_incarnation,
+                input_evidence_revision, input_evidence_birth_seq
+             ) VALUES ('tool_foreign_inc', 'agent', 'turn-2', 'ExecCommand',
+                       '2026-12-29T00:00:01Z', ?1, 'sha256:foreign', 2, 7, 17)",
+            rusqlite::params![large_payload],
+        )?;
+        ids.push("tool_foreign_inc".to_owned());
+        tx.execute(
+            "INSERT INTO tool_executions (
+                evidence_id, agent_id, turn_id, kind, created_at,
+                payload_json, content_hash, identity_incarnation,
+                input_evidence_revision, input_evidence_birth_seq
+             ) VALUES ('tool_legacy_null', 'agent', 'turn-0', 'ExecCommand',
+                       '2026-12-28T00:00:00Z', ?1, 'sha256:legacy', NULL, NULL, NULL)",
+            rusqlite::params![large_payload],
+        )?;
+        ids.push("tool_legacy_null".to_owned());
+        tx.commit()?;
+    }
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+
+    let placeholders = (3..3 + ids.len())
+        .map(|idx| format!("?{idx}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // Exact production Step-1 cache-header SQL from `prefetch_family_batch_cached_tx`.
+    let production_header_sql = format!(
+        "SELECT
+            r.evidence_id,
+            r.content_hash,
+            r.created_at,
+            CASE WHEN r.identity_incarnation=?2 THEN r.input_evidence_revision ELSE NULL END
+         FROM tool_executions r
+         WHERE r.agent_id=?1 AND r.evidence_id IN ({placeholders})"
+    );
+    let build_params = || {
+        let mut params = Vec::with_capacity(ids.len() + 2);
+        params.push(rusqlite::types::Value::Text("agent".to_owned()));
+        params.push(rusqlite::types::Value::Integer(1));
+        for id in &ids {
+            params.push(rusqlite::types::Value::Text(id.clone()));
+        }
+        params
+    };
+
+    let measure_cold_and_warm = || -> Result<(i32, i32, i32, std::collections::BTreeMap<String, Option<u64>>)> {
+        let reader = Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        reader.execute_batch("PRAGMA cache_size = -16384;")?;
+        let mut out = std::collections::BTreeMap::new();
+        {
+            let mut stmt = reader.prepare(&production_header_sql)?;
+            // Reset after `prepare()` so `sqlite_schema` parsing on initial
+            // connection open does not pollute pure query page-read counts.
+            let _ = db_status_counter(&reader, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS, true);
+            let _ = db_status_counter(&reader, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_HIT, true);
+            let rows = stmt.query_map(rusqlite::params_from_iter(build_params()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<u64>>(3)?))
+            })?;
+            for row in rows {
+                let (id, rev) = row?;
+                out.insert(id, rev);
+            }
+        }
+        let cold_misses = db_status_counter(&reader, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS, true);
+        let _ = db_status_counter(&reader, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_HIT, true);
+        {
+            let mut stmt = reader.prepare(&production_header_sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(build_params()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<u64>>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let _ = row?;
+            }
+        }
+        let warm_misses = db_status_counter(&reader, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS, true);
+        let warm_hits = db_status_counter(&reader, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_HIT, true);
+        Ok((cold_misses, warm_misses, warm_hits, out))
+    };
+
+    let (before_cold_misses, before_warm_misses, before_warm_hits, before_rows) =
+        measure_cold_and_warm()?;
+    assert_eq!(before_rows.len(), 18);
+    assert!(
+        before_cold_misses > 500,
+        "pre-v160 overflow-spilling rows must traverse overflow chains (got {before_cold_misses} misses)"
+    );
+    assert_eq!(before_warm_misses, 0);
+
+    // Measure pre-v160 write pages for an 8-row insert batch.
+    let _ = db_status_counter(&db, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE, true);
+    {
+        let tx = db.transaction()?;
+        for i in 0..8 {
+            tx.execute(
+                "INSERT INTO tool_executions (
+                    evidence_id, agent_id, turn_id, kind, created_at,
+                    payload_json, content_hash, identity_incarnation,
+                    input_evidence_revision, input_evidence_birth_seq
+                 ) VALUES (?1, 'agent-write', 'turn-w', 'ExecCommand',
+                           '2026-12-29T00:01:00Z', '{\"ok\":true}', 'sha256:w', 1, 1, ?2)",
+                rusqlite::params![format!("pre_w_{i}"), i64::from(i + 1)],
+            )?;
+        }
+        tx.commit()?;
+    }
+    let before_write_pages =
+        db_status_counter(&db, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE, true);
+
+    // Verify transactional failure rollback: aborting after CREATE INDEX rolls
+    // back both `idx_tool_executions_cache_header` and `schema_migrations`.
+    let step = MIGRATIONS
+        .iter()
+        .find(|m| m.version == TOOL_EXECUTIONS_CACHE_HEADER_INDEX_VERSION)
+        .unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER abort_v160 BEFORE INSERT ON schema_migrations
+         BEGIN SELECT RAISE(ABORT, 'simulated_v160_failure'); END;",
+    )?;
+    assert!(apply_migration(&mut db, step, |_, _| Ok(())).is_err());
+    let index_count_after_rollback: i64 = db.query_row(
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name='idx_tool_executions_cache_header'",
+        [],
+        |r| r.get(0),
+    )?;
+    let max_version_after_rollback: i64 =
+        db.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+            r.get(0)
+        })?;
+    assert_eq!(index_count_after_rollback, 0);
+    assert_eq!(max_version_after_rollback, 159);
+    db.execute_batch("DROP TRIGGER abort_v160;")?;
+
+    // Apply v160 cleanly.
+    apply_migration(&mut db, step, |_, _| Ok(()))?;
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    let flag: i64 = db.query_row(
+        "SELECT backward_compatible FROM schema_migrations WHERE version = ?1",
+        [step.version],
+        |r| r.get(0),
+    )?;
+    assert_eq!(flag, 1);
+
+    // Verify EXPLAIN QUERY PLAN uses the covering index with zero table-heap
+    // fallback and zero temporary B-tree sort.
+    let plan_text = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {production_header_sql}"))?
+        .query_map(rusqlite::params_from_iter(build_params()), |row| {
+            row.get::<_, String>(3)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .join("\n");
+    assert!(
+        plan_text.contains("USING COVERING INDEX idx_tool_executions_cache_header"),
+        "expected covering index plan, got:\n{plan_text}"
+    );
+    assert!(
+        !plan_text.contains("sqlite_autoindex") && !plan_text.contains("TEMP B-TREE"),
+        "unexpected heap fallback or temp sort in plan:\n{plan_text}"
+    );
+
+    let (after_cold_misses, after_warm_misses, after_warm_hits, after_rows) =
+        measure_cold_and_warm()?;
+    assert_eq!(after_rows, before_rows);
+    assert_eq!(after_rows.get("tool_overflow_00"), Some(&Some(1)));
+    assert_eq!(after_rows.get("tool_overflow_15"), Some(&Some(16)));
+    assert_eq!(after_rows.get("tool_foreign_inc"), Some(&None));
+    assert_eq!(after_rows.get("tool_legacy_null"), Some(&None));
+    assert!(
+        after_cold_misses <= 16 && after_cold_misses * 20 < before_cold_misses,
+        "covering index must eliminate overflow page reads: before={before_cold_misses}, after={after_cold_misses}"
+    );
+    assert_eq!(after_warm_misses, 0);
+    assert!(
+        after_warm_hits * 20 < before_warm_hits,
+        "warm covering reads must avoid touching overflow pages in cache: before={before_warm_hits}, after={after_warm_hits}"
+    );
+
+    // Verify bounded write amplification on an identical 8-row insert batch.
+    let _ = db_status_counter(&db, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE, true);
+    {
+        let tx = db.transaction()?;
+        for i in 0..8 {
+            tx.execute(
+                "INSERT INTO tool_executions (
+                    evidence_id, agent_id, turn_id, kind, created_at,
+                    payload_json, content_hash, identity_incarnation,
+                    input_evidence_revision, input_evidence_birth_seq
+                 ) VALUES (?1, 'agent-write', 'turn-w2', 'ExecCommand',
+                           '2026-12-29T00:02:00Z', '{\"ok\":true}', 'sha256:w2', 1, 1, ?2)",
+                rusqlite::params![format!("post_w_{i}"), i64::from(i + 100)],
+            )?;
+        }
+        tx.commit()?;
+    }
+    let after_write_pages =
+        db_status_counter(&db, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_WRITE, true);
+    assert!(
+        after_write_pages <= before_write_pages + 8,
+        "unexpected write amplification: before={before_write_pages}, after={after_write_pages}"
+    );
+
+    // Bidirectional v159 <-> v160 compatibility: an older v159 binary accepts
+    // the v160 ledger without downgrading and maintains the covering index on writes.
+    assert!(check_history(&db, step.version, plan.current)?);
+    db.execute(
+        "INSERT INTO tool_executions (
+            evidence_id, agent_id, turn_id, kind, created_at,
+            payload_json, content_hash, identity_incarnation,
+            input_evidence_revision, input_evidence_birth_seq
+         ) VALUES ('written_by_v159', 'agent', 'turn-old', 'ExecCommand',
+                   '2026-12-29T00:03:00Z', '{}', 'sha256:oldbin', 1, 99, 99)",
+        [],
+    )?;
+    let covered_rev: Option<u64> = db.query_row(
+        "SELECT CASE WHEN r.identity_incarnation=1 THEN r.input_evidence_revision ELSE NULL END
+         FROM tool_executions r INDEXED BY idx_tool_executions_cache_header
+         WHERE r.agent_id='agent' AND r.evidence_id='written_by_v159'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(covered_rev, Some(99));
+    let ledger_head: i64 = db.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+        r.get(0)
+    })?;
+    assert_eq!(ledger_head, 160);
+    Ok(())
+}
+
+#[test]
 fn recent_evidence_indexes_tolerate_missing_tables() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
     seed(&db, 154)?;
     for step in MIGRATIONS
         .iter()
-        .filter(|m| (155..=159).contains(&m.version))
+        .filter(|m| (155..=160).contains(&m.version))
     {
         apply_migration(&mut db, step, |_, _| Ok(()))?;
     }

@@ -5411,6 +5411,11 @@ ALTER TABLE provider_quota_incidents
         name: INPUT_TRUSTED_OPERATOR_INDEX_NAME,
         sql: "",
     },
+    Migration {
+        version: TOOL_EXECUTIONS_CACHE_HEADER_INDEX_VERSION,
+        name: TOOL_EXECUTIONS_CACHE_HEADER_INDEX_NAME,
+        sql: "",
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
@@ -5440,6 +5445,8 @@ pub const RECENT_EVIDENCE_INDEXES_VERSION: i64 = 158;
 pub const RECENT_EVIDENCE_INDEXES_NAME: &str = "recent_evidence_indexes";
 pub const INPUT_TRUSTED_OPERATOR_INDEX_VERSION: i64 = 159;
 pub const INPUT_TRUSTED_OPERATOR_INDEX_NAME: &str = "input_trusted_operator_index";
+pub const TOOL_EXECUTIONS_CACHE_HEADER_INDEX_VERSION: i64 = 160;
+pub const TOOL_EXECUTIONS_CACHE_HEADER_INDEX_NAME: &str = "tool_executions_cache_header_index";
 
 /// Durable safe-point injection requests for the pending-queue management
 /// API (#5859). A request is an ordering hint only: delivery still goes
@@ -6643,6 +6650,11 @@ fn apply_migration_transaction(
                  AND json_extract(payload_json,'$.origin.kind')='operator'
                ELSE 0 END;",
         )?;
+    }
+    if migration.name == TOOL_EXECUTIONS_CACHE_HEADER_INDEX_NAME
+        && table_exists_internal(transaction, "tool_executions")?
+    {
+        transaction.execute_batch(crate::schema::TOOL_EXECUTIONS_CACHE_HEADER_INDEX)?;
     }
     if migration.version >= MIGRATION_COMPATIBILITY_VERSION {
         transaction.execute(

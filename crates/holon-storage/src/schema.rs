@@ -13,6 +13,16 @@ pub const TASK_STOP_PENDING_FRONTIER_SCHEMA: &str =
 pub const TOOL_EXECUTIONS_AGENT_LATEST_INDEX: &str = "
 CREATE INDEX IF NOT EXISTS idx_tool_executions_agent_latest
  ON tool_executions(agent_id, created_at DESC, evidence_id DESC);";
+pub const TOOL_EXECUTIONS_CACHE_HEADER_INDEX: &str = "
+CREATE INDEX IF NOT EXISTS idx_tool_executions_cache_header
+ ON tool_executions(
+   agent_id,
+   evidence_id,
+   identity_incarnation,
+   input_evidence_revision,
+   content_hash,
+   created_at
+ );";
 pub const DELIVERY_SUMMARIES_AGENT_LATEST_INDEX: &str = "
 CREATE INDEX IF NOT EXISTS idx_delivery_summaries_agent_latest
  ON delivery_summaries(agent_id, created_at DESC, evidence_id DESC);";
