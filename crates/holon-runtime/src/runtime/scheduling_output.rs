@@ -595,7 +595,9 @@ impl RuntimeHandle {
                 // Prepare the owner's full window once, then read the same
                 // request again; a second miss is a publication conflict.
                 let mut owner = self.begin_mutation().await?;
-                owner.prepare_owner_scheduling_request(&request).await?;
+                owner
+                    .prepare_owner_scheduling_only_request(&request)
+                    .await?;
                 match owner.capture_scheduling_read(&request) {
                     Ok(read) => read,
                     Err(error) if error.downcast_ref::<SchedulingReadError>().is_some() => {
@@ -622,7 +624,9 @@ impl RuntimeHandle {
         );
         let mut owner = self.begin_mutation().await?;
         let request = SchedulingCaptureRequest::current();
-        owner.prepare_owner_scheduling_request(&request).await?;
+        owner
+            .prepare_owner_scheduling_only_request(&request)
+            .await?;
         self.scheduling_records_from_capture(owner.capture_scheduling_read(&request)?, timer_limit)
     }
 
@@ -644,7 +648,7 @@ impl RuntimeHandle {
                     )
                 ) =>
             {
-                if let Err(error) = owner.prepare_owner_scheduling_request(&request).await {
+                if let Err(error) = owner.prepare_owner_scheduling_only_request(&request).await {
                     if matches!(error.downcast_ref::<crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError>(),
                         Some(crate::runtime_db::scheduling_snapshot::SchedulingSnapshotError::ForeignRecord(actual)) if actual==&key)
                     {

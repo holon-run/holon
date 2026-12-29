@@ -158,7 +158,7 @@ fn actual_result_with_kind(
             .commit_terminal_task_result(&terminal, "dispatch_task_reader_terminal", &result)
             .await?;
         let mut owner = runtime.begin_mutation().await?;
-        owner
+        let read = owner
             .prepare_scheduler_read(
                 Some(&result),
                 Default::default(),
@@ -166,8 +166,7 @@ fn actual_result_with_kind(
                 runtime.now(),
             )
             .await?;
-        let inputs = owner.capture_input_evidence()?;
-        let actual = super::super::provider_recovery::captured_message(&inputs, &result.id)?
+        let actual = super::super::provider_recovery::captured_message(&read.inputs, &result.id)?
             .context("actual Result ACK lost its source")?;
         drop(owner);
         Ok((home, runtime, scheduled, actual))
@@ -336,7 +335,6 @@ async fn actual_task_result_dispatch_and_recovery_decisions_do_not_read_body_tab
             runtime.now(),
         )
         .await?;
-    let inputs = owner.capture_input_evidence()?;
     drop(owner);
     let metadata = read
         .tasks
@@ -397,15 +395,15 @@ async fn actual_task_result_dispatch_and_recovery_decisions_do_not_read_body_tab
         .work
         .work_item(result.work_item_id.as_deref().unwrap())?
         .unwrap();
-    let generation = match inputs.execution_work_item(&work.id)? {
+    let generation = match read.inputs.execution_work_item(&work.id)? {
         super::super::resident_input_evidence::ObservedWorkExecution::Present(row) => {
             row.generation()
         }
         _ => work.revision.max(1),
     };
-    let attempt = inputs.next_execution_attempt_id(&result.id)?;
+    let attempt = read.inputs.next_execution_attempt_id(&result.id)?;
     let expected_protocol = executor.plan_execution_protocol_claim_from_captured(
-        &inputs,
+        &read.inputs,
         &read.tasks,
         &result,
         &scenario,
@@ -416,7 +414,7 @@ async fn actual_task_result_dispatch_and_recovery_decisions_do_not_read_body_tab
     );
     deny_task_bodies(&runtime, true)?;
     let observed_protocol = executor.plan_execution_protocol_claim_from_captured(
-        &inputs,
+        &read.inputs,
         &read.tasks,
         &result,
         &scenario,
@@ -461,7 +459,7 @@ async fn actual_task_result_dispatch_and_recovery_decisions_do_not_read_body_tab
         &plan,
         false,
         &mut CanonicalClaimObservation::default(),
-        &inputs,
+        &read.inputs,
         &read.work,
         &read.state,
         &read.triggers.records,
@@ -469,7 +467,7 @@ async fn actual_task_result_dispatch_and_recovery_decisions_do_not_read_body_tab
         &read.recovered_replies,
     )?;
     deny_task_bodies(&runtime, false)?;
-    drop((expected, plan, read, inputs));
+    drop((expected, plan, read));
     finish_original(&runtime, scheduled).await
 }
 

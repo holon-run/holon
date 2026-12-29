@@ -243,7 +243,9 @@ impl RuntimeHandle {
                             )
                             .is_some() =>
                     {
-                        owner.prepare_owner_scheduling_request(scheduling).await?;
+                        owner
+                            .prepare_owner_scheduling_only_request(scheduling)
+                            .await?;
                     }
                     Err(error) => return Err(error),
                 }

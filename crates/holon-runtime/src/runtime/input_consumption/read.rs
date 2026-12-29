@@ -253,6 +253,14 @@ pub(in crate::runtime) struct IdleRead<'a, 'connection> {
 }
 
 impl<'a, 'connection> IdleRead<'a, 'connection> {
+    pub(in crate::runtime) fn new_in_tx(
+        runtime: &'a RuntimeHandle,
+        tx: &'a Transaction<'connection>,
+        expected: Option<&AgentState>,
+    ) -> Result<Self> {
+        Self::new(runtime, tx, expected)
+    }
+
     fn new(
         runtime: &'a RuntimeHandle,
         tx: &'a Transaction<'connection>,

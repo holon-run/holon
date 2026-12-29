@@ -2796,7 +2796,7 @@ impl<'a> SchedulerDecisionExecutor<'a> {
                         }
                     });
                 if let Some(request) = scheduling_request.as_ref() {
-                    guard.prepare_owner_scheduling_request(request).await?;
+                    guard.prepare_owner_scheduling_only_request(request).await?;
                 }
                 let request = super::work_reads::live_work_request();
                 guard.prepare_owner_work_request(&request).await?;
@@ -4818,13 +4818,71 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         dropped.status = QueueEntryStatus::Dropped;
         dropped.updated_at = self.runtime.now();
         let mut guard = self.runtime.begin_mutation().await?;
-        guard
-            .prepare_owner_inputs(
-                self.planner_preparation_roots(message)?,
-                std::collections::BTreeSet::from([message.id.clone()]),
-            )
-            .await?;
-        let inputs = guard.capture_input_evidence()?;
+        let inputs = {
+            use crate::{
+                runtime::versioned_domain::ScopeLiveness,
+                runtime_db::{
+                    cached_scoped_evidence_reader::CachedScopedEvidenceReader,
+                    context_inputs::ContextDurableRead,
+                    input_evidence_snapshot::{
+                        prepare_narrow_scheduler_inputs_tx, InputEvidenceLoadRequest,
+                    },
+                },
+            };
+            let root = guard.capture_published_root()?;
+            let scope = guard.input_evidence_scope();
+            let (mut roots, record_limit, byte_limit) = guard.context_input_evidence_policy()?;
+            roots.extend(self.planner_preparation_roots(message)?);
+            roots.insert(resident_input_evidence::InputEvidenceKey::new(
+                resident_input_evidence::InputEvidenceFamily::Message,
+                &message.id,
+            ));
+            let request = InputEvidenceLoadRequest {
+                query: None,
+                windows: Vec::new(),
+                mandatory_roots: roots,
+                interrupted_sources: std::collections::BTreeSet::from([message.id.clone()]),
+                selected_completion_brief_ids: Default::default(),
+                record_limit,
+                byte_limit,
+            };
+            let inputs = self
+                .runtime
+                .inner
+                .runtime_db
+                .read_for_preparation_labelled(
+                    "scheduler.terminalize_rejected_queue_head",
+                    |tx| {
+                        let scope_read =
+                            ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
+                        anyhow::ensure!(
+                            scope_read.facts().state.as_deref() == Some(root.state.as_ref())
+                                && scope_read.facts().control_revision.is_some(),
+                            "rejected queue head canonical State differs from published root"
+                        );
+                        let _fenced = CachedScopedEvidenceReader::new(
+                            tx,
+                            scope.clone(),
+                            &scope_read,
+                            ScopeLiveness::ActiveOnly,
+                            scope_read.facts().control_revision,
+                        )?;
+                        prepare_narrow_scheduler_inputs_tx(
+                            tx,
+                            &scope,
+                            &request,
+                            &scope_read,
+                            &self.runtime.inner.input_evidence_budget,
+                        )
+                    },
+                )?;
+            let current = guard.capture_published_root()?;
+            anyhow::ensure!(
+                current.token == root.token && current.state == root.state,
+                "rejected queue head publication changed during source inspection"
+            );
+            inputs
+        };
         let recovery_failure =
             if crate::runtime::turn::TurnModelSelection::message_has_provider_recovery_provenance(
                 message,

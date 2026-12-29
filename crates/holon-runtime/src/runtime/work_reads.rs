@@ -306,7 +306,7 @@ impl RuntimeHandle {
                 // it through the owner's full-window preparation, then read the
                 // same request again; a second miss is a publication conflict.
                 mutation
-                    .prepare_owner_scheduling_request(&scheduling_request)
+                    .prepare_owner_scheduling_only_request(&scheduling_request)
                     .await?;
                 mutation
                     .capture_scheduling_read(&scheduling_request)

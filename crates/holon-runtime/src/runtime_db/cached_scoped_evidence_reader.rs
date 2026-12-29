@@ -458,19 +458,8 @@ impl<'a> CachedScopedEvidenceReader<'a> {
             scheduling_scope == &self.scope,
             "scoped evidence reader Scheduling attachment scope mismatch"
         );
-        let actual: Option<u64> = self
-            .tx
-            .query_row(
-                "SELECT json_extract(coverage_json, '$.revision')
-                   FROM scheduling_domain_current
-                  WHERE agent_id = ?1",
-                [&self.scope.agent_id],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .optional()?
-            .flatten()
-            .map(u64::try_from)
-            .transpose()?;
+        let actual =
+            current_domain_revision_tx(self.tx, "scheduling_domain_current", &self.scope.agent_id)?;
         if actual != Some(expected_revision) {
             return Err(ScopedEvidenceReadError::SchedulingPublicationMismatch {
                 scope: self.scope,
@@ -1343,7 +1332,7 @@ fn current_domain_revision_tx(
 ) -> Result<Option<u64>> {
     debug_assert!(matches!(
         table,
-        "work_domain_current" | "task_domain_current"
+        "work_domain_current" | "task_domain_current" | "scheduling_domain_current"
     ));
     let sql = format!("SELECT revision FROM {table} WHERE agent_id = ?1");
     let raw: Option<i64> = tx

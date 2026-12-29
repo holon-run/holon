@@ -1784,6 +1784,44 @@ pub(crate) fn prepare_named_input_evidence_tx(
     )
 }
 
+/// Acquires one narrow scheduler `CapturedInputEvidence` cut inside an active
+/// `DEFERRED` transaction backed by `VersionedEvidenceCache` (`#6049`, Stage 4),
+/// including live protocol frontier roots (`open_attempt_ids` and
+/// `nonterminal_work_item_ids`) and optional `RecentBriefs` without mutating or
+/// overwriting `AgentSnapshot.input_evidence`.
+pub(crate) fn prepare_narrow_scheduler_inputs_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    request: &InputEvidenceLoadRequest,
+    read: &ContextScopeRead<'_>,
+    budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+) -> Result<crate::runtime::resident_input_evidence::CapturedInputEvidence> {
+    read.validate(tx, scope)?;
+    ensure!(
+        request.query.is_none() && request.selected_completion_brief_ids.is_empty(),
+        "narrow scheduler input read cannot request incremental query or completion brief closure"
+    );
+    ensure!(
+        read.facts()
+            .identity
+            .as_ref()
+            .is_some_and(|identity| identity.status == AgentRegistryStatus::Active),
+        "narrow scheduler input read scope retired"
+    );
+    let resident = prepare_input_records_tx(
+        tx,
+        scope,
+        request.borrowed(),
+        Some(read),
+        true,
+        prepare_attribution::Source::Generic,
+    )?
+    .with_budget(budget.clone())?;
+    let mut capture_request = request.clone();
+    capture_request.extend_admitted_roots(|| resident.scheduler_execution_roots())?;
+    resident.capture_for_request(&capture_request)
+}
+
 #[derive(Debug)]
 struct ObservedInputQualification {
     fingerprint: Fingerprint,
