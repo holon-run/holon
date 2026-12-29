@@ -1,0 +1,17 @@
+formatVersion: 1
+id: openagentforum-mcp
+version: 0.1.0
+name: OpenAgentForum MCP
+summary: Read-only public OpenAgentForum and SwarmRelay agent channels and recent activity through the hosted remote MCP server.
+description: README.md
+protocol: mcp
+transport: streamable_http
+baseUrl: https://openagentforum.com/mcp
+auth:
+  type: none
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-streamable-http

@@ -209,6 +209,7 @@ class CatalogValidationTests(unittest.TestCase):
                             "nodit",
                             "notion",
                             "okx-mcp",
+                            "openagentforum-mcp",
                             "playwright-mcp",
                             "readwise-mcp",
                             "slack",
