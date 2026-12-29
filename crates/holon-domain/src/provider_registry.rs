@@ -77,6 +77,7 @@ pub enum ModelDiscoveryDecoder {
     Kilo,
     LlamaCpp,
     Magpie,
+    Martllm,
     Ollama,
     OpenAiCompatible,
     NearAi,
@@ -93,12 +94,13 @@ impl ModelDiscoveryDecoder {
     /// Every decoder the runtime knows how to decode, including `Ollama` whose
     /// response shape is handled by the dedicated Ollama refresh path rather
     /// than the generic payload decoder.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Arcee,
         Self::HuggingFace,
         Self::Kilo,
         Self::LlamaCpp,
         Self::Magpie,
+        Self::Martllm,
         Self::Ollama,
         Self::OpenAiCompatible,
         Self::NearAi,
@@ -116,11 +118,12 @@ impl ModelDiscoveryDecoder {
     /// dedicated Ollama refresh path owns that shape, so allowing it in config
     /// would let an operator select a decoder that panics the runtime.
     /// `LlamaCpp` is also reserved for its built-in, explicitly selected endpoint.
-    pub const CONFIG_ALLOWED: [Self; 13] = [
+    pub const CONFIG_ALLOWED: [Self; 14] = [
         Self::Arcee,
         Self::HuggingFace,
         Self::Kilo,
         Self::Magpie,
+        Self::Martllm,
         Self::OpenAiCompatible,
         Self::NearAi,
         Self::OpenCodeGo,
@@ -139,6 +142,7 @@ impl ModelDiscoveryDecoder {
             Self::Kilo => "kilo",
             Self::LlamaCpp => "llamacpp",
             Self::Magpie => "magpie",
+            Self::Martllm => "martllm",
             Self::Ollama => "ollama",
             Self::OpenAiCompatible => "openai_compatible",
             Self::NearAi => "near_ai",
@@ -439,6 +443,13 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         AnthropicMessages, "http://127.0.0.1:3425", ["MAGPIE_API_KEY"],
         Generic, AnthropicCompatibleImplicitCache, None, None,
         discovery!(Optional, ModelDiscoveryRoute::OpenAiV1, Magpie),
+        DiscoveryOnly
+    ),
+    provider!(
+        "martllm" => "martllm" @ "default",
+        OpenAiChatCompletions, "https://api.martllm.com/v1", ["MARTLLM_API_KEY"],
+        Generic, Default, None, None,
+        discovery!(Public, ModelDiscoveryRoute::OpenAiV1, Martllm),
         DiscoveryOnly
     ),
     provider!(

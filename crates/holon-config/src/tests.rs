@@ -2251,6 +2251,78 @@ fn built_in_trustedrouter_provider_uses_openai_chat_and_public_discovery() {
 }
 
 #[test]
+fn built_in_martllm_provider_uses_openai_chat_and_public_discovery() {
+    use holon_domain::model_values::{
+        provider_definition, ModelDiscoveryAuth, ModelDiscoveryDecoder, ModelDiscoveryRoute,
+        ProviderCatalogPolicy,
+    };
+
+    let definition = provider_definition("martllm").expect("built-in martllm");
+    assert_eq!(
+        definition.catalog_policy,
+        ProviderCatalogPolicy::DiscoveryOnly
+    );
+    let discovery = definition.discovery.expect("martllm discovery definition");
+    assert_eq!(discovery.auth, ModelDiscoveryAuth::Public);
+    assert_eq!(discovery.route, ModelDiscoveryRoute::OpenAiV1);
+    assert_eq!(discovery.decoder, ModelDiscoveryDecoder::Martllm);
+
+    let empty_env = HashMap::new();
+    let providers = super::built_in_provider_registry_with_settings(&empty_env).unwrap();
+    let martllm = providers
+        .get(&ProviderId::parse("martllm").unwrap())
+        .expect("built-in martllm provider");
+
+    assert_eq!(
+        martllm.transport,
+        ProviderTransportKind::OpenAiChatCompletions
+    );
+    assert_eq!(martllm.base_url, "https://api.martllm.com/v1");
+    assert_eq!(martllm.auth.source, CredentialSource::Env);
+    assert_eq!(martllm.auth.kind, CredentialKind::ApiKey);
+    assert_eq!(martllm.auth.env.as_deref(), Some("MARTLLM_API_KEY"));
+    assert!(martllm.credential.is_none());
+    assert!(!provider_has_usable_auth(martllm));
+
+    // Public discovery remains refreshable without an inference API key.
+    let status = holon_provider::model_discovery::discovery_cache_status_for_provider(
+        martllm,
+        None,
+        &holon_provider::model_discovery::ModelDiscoveryCacheFile::default(),
+        std::time::Duration::from_secs(3600),
+        false,
+    );
+    assert!(status.supports_auto_refresh);
+    assert_eq!(
+        status.state,
+        holon_provider::model_discovery::ModelDiscoveryCacheState::Missing
+    );
+
+    let with_key = HashMap::from([("MARTLLM_API_KEY".to_string(), "mart_test-key".to_string())]);
+    let providers_with_key = super::built_in_provider_registry_with_settings(&with_key).unwrap();
+    let configured = providers_with_key
+        .get(&ProviderId::parse("martllm").unwrap())
+        .expect("built-in martllm provider");
+    assert_eq!(configured.credential.as_deref(), Some("mart_test-key"));
+    assert!(provider_has_usable_auth(configured));
+
+    let doc_entries = super::built_in_provider_doc_entries().unwrap();
+    let entry = doc_entries
+        .iter()
+        .find(|entry| entry.legacy_provider.as_str() == "martllm")
+        .expect("martllm should be projected into the provider catalog");
+    assert_eq!(entry.provider.as_str(), "martllm");
+    assert_eq!(entry.endpoint.as_str(), "default");
+    assert_eq!(
+        entry.transport,
+        ProviderTransportKind::OpenAiChatCompletions
+    );
+    assert_eq!(entry.base_url, "https://api.martllm.com/v1");
+    assert_eq!(entry.auth_env.as_deref(), Some("MARTLLM_API_KEY"));
+    assert!(!entry.credential_optional);
+}
+
+#[test]
 fn materialized_magpie_preserves_optional_api_key_and_plan_alias_auth() {
     let settings_env = HashMap::new();
     let magpie_id = ProviderId::parse("magpie").unwrap();

@@ -59,6 +59,9 @@ describe("model presentation", () => {
     expect(isBuiltinProviderId("trustedrouter")).toBe(true);
     expect(providerPresentation("trustedrouter").label).toBe("TrustedRouter");
     expect(providerPresentation("trustedrouter").search).toContain("gateway");
+    expect(isBuiltinProviderId("martllm")).toBe(true);
+    expect(providerPresentation("martllm").label).toBe("MartLLM");
+    expect(providerPresentation("martllm").search).toContain("gateway");
   });
 
   it("distinguishes configured or used services from all no-auth builtins", () => {

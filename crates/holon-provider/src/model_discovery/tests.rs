@@ -127,6 +127,15 @@ fn magpie_provider(base_url: String) -> ProviderRuntimeConfig {
     provider
 }
 
+fn martllm_provider(base_url: String) -> ProviderRuntimeConfig {
+    let mut provider = custom_openai_provider(base_url);
+    provider.id = ProviderId::parse("martllm").unwrap();
+    provider.route_provider = provider.id.clone();
+    provider.auth.source = crate::config::CredentialSource::Env;
+    provider.auth.env = Some("MARTLLM_API_KEY".into());
+    provider
+}
+
 fn trustedrouter_provider(base_url: String) -> ProviderRuntimeConfig {
     let mut provider = custom_openai_provider(base_url);
     provider.id = ProviderId::parse("trustedrouter").unwrap();
@@ -2904,6 +2913,105 @@ async fn built_in_trustedrouter_discovers_publicly_without_sending_api_key() {
         request.url().as_str(),
         "https://api.trustedrouter.com/v1/models"
     );
+    assert!(!request
+        .headers()
+        .contains_key(reqwest::header::AUTHORIZATION));
+}
+
+#[test]
+fn maps_martllm_models_and_skips_unavailable_and_non_chat_entries() {
+    let payload: MartllmModelsResponse = serde_json::from_str(
+        r#"{"data":[
+                {
+                    "id":"google/gemini-3-flash",
+                    "display_name":"Gemini 3 Flash",
+                    "type":"chat",
+                    "available":true,
+                    "context_length":1048576,
+                    "architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},
+                    "top_provider":{"context_length":1048576,"max_completion_tokens":65536},
+                    "supported_parameters":["tools","tool_choice","reasoning"]
+                },
+                {
+                    "id":"deepseek/deepseek-v4",
+                    "type":"chat",
+                    "context_length":0,
+                    "top_provider":{"max_completion_tokens":0},
+                    "supported_parameters":["tools"]
+                },
+                {
+                    "id":"zai-org/glm-5",
+                    "display_name":"GLM 5",
+                    "type":"chat",
+                    "available":false,
+                    "context_length":200000
+                },
+                {
+                    "id":"bytedance/seedance-2.0",
+                    "display_name":"Seedance 2.0",
+                    "type":"video"
+                },
+                {
+                    "id":"  ",
+                    "type":"chat"
+                }
+            ]}"#,
+    )
+    .unwrap();
+
+    let models = payload.into_model_metadata(&ProviderId::parse("martllm").unwrap());
+    assert_eq!(models.len(), 2);
+
+    let gemini = models
+        .iter()
+        .find(|model| model.model_ref.model == "google/gemini-3-flash")
+        .unwrap();
+    assert_eq!(
+        gemini.model_ref.as_string(),
+        "martllm/google/gemini-3-flash"
+    );
+    assert_eq!(gemini.display_name, "Gemini 3 Flash");
+    assert_eq!(gemini.context_window_tokens, Some(1_048_576));
+    assert_eq!(gemini.max_output_tokens_upper_limit, Some(65_536));
+    assert!(gemini.capabilities.image_input);
+    assert!(gemini.capabilities.supports_reasoning);
+    assert!(gemini.reasoning_effort_options.is_empty());
+    assert_eq!(gemini.source, ModelMetadataSource::RemoteDiscovered);
+
+    // No display name falls back to the id; zero limits degrade to None.
+    let deepseek = models
+        .iter()
+        .find(|model| model.model_ref.model == "deepseek/deepseek-v4")
+        .unwrap();
+    assert_eq!(deepseek.display_name, "deepseek/deepseek-v4");
+    assert!(deepseek.context_window_tokens.is_none());
+    assert!(deepseek.max_output_tokens_upper_limit.is_none());
+    assert!(!deepseek.capabilities.image_input);
+    assert!(!deepseek.capabilities.supports_reasoning);
+}
+
+#[tokio::test]
+async fn built_in_martllm_discovers_publicly_without_sending_api_key() {
+    let mut provider = martllm_provider("https://api.martllm.com/v1".into());
+    provider.credential = Some("mart_secret-inference-key".into());
+
+    let discovery = effective_discovery(&provider, None).expect("built-in discovery");
+    assert_eq!(discovery.auth, ModelDiscoveryAuth::Public);
+    assert_eq!(
+        discovery.route,
+        EffectiveDiscoveryRoute::BuiltIn(ModelDiscoveryRoute::OpenAiV1)
+    );
+    assert_eq!(discovery.decoder, ModelDiscoveryDecoder::Martllm);
+
+    let url = provider_models_url(&provider, None).unwrap();
+    assert_eq!(url, "https://api.martllm.com/v1/models");
+
+    let request = provider_models_request(&provider, &discovery, &url)
+        .await
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(request.url().as_str(), "https://api.martllm.com/v1/models");
     assert!(!request
         .headers()
         .contains_key(reqwest::header::AUTHORIZATION));
