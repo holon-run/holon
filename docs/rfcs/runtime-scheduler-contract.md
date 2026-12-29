@@ -432,6 +432,9 @@ It cannot bypass a pause, waiting-reply filtering, `Interject` or existing
 
 With continuous dispatch, successful refresh and no higher-priority
 competition, a due Inbox batch waits for at most one `Normal` dispatch.
+A refresh succeeds only if the batch version still matches at commit.
+If `through` advances during the read, the scheduler discards the stale
+result without advancing `after` and may dispatch `Normal` that round.
 Successive Inbox dispatches must allow at least one continuously runnable
 `Normal` to run between them; no empty slot is required otherwise. Verify
 the dispatch order against the emitted batch, not the submission disposition.

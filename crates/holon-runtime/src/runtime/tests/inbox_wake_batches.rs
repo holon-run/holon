@@ -147,6 +147,46 @@ async fn inbox_wake_shutdown_and_waiting_reply_admission() {
 }
 
 #[tokio::test]
+async fn inbox_wake_dispatches_after_repeated_refresh_races() {
+    let mut f = Fixture::new().await;
+    let runtime = f.runtime();
+    enqueue_input(&runtime, Priority::Normal).await;
+    f.append("first", WakeClass::Immediate);
+    let (wake, first) = f.due();
+    runtime.submit_inbox_wake("default", first).await.unwrap();
+    f.ledger.discharge_batch(&wake, f.clock.now()).unwrap();
+
+    for through in 2..=3 {
+        enqueue_input(&runtime, Priority::Normal).await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let paused = inbox_wake::REFRESH_BARRIER.scope(barrier.clone(), dispatch(&runtime));
+        let extend = async {
+            barrier.wait().await;
+            f.append(&format!("event {through}"), WakeClass::Immediate);
+            let (wake, batch) = f.due();
+            runtime.submit_inbox_wake("default", batch).await.unwrap();
+            f.ledger.discharge_batch(&wake, f.clock.now()).unwrap();
+            barrier.wait().await;
+        };
+        let (message, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(paused, extend)
+        })
+        .await
+        .unwrap();
+        assert_eq!(message.priority, Priority::Normal);
+        let state = runtime.storage().read_agent().unwrap().unwrap();
+        let pending = state.pending_inbox_wake().unwrap();
+        assert_eq!(
+            (pending.after, pending.through, pending.attempts),
+            (0, through, 0)
+        );
+    }
+    assert_inbox_dispatch(&runtime, &dispatch(&runtime).await, 3);
+    let state = runtime.storage().read_agent().unwrap().unwrap();
+    assert_eq!(state.inbox_wake.unwrap().after, 3);
+}
+
+#[tokio::test]
 async fn inbox_wake_bidirectional_fairness() {
     let mut f = Fixture::new().await;
     let runtime = f.runtime();
