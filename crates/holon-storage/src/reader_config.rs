@@ -1,7 +1,7 @@
 use anyhow::{ensure, Result};
 
 pub const DEFAULT_ORDINARY_MAX_CONNECTIONS: u32 = 16;
-pub const DEFAULT_PREPARATION_MAX_CONNECTIONS: u32 = 4;
+pub const DEFAULT_PREPARATION_MAX_CONNECTIONS: u32 = 8;
 pub const MAX_READER_CONNECTIONS: u32 = 64;
 
 /// Limits shared by all clones of one RuntimeDb, fixed at construction.

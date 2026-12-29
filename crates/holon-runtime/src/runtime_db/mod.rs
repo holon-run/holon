@@ -18,6 +18,7 @@ pub mod audit;
 pub mod authentication;
 pub(crate) mod bootstrap_inputs;
 pub mod brief_publication_repair;
+pub(crate) mod cached_scoped_evidence_reader;
 #[doc(hidden)]
 pub mod cold_fixture;
 pub(crate) mod cold_summary;
@@ -838,7 +839,13 @@ impl RuntimeDb {
     #[track_caller]
     pub(crate) fn with_read<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let origin = read_block::ReadOrigin::from_location(std::panic::Location::caller());
-        blocking::at_blocking_boundary(|| self.readers.with_read_at(origin, f))
+        let cache = std::sync::Arc::clone(&self.evidence_cache);
+        blocking::at_blocking_boundary(|| {
+            self.readers.with_read_at(origin, |connection| {
+                let _cache_guard = evidence_cache::enter_active_cache_before_tx(&cache, connection);
+                f(connection)
+            })
+        })
     }
 
     #[cfg(feature = "http-test-support")]
@@ -899,8 +906,12 @@ impl RuntimeDb {
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        let cache = std::sync::Arc::clone(&self.evidence_cache);
         self.readers
-            .with_read_async_at(read_block::ReadOrigin::UNKNOWN, f)
+            .with_read_async_at(read_block::ReadOrigin::UNKNOWN, move |connection| {
+                let _cache_guard = evidence_cache::enter_active_cache_before_tx(&cache, connection);
+                f(connection)
+            })
             .await
     }
 
@@ -913,7 +924,11 @@ impl RuntimeDb {
     ) -> impl std::future::Future<Output = Result<T>> + Send + '_ {
         let origin =
             read_block::ReadOrigin::from_location(std::panic::Location::caller()).with_label(label);
-        self.readers.with_read_async_at(origin, f)
+        let cache = std::sync::Arc::clone(&self.evidence_cache);
+        self.readers.with_read_async_at(origin, move |connection| {
+            let _cache_guard = evidence_cache::enter_active_cache_before_tx(&cache, connection);
+            f(connection)
+        })
     }
 
     #[cfg(any(test, feature = "http-test-support"))]
@@ -1070,7 +1085,36 @@ impl RuntimeDb {
     ) -> impl std::future::Future<Output = Result<T>> + Send + '_ {
         let origin =
             read_block::ReadOrigin::from_location(std::panic::Location::caller()).with_label(label);
-        self.preparation_readers.with_read_async_at(origin, f)
+        let cache = std::sync::Arc::clone(&self.evidence_cache);
+        self.preparation_readers
+            .with_read_async_at(origin, move |connection| {
+                let _cache_guard = evidence_cache::enter_active_cache_before_tx(&cache, connection);
+                f(connection)
+            })
+    }
+
+    /// Run one short `DEFERRED` read-only transaction on `preparation_readers`
+    /// without blocking the calling async worker, capturing `VersionedEvidenceCache`
+    /// `read_gen` strictly before `BEGIN DEFERRED`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[track_caller]
+    pub(crate) fn read_for_preparation_async_labeled<T: Send + 'static>(
+        &self,
+        label: &'static str,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> impl std::future::Future<Output = Result<T>> + Send + '_ {
+        let origin =
+            read_block::ReadOrigin::from_location(std::panic::Location::caller()).with_label(label);
+        let cache = std::sync::Arc::clone(&self.evidence_cache);
+        self.preparation_readers
+            .with_read_async_at(origin, move |connection| {
+                let _cache_guard = evidence_cache::enter_active_cache_before_tx(&cache, connection);
+                let tx = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+                let value = f(&tx)?;
+                tx.commit()?;
+                Ok(value)
+            })
     }
 
     pub fn protection_status(&self) -> RuntimeDbProtectionStatus {

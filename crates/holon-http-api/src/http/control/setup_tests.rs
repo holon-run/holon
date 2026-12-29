@@ -167,7 +167,7 @@ async fn reader_limits_api_persists_for_restart_and_keeps_effective_pools() {
         host.runtime_db()
             .preparation_pool_stats_for_tests()
             .capacity,
-        4
+        8
     );
     assert_eq!(
         host.config()
@@ -259,7 +259,7 @@ async fn reader_limits_api_validates_final_batch_in_either_order() {
         host.runtime_db()
             .preparation_pool_stats_for_tests()
             .capacity,
-        4
+        8
     );
     host.shutdown().await.unwrap();
 }

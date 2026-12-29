@@ -39,7 +39,7 @@ fn production_reader_defaults_are_lazy_and_shared() -> Result<()> {
     )?;
     let clone = db.clone();
     assert_eq!(db.reader_pool_stats_for_tests().capacity, 16);
-    assert_eq!(db.preparation_pool_stats_for_tests().capacity, 4);
+    assert_eq!(db.preparation_pool_stats_for_tests().capacity, 8);
     assert_eq!(db.reader_pool_stats_for_tests().connect_attempts, 0);
     assert_eq!(db.preparation_pool_stats_for_tests().connect_attempts, 0);
     read_one(&clone)?;

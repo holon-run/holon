@@ -137,7 +137,7 @@ fallback to unbounded raw opens.
 ### Configurable reader limits
 
 `runtime.db_readers.ordinary_max_connections` (default 16) and
-`runtime.db_readers.preparation_max_connections` (default 4) set the Host's two
+`runtime.db_readers.preparation_max_connections` (default 8) set the Host's two
 reader limits. Both must be positive integers and their sum must not exceed
 64. Validation applies to configuration loading, CLI/API set and unset, including
 defaults restored by unset. Independently opened/offline RuntimeDb owners use

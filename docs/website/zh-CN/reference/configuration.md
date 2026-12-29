@@ -38,7 +38,7 @@ Unix socket 时，只有显式设置了 `HOLON_HTTP_ADDR` 才会尝试 TCP。如
 | 键 | 类型 | 默认值 | 说明 |
 |-----|------|--------|------|
 | `runtime.db_readers.ordinary_max_connections` | 正整数 | `16` | 普通读池的连接上限 |
-| `runtime.db_readers.preparation_max_connections` | 正整数 | `4` | 准备阶段保留读池的连接上限 |
+| `runtime.db_readers.preparation_max_connections` | 正整数 | `8` | 准备阶段保留读池的连接上限 |
 
 两项都必须为正整数，合计不超过 **64**。一个 Host 内的所有 Agent 共享这两个池，
 不会按 Agent 分别分配。连接按需增长，空闲后保留复用；专用写队列仍串行执行。
@@ -47,7 +47,7 @@ Unix socket 时，只有显式设置了 `HOLON_HTTP_ADDR` 才会尝试 TCP。如
 
 ```bash
 holon config set runtime.db_readers.ordinary_max_connections 16
-holon config set runtime.db_readers.preparation_max_connections 4
+holon config set runtime.db_readers.preparation_max_connections 8
 ```
 
 配置立即持久化，在 **daemon 重启后生效**；运行时配置或模型重载保留现有池及其生效

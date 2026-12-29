@@ -30,7 +30,10 @@ pub(crate) use assignments::ContextHistoryAssignments;
 
 #[path = "inputs/work.rs"]
 mod work;
-pub(crate) use work::{selected_completion_brief_ids, work_item as captured_work_item};
+pub(crate) use work::{
+    active_waits as active_waits_for_captured_work, selected_completion_brief_ids,
+    work_item as captured_work_item,
+};
 
 pub(crate) type AdmittedSettlementInput =
     crate::runtime_db::context_inputs::AdmittedSettlementInput<ContextHistoryMessage>;
@@ -44,6 +47,7 @@ use crate::{
     },
     runtime::resident_work::{CapturedWork, WorkCompletionDeliveries},
     runtime_db::{
+        cached_scoped_evidence_reader::{CachedScopedEvidenceReader, TranscriptHistoryMode},
         context_inputs::{
             prepare_admitted_settlement_inputs, CompletionBriefInput, ContextDurableRead,
         },
@@ -577,6 +581,351 @@ fn legacy_completion_texts(
         .filter(|summary| summary.agent_id == agent_id && !summary.text.is_empty())
         .map(|summary| (summary.work_item_id, summary.text))
         .collect()
+}
+
+impl ContextInputs for CachedScopedEvidenceReader<'_> {
+    fn anchor_messages(&self) -> Result<Vec<MessageEnvelope>> {
+        CachedScopedEvidenceReader::anchor_messages(self)
+    }
+
+    fn message_by_id(&self, id: &str) -> Result<Option<MessageEnvelope>> {
+        CachedScopedEvidenceReader::message_by_id(self, id)
+    }
+
+    fn message_exists(&self, id: &str) -> Result<bool> {
+        CachedScopedEvidenceReader::message_exists(self, id)
+    }
+
+    fn history_message_by_id(&self, id: &str) -> Result<Option<ContextHistoryMessage>> {
+        let Some(evidence) = self.qualified_by_key(&Key::new(Family::Message, id))? else {
+            return Ok(None);
+        };
+        ContextHistoryMessage::qualified(evidence).map(Some)
+    }
+
+    fn assigned_turn_for_message(&self, id: &str) -> Result<Option<String>> {
+        CachedScopedEvidenceReader::assigned_turn_for_message(self, id)
+    }
+
+    fn history_message_assignments(
+        &self,
+        ids: BTreeSet<String>,
+    ) -> Result<std::collections::BTreeMap<String, Option<String>>> {
+        self.message_turn_assignments(&ids)
+    }
+
+    fn briefs(&self, limit: usize) -> Result<Vec<BriefRecord>> {
+        CachedScopedEvidenceReader::briefs(self, limit)
+    }
+
+    fn brief_by_id(&self, id: &str) -> Result<Option<BriefRecord>> {
+        CachedScopedEvidenceReader::brief_by_id(self, id)
+    }
+
+    fn history_briefs(&self, limit: usize) -> Result<Vec<ContextHistoryBrief>> {
+        self.qualified_window(&InputWindowSelector::RecentBriefs, limit)?
+            .into_iter()
+            .map(ContextHistoryBrief::qualified)
+            .collect()
+    }
+
+    fn history_brief_by_id(&self, id: &str) -> Result<Option<ContextHistoryBrief>> {
+        let Some(evidence) = self.qualified_by_key(&Key::new(Family::Brief, id))? else {
+            return Ok(None);
+        };
+        ContextHistoryBrief::qualified(evidence).map(Some)
+    }
+
+    fn latest_completion_brief_for_work_item(
+        &self,
+        id: &str,
+    ) -> Result<Option<CompletionBriefInput<'_>>> {
+        CachedScopedEvidenceReader::latest_completion_brief_for_work_item(self, id)
+    }
+
+    fn completion_brief_source(
+        &self,
+        input: CompletionBriefInput<'_>,
+    ) -> Result<ContextHistoryBrief> {
+        let source = self
+            .history_brief_by_id(&input.brief.id)?
+            .ok_or_else(|| anyhow::anyhow!("qualified completion Brief is absent"))?;
+        ensure!(
+            &*source == input.brief.as_ref(),
+            "completion Brief source changed"
+        );
+        Ok(source)
+    }
+
+    fn tools(&self, limit: usize) -> Result<Vec<ToolContextProjection>> {
+        CachedScopedEvidenceReader::tools(self, limit)
+    }
+
+    fn tool_by_id(&self, id: &str) -> Result<Option<ToolContextProjection>> {
+        CachedScopedEvidenceReader::tool_by_id(self, id)
+    }
+
+    fn history_tools(&self, limit: usize) -> Result<Vec<ContextHistoryTool>> {
+        self.qualified_window(&InputWindowSelector::RecentTools, limit)?
+            .into_iter()
+            .map(ContextHistoryTool::qualified)
+            .collect()
+    }
+
+    fn history_tool_by_id(&self, id: &str) -> Result<Option<ContextHistoryTool>> {
+        let Some(evidence) = self.qualified_by_key(&Key::new(Family::ToolExecution, id))? else {
+            return Ok(None);
+        };
+        ContextHistoryTool::qualified(evidence).map(Some)
+    }
+
+    fn turns(&self, limit: usize) -> Result<Vec<TurnRecord>> {
+        CachedScopedEvidenceReader::turns(self, limit)
+    }
+
+    fn turns_for_owner(&self, owner: &TurnOwner, limit: usize) -> Result<Vec<TurnRecord>> {
+        CachedScopedEvidenceReader::turns_for_owner(self, owner, limit)
+    }
+
+    fn turn_by_id(&self, id: &str) -> Result<Option<TurnRecord>> {
+        CachedScopedEvidenceReader::turn_by_id(self, id)
+    }
+
+    fn history_turn_by_id(&self, id: &str) -> Result<Option<ContextHistoryTurn>> {
+        let Some(evidence) = self.qualified_by_id_checked(Family::Turn, id)? else {
+            return Ok(None);
+        };
+        ContextHistoryTurn::qualified(evidence).map(Some)
+    }
+
+    fn history_turns(
+        &self,
+        owner: Option<&TurnOwner>,
+        message_id: &str,
+        limit: usize,
+    ) -> Result<Vec<ContextHistoryTurn>> {
+        let selector = match owner {
+            Some(owner) => {
+                if let TurnOwner::AgentLifecycle { agent_id } = owner {
+                    self.check_agent_scope(agent_id)?;
+                }
+                InputWindowSelector::OwnerTurns {
+                    owner: owner.clone(),
+                }
+            }
+            None => InputWindowSelector::GlobalTurns,
+        };
+        let mut records = self.qualified_window(&selector, limit.saturating_add(1))?;
+        records.retain(|evidence| match &evidence.record {
+            PreparedInputEvidence::Turn(turn) => {
+                turn.terminal.is_some() || !turn.input_message_ids.iter().any(|id| id == message_id)
+            }
+            _ => false,
+        });
+        records.drain(..records.len().saturating_sub(limit));
+        records
+            .into_iter()
+            .map(ContextHistoryTurn::qualified)
+            .collect()
+    }
+
+    fn history_pre_work_item_handoff_turn(
+        &self,
+        current_message_id: &str,
+        target_turn_index: u64,
+        recent_limit: usize,
+    ) -> Result<Option<ContextHistoryTurn>> {
+        let records = self.qualified_window(
+            &InputWindowSelector::GlobalTurns,
+            recent_limit.saturating_add(1),
+        )?;
+        let found = records.into_iter().find(|evidence| match &evidence.record {
+            PreparedInputEvidence::Turn(turn) => {
+                turn.turn_index == target_turn_index
+                    && (turn.terminal.is_some()
+                        || !turn
+                            .input_message_ids
+                            .iter()
+                            .any(|id| id == current_message_id))
+            }
+            _ => false,
+        });
+        found.map(ContextHistoryTurn::qualified).transpose()
+    }
+
+    fn transcript(&self, limit: usize) -> Result<Vec<TranscriptEntry>> {
+        CachedScopedEvidenceReader::transcript(self, limit)
+    }
+
+    fn transcript_for_turns(&self, ids: &[String]) -> Result<Vec<TranscriptEntry>> {
+        CachedScopedEvidenceReader::transcript_for_turns(self, ids)
+    }
+
+    fn transcript_by_id(&self, id: &str) -> Result<Option<TranscriptEntry>> {
+        CachedScopedEvidenceReader::transcript_by_id(self, id)
+    }
+
+    fn history_transcript(&self, limit: usize) -> Result<Vec<ContextHistoryTranscript>> {
+        let records = self.qualified_window(&InputWindowSelector::RecentTranscript, limit)?;
+        project_scoped_history_transcripts(records, self.transcript_history_mode())
+    }
+
+    fn history_transcript_for_turns(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<ContextHistoryTranscript>> {
+        let records = self.qualified_transcripts_for_turns(ids)?;
+        project_scoped_history_transcripts(records, self.transcript_history_mode())
+    }
+
+    fn history_brief_text(&self, brief: &BriefRecord) -> Result<ContextHistoryBriefText> {
+        let fallback = || {
+            let evidence = self
+                .qualified_by_id_checked(Family::Brief, &brief.id)?
+                .ok_or_else(|| anyhow::anyhow!("scoped history Brief source missing"))?;
+            ensure!(
+                matches!(&evidence.record, PreparedInputEvidence::Brief(record) if record == brief),
+                "scoped history Brief source changed"
+            );
+            ContextHistoryBriefText::qualified(evidence)
+        };
+        if let crate::types::BriefContentSource::TranscriptEntry { entry_id, .. } =
+            &brief.content_source
+        {
+            if let Some(evidence) = self.qualified_by_id_checked(Family::Transcript, entry_id)? {
+                let PreparedInputEvidence::Transcript(entry) = &evidence.record else {
+                    anyhow::bail!("scoped evidence family mismatch");
+                };
+                let message = if entry.kind == crate::types::TranscriptEntryKind::IncomingMessage {
+                    match entry.related_message_id.as_deref() {
+                        Some(id) => self.qualified_by_id_checked(Family::Message, id)?,
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(ref msg_ev) = message {
+                    ensure!(
+                        matches!(msg_ev.record, PreparedInputEvidence::Message(_)),
+                        "scoped evidence family mismatch"
+                    );
+                }
+                let source = message.unwrap_or(evidence);
+                if brief_text::borrowed_text(&source.record).is_some() {
+                    return ContextHistoryBriefText::qualified(source);
+                }
+                let uses_fallback = match &source.record {
+                    PreparedInputEvidence::Message(message) => matches!(
+                        &message.body,
+                        MessageBody::Text { .. } | MessageBody::Brief { .. }
+                    ),
+                    PreparedInputEvidence::Transcript(entry) => {
+                        crate::object_resolver::transcript_text_projection(entry).is_none()
+                    }
+                    _ => anyhow::bail!("scoped evidence family mismatch"),
+                };
+                if !uses_fallback {
+                    return self
+                        .resolved_brief_text(brief)
+                        .map(ContextHistoryBriefText::owned);
+                }
+            }
+        }
+        fallback()
+    }
+
+    fn execution_protocol_state(&self, agent_id: &str) -> Result<Option<ExecutionProtocolState>> {
+        CachedScopedEvidenceReader::execution_protocol_state(self, agent_id)
+    }
+
+    fn execution_attempt_by_id(
+        &self,
+        agent_id: &str,
+        id: &str,
+    ) -> Result<Option<crate::domain::execution_protocol::ExecutionAttempt>> {
+        CachedScopedEvidenceReader::execution_attempt_by_id(self, agent_id, id)
+    }
+
+    fn current_input_projection(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<Option<crate::types::IdleInputBatchItem>> {
+        CachedScopedEvidenceReader::current_input_projection(self, agent_id, message_id)
+    }
+
+    fn active_waits(&self, agent_id: &str) -> Result<Vec<WaitConditionRecord>> {
+        if let Some(waits) = self.active_waits_from_work(agent_id)? {
+            return Ok(waits);
+        }
+        self.active_waits_fallback(agent_id)
+    }
+
+    fn work_queue(&self) -> Result<WorkQueueReadModel> {
+        self.work_queue_model()
+    }
+
+    fn work_item(&self, id: &str) -> Result<Option<WorkItemRecord>> {
+        self.work_item_by_id(id)
+    }
+
+    fn active_tasks(&self, agent_id: &str) -> Result<Vec<TaskRecord>> {
+        CachedScopedEvidenceReader::active_tasks(self, agent_id)
+    }
+
+    fn completion_delivery_summaries<'a>(
+        &self,
+        agent_id: &str,
+        work_item_ids: impl Iterator<Item = &'a str>,
+    ) -> Result<Vec<(String, String)>> {
+        CachedScopedEvidenceReader::completion_delivery_summaries(self, agent_id, work_item_ids)
+    }
+
+    fn admitted_settlement_inputs(
+        &self,
+        agent_id: &str,
+        activation_id: &str,
+        current_message_id: &str,
+        reply_limit: usize,
+    ) -> Result<Vec<AdmittedSettlementInput>> {
+        self.prepare_admitted_settlement_rows(
+            agent_id,
+            activation_id,
+            current_message_id,
+            reply_limit,
+            |id| self.history_message_by_id(id),
+        )
+    }
+
+    fn admitted_settlements(
+        &self,
+        agent_id: &str,
+        activation_id: &str,
+    ) -> Result<Vec<TaskResultSettlementRecord>> {
+        CachedScopedEvidenceReader::admitted_settlements(self, agent_id, activation_id)
+    }
+}
+
+fn project_scoped_history_transcripts(
+    records: Vec<std::sync::Arc<QualifiedInputEvidence>>,
+    mode: TranscriptHistoryMode,
+) -> Result<Vec<ContextHistoryTranscript>> {
+    let mut entries = Vec::with_capacity(records.len());
+    for evidence in records {
+        let PreparedInputEvidence::Transcript(entry) = &evidence.record else {
+            anyhow::bail!("scoped evidence family mismatch");
+        };
+        if mode == TranscriptHistoryMode::FullColdWindow
+            || matches!(
+                entry.kind,
+                crate::types::TranscriptEntryKind::AssistantRound
+                    | crate::types::TranscriptEntryKind::ToolResults
+            )
+        {
+            entries.push(ContextHistoryTranscript::qualified(evidence)?);
+        }
+    }
+    Ok(entries)
 }
 
 /// Input/evidence and Work reads use selected resident allocations.

@@ -1,15 +1,17 @@
 ---
 title: "RFC: Versioned Key-Value Evidence Cache and Decoupled Control Residency"
 date: 2026-12-22
-status: draft
+status: accepted
 handle: rfc-versioned-kv-context-cache
+issue:
+  - 6049
 ---
 
 # RFC: Versioned Key-Value Evidence Cache and Decoupled Control Residency
 
 ## Summary
 
-Holon currently accelerates loaded-agent context assembly and scheduling by
+Holon originally accelerated loaded-agent context assembly and scheduling by
 maintaining six coupled, closed-world in-memory domains on `AgentSnapshot`
 (`ResidentInputEvidence`, `ResidentWorkDomain`, `ResidentTaskDomain`,
 `ResidentSchedulingDomain`, `ResidentEpisodes`, and `CommittedCurrentWrites`),
@@ -24,26 +26,37 @@ re-decodes, and re-hashes thousands of unchanged historical rows from SQLite
 (`32,730` `db.input.prepare.records` passes in ~2 hours on a `102.6 GiB`
 production database).
 
-This RFC defines a staged convergence toward version-addressed Key-Value body
-caching, **strictly gating implementation so only Phase 1 is approved for
-immediate execution**:
+Post-Phase-1 production observation (`9.06h` across 85+ agents) proved that
+`VersionedEvidenceCache` achieved `1.162M` hits (`87.8%`) and reduced total
+canonical JSON decode + SHA-256 verification across all misses to `7.4 s` total,
+while closed-world `ResidentInputEvidence` remained responsible for `20,282`
+`db.input.prepare.records` passes (`2,471.6 s` cumulative read time), `1,149`
+`CoverageMiss` invalidations on external queue appends, `442` full-domain
+`ValidatedRecovery` reloads, scheduler claim blocking at `MutationOwner`, and
+per-agent `BTreeMap` duplication.
 
-- **Approved Scope — Phase 1 (Loader-Internal `VersionedEvidenceCache`, Zero DB Schema Changes)**:
-  Introduce a non-authoritative, rebuildable, version-addressed body cache
-  inside the existing `InputEvidence` read-preparation loader
-  (`crates/holon-runtime/src/runtime_db/input_evidence_snapshot.rs`).
-  **Phase 1 does NOT modify `AgentSnapshot`, does NOT remove
-  `NeedsPreparation`, does NOT alter writer transitions
-  (`transitions/prepared_input.rs`), and introduces ZERO SQLite schema or index
-  migrations.**
-- **Proposed Future Scope — Phase 2 (Gated on Phase 1 Production Data & Separate DB Migration Sign-Off)**:
-  Evaluate replacing `ResidentInputEvidence` with `CachedContextInputs` backed
-  by explicit Tier-2 selectors and separately benchmarked covering indexes.
-- **Deferred to Separate RFC — Out-of-Turn Writer Preflight & Finalizer Retirement**:
-  Moving multi-row preflight checks out of `RuntimeDbWriteQueue::wait_turn()` or
-  changing writer finalizers requires a per-transition OCC, in-writer
-  re-verification, retry, and replay-idempotency safety matrix and is explicitly
-  **out of scope** for this RFC (see [Out-of-Scope Writer Transition Matrix Requirements](#out-of-scope-writer-transition-matrix-requirements-separate-rfc)).
+This RFC defines the two-phase convergence onto version-addressed Key-Value body
+caching for `InputEvidence`:
+
+- **Delivered — Phase 1 (Loader-Internal `VersionedEvidenceCache`, Zero DB Schema Changes)**:
+  Introduced a non-authoritative, rebuildable, version-addressed body cache
+  inside `InputEvidence` read preparation (`crates/holon-runtime/src/runtime_db/evidence_cache.rs`
+  and `input_evidence_snapshot.rs`) with 64-shard concurrent LRU eviction and
+  pre-`BEGIN` `read_gen` anti-resurrection fencing.
+- **Conditionally Approved — Phase 2 (`#6049`, 7-Stage Convergence to Single-Layer `InputEvidence` Reads)**:
+  Retire closed-world `AgentSnapshot.input_evidence` (`ResidentInputEvidence`)
+  through a gated **7-stage whole-request rollout** onto one short `DEFERRED`
+  SQLite selector cut on the isolated `preparation` reader pool +
+  incarnation-scoped `CachedScopedEvidenceReader` backed by
+  `VersionedEvidenceCache`.
+  - **Strict domain decoupling**: Phase 2 retires **only**
+    `AgentSnapshot.input_evidence` (`ResidentInputEvidence`); `work`, `tasks`,
+    `scheduling`, and `episodes` remain resident on `AgentSnapshot` and are not
+    coupled into this rollout.
+  - **Strict DDL isolation**: Any covering-index migration (Stage 2B,
+    `tool_executions` header covering index) is strictly isolated in a
+    standalone migration PR and never bundled with reader code or capacity
+    tuning.
 
 ## Relationship to Existing Contracts
 
@@ -56,8 +69,13 @@ immediate execution**:
 - **Snapshot residency & deterministic context projection**
   ([Agent Runtime State and Context Snapshots](./agent-runtime-state-and-context-snapshots.md),
   [Turn-Local Context Compaction](./turn-local-context-compaction.md)):
-  In Phase 1, `AgentSnapshot`, `MutationOwner`, `NeedsPreparation`, and
-  `ContextSnapshot -> BuiltContext -> ProviderInput` remain unchanged.
+  `ContextSnapshot -> BuiltContext -> ProviderInput` remains pure and
+  idempotent over an immutable `ContextSnapshot`. Across Phase 2 (`#6049`),
+  current control facts (`AgentState`, `work`, `tasks`, `scheduling`,
+  `episodes`) remain resident on `AgentSnapshot` while historical
+  `InputEvidence` transitions from per-agent closed-world `ResidentInputEvidence`
+  maps to a single short `DEFERRED` read cut + `CachedScopedEvidenceReader`
+  fenced against `PublicationToken` and cross-domain publication revisions.
 - **Non-activating cold reads & scoped cancellation**
   ([Runtime Host Activation Admission And Read Projections](./runtime-host-activation-admission-and-read-projections.md),
   [Scoped Runtime DB Reads](./scoped-runtime-db-reads.md)):
@@ -245,23 +263,31 @@ Within `prefetch_family_batch_tx` (`input_evidence_snapshot.rs`, chunk size up t
      digest verification and canonical decode, and call
      `cache.put_if_uninvalidated(key, entry, read_gen)`.
 
-### 4. Cache Structure, Capacity Targets & Cross-Agent Eviction
+### 4. Cache Structure, Capacity Targets & Reader Pool Sizing
 
 - **Sharded concurrent LRU**: `64` shards protected by lightweight synchronous
-  mutexes, avoiding global lock contention across the 4-slot preparation pool
-  and 16-slot ordinary reader pool. (Lookup complexity target is amortized
-  constant-time per key, to be verified under concurrent reader benchmarks.)
-- **Memory budget (configurable target, pending benchmark tuning)**:
-  - Expose `HOLON_EVIDENCE_CACHE_BYTES` / runtime configuration with an initial
-    conservative default target (e.g., `64 MiB`–`128 MiB` initial default for
-    Phase 1, single-entry cap `1 MiB` so anomalous large messages bypass the
-    cache rather than evicting thousands of small records; setting `0` disables
-    caching cleanly).
-  - Final desktop (macOS menu app) versus multi-agent server defaults—and
-    whether per-agent byte-share caps or segmented W-TinyLFU admission are
-    needed to prevent one noisy high-volume agent (e.g., `holon-reviewer`) from
-    evicting smaller interactive agents—will be determined by multi-agent
-    workload benchmarks before Phase 2.
+  mutexes, avoiding global lock contention across the isolated `preparation`
+  reader pool and 16-slot `ordinary` reader pool.
+- **Memory budget (independently configurable & revertible)**:
+  - Expose `HOLON_EVIDENCE_CACHE_BYTES` with a host-wide default of **`256 MiB`**
+    (`DEFAULT_EVIDENCE_CACHE_BYTES = 256 * 1024 * 1024`, raised from Phase 1's
+    initial `128 MiB` baseline in Stage 2A) and a single-entry ceiling of
+    `1 MiB` (`DEFAULT_MAX_ENTRY_BYTES`) so anomalous large payloads bypass the
+    cache rather than evicting thousands of normal entries. Setting
+    `HOLON_EVIDENCE_CACHE_BYTES=0` cleanly disables caching and falls back 100%
+    to canonical SQLite reads.
+  - Retain the simple 64-shard global LRU without Segmented LRU / W-TinyLFU
+    complexity unless multi-agent production telemetry demonstrates cross-agent
+    cache thrashing at `256 MiB` (note `ToolExecution` caches only `< 4 KiB`
+    `ToolContextProjection` records).
+- **Isolated `preparation` reader pool capacity (independently configurable & revertible)**:
+  - Keep context/preparation `DEFERRED` read cuts on the dedicated `preparation`
+    reader pool (isolated from external HTTP control-plane reads on the 16-slot
+    `ordinary` pool) and set `DEFAULT_PREPARATION_MAX_CONNECTIONS = 8` (raised
+    from `4` in Stage 2A).
+  - Operators can independently tune or revert this limit via
+    `runtime.db_readers.preparation_max_connections` without changing code or
+    schema.
 
 ## Database Schema & Index Discussion (No DB Changes in Phase 1)
 
@@ -310,37 +336,228 @@ proves otherwise):
    predicates (`#5296`); no generated column will be added unless production
    profiling proves an index gap.
 
-### Mandatory Standalone Acceptance Gate for Any Future DB Migration
+### Mandatory Standalone Acceptance Gate for Any Covering-Index Migration (Stage 2B)
 
-No covering-index migration may be bundled into cache logic changes. Any future
-index migration must pass a standalone verification gate:
+No covering-index DDL migration may ever be bundled with `CachedScopedEvidenceReader`,
+capacity tuning, or runtime consumer cutovers.
 
-- `EXPLAIN QUERY PLAN` proof confirming `USING COVERING INDEX` (no table heap or
-  temp B-tree fallback);
-- Measured `CREATE INDEX` wall-clock build time, temporary disk space peak, and
-  exclusive startup migration lock impact on a `~100 GiB` production-scale
-  SQLite snapshot;
-- Transactional failure rollback test and pre-upgrade backup verification
-  (`SCHEMA_UPGRADE_BACKUP_LABEL`);
-- Backward-compatibility check ensuring older read queries and rollback paths
-  remain unaffected.
+1. **Candidate isolation**:
+   - `tool_executions` header covering index
+     (`tool_executions(agent_id, identity_incarnation, evidence_id, input_evidence_revision, content_hash, created_at) WHERE identity_incarnation IS NOT NULL`)
+     is the **sole** initial Stage 2B migration candidate.
+   - `transcript_entries` must be benchmarked separately and never bundled into
+     the `tool_executions` migration.
+   - Orthogonal selector indexes in `#6039` (`idx_tool_executions_agent_latest`)
+     and `#6046` (`TrustedOperator` `json_valid` scoped partial index) remain
+     separate, permanent prerequisites coordinated via `HEAD_SCHEMA_VERSION`.
+2. **Required standalone verification evidence**:
+   - `EXPLAIN QUERY PLAN` proof on the exact production SQL confirming
+     `USING COVERING INDEX` with zero table-heap fallback and zero temporary
+     B-tree sort;
+   - Cold and warm SQLite page-read measurements plus write-amplification
+     benchmarks on `tool_executions` inserts/settlements;
+   - Measured `CREATE INDEX` wall-clock build time, temporary disk peak, and
+     exclusive startup migration lock duration on an isolated `~100 GiB`
+     production-scale SQLite fixture;
+   - Transactional failure rollback test, pre-upgrade backup verification
+     (`SCHEMA_UPGRADE_BACKUP_LABEL`), and bidirectional read/write compatibility
+     across older and newer binaries.
+3. **No pre-assumed backup waiver**:
+   - Declaring `backward_compatible = true` does **not** automatically waive the
+     RFC backup gate on `~100 GiB` databases; `verified_backup = false` must not
+     be pre-assumed without explicit standalone migration review and measurement.
 
-## Out-of-Scope Writer Transition Matrix Requirements (Separate RFC)
+## Phase 2 Design: Single-Layer `InputEvidence` Convergence (`#6049`)
 
-Moving multi-row preflight reads out of `RuntimeDbWriteQueue::wait_turn()` or
-retiring `queue_finalize` in `transitions/prepared_input.rs` (formerly sketched
-as "Phase 3") **cannot** be treated as a uniform mechanical refactor and will be
-specified in a separate RFC. That RFC must supply a per-transition matrix
-covering every command family (`queue_admit`, `queue_settle`, `work_item_*`,
-`wait_*`, `task_*`, `tool_execution`, `tool_result`, `turn_content_deletion`):
+Phase 2 retires closed-world `AgentSnapshot.input_evidence` (`ResidentInputEvidence`)
+and replaces its 108 runtime call sites with five bounded read patterns over one
+short `DEFERRED` SQLite transaction + `CachedScopedEvidenceReader`
+(`VersionedEvidenceCache`), while keeping `work`, `tasks`, `scheduling`, and
+`episodes` resident on `AgentSnapshot`.
 
-| Required Column | Question the Separate Writer RFC Must Answer Per Transition |
-| --- | --- |
-| **Out-of-turn reader preflight** | Which multi-row reads are safe to evaluate on an optimistic `DEFERRED` reader snapshot before `wait_turn()`? |
-| **Exact OCC fence vector** | Which exact `(incarnation, control_revision, work_publication_revision, task_publication_revision, queue_status, ...)` integers fence the preflight observation? |
-| **Mandatory in-writer point re-verification** | Which invariants **must** still be checked after `BEGIN IMMEDIATE` inside the writer turn (e.g., active claim mutual exclusion, sequence allocation, cross-table uniqueness, deletion barriers)? |
-| **Conflict retry & backoff** | How many times does `CanonicalChanged` retry out-of-turn preflight before surfacing a typed conflict, and what bounds tail latency under contention? |
-| **Replay & idempotency (`audit` / `outbox`)** | How do `InputMutationReceipt` / `command_nonce` / expected-revision checks guarantee that retries or uncertain commits never emit duplicate `audit_events` or `runtime_index_outbox` rows? |
+### 1. Consumer Mapping Matrix
+
+| Consumer Class | Representative Modules | Legacy `ResidentInputEvidence` Usage | Phase 2 Single-Layer Replacement (`DEFERRED` Cut + `CachedScopedEvidenceReader`) |
+| --- | --- | --- | --- |
+| **1. Context Assembly (`ContextInputs`)** | `runtime/context_capture.rs`<br>`context/inputs.rs`<br>`runtime_db/context_inputs.rs` | 6 history windows, per-turn `Transcript` closure, completion `Brief` source closure, admitted `TaskResult` settlement messages | Single short `DEFERRED` read transaction on `preparation_readers`: validate `ContextScopeRead`, `(identity_incarnation, control_revision)`, and depended `work`/`task` revisions; run indexed window/turn selectors + two-step `VersionedEvidenceCache` lookup + live dynamic relation checks; release reader before any `.await` / model / filesystem I/O. |
+| **2. Scheduler Anchor Selection & Queue Claim Preflight** | `runtime/scheduler_executor.rs`<br>`runtime/input_consumption/read.rs`<br>`runtime/waiting.rs`<br>`runtime/task_result_routing.rs` | Queue candidate message headers/bodies (`<= 64` scanned, `<= 8` / `24 KiB` admitted), `TaskResultReplayProjection` source checks, live protocol roots (`open_attempt_ids`, `nonterminal_work_item_ids`) | Narrow short `DEFERRED` cut fetching only candidate `message_id IN (...)` headers/bodies via `CachedScopedEvidenceReader` + indexed live protocol keys (zero historical Turn/Transcript window loading). Write transaction re-verifies candidate, priority, queue status, binding, and mutual exclusion; already-claimed inputs settle idempotently without re-dispatch (`#5947`). |
+| **3. Provider Fault Recovery & Interrupted Replay Lineage** | `runtime/provider_recovery.rs`<br>`runtime_db/input_evidence_provider_replay.rs`<br>`runtime_db/input_evidence_attempt_turn.rs` | Bounded (`<= 64`) recovery/replay ancestor walk and absence/branch-stop proofs when an input carries `continuity_sources` or `Turn.replay` | Demand-driven ancestor walk inside the same `DEFERRED` transaction via `CachedScopedEvidenceReader`, preserving `RecoverySourceAbsence` / `RecoveryBranchStop` and `ReplaySourceAbsence` invariants; bootstrap constructor continues eagerly validating mandatory roots for `#4976` single-agent isolation. |
+| **4. Task Output Verification & Incremental `birth_after` Reads** | `runtime/task_output.rs`<br>`runtime/task_queries.rs`<br>`runtime/run_once_reads.rs`<br>`host/event_read.rs` | `EvidenceLocator (revision, content_digest)` tamper/prune check for `ToolExecution`; `InputQuerySelection { birth_after }` pagination | Scoped `(agent_id, identity_incarnation, evidence_id)` header + prune-tombstone point check; `birth_after` continues using durable `input_evidence_birth_seq` (`BIRTH_ROWS` index). |
+| **5. Post-Commit Resident Graph Glue** | `runtime_db/transitions/prepared_input.rs`<br>`runtime/resident_input_evidence.rs`<br>`runtime_db/input_native_birth.rs` | Building `CommittedInputEvidenceDelta`, maintaining `verified_mutation_cursor` / `verified_birth_cursor`, and cloning/running `trim_and_validate()` on every commit | **Retired in Stage 7**. Writers retain canonical SQLite writes, in-writer `ExistingAdmissionInputProof`, monotonic `input_evidence_revision` and `input_evidence_birth_seq` assignment, `audit_events` / `runtime_index_outbox` atomicity, and post-commit `VersionedEvidenceCache` eviction hooks. |
+
+### 2. Publication Token, Cross-Domain Fencing, Post-Read Admissibility & Deletion Serialization
+
+`PublicationToken` (`crates/holon-runtime/src/runtime/mutation_owner.rs:44`) is
+`(identity_incarnation, owner_epoch, generation)`—it is **not**
+`control_revision`. Furthermore, SQLite `BEGIN DEFERRED` pins its WAL snapshot
+on its first SQL read rather than at connection checkout or an earlier RAM load.
+Every loaded-agent single-layer read cut must therefore follow this six-part
+protocol:
+
+1. **Pre-read `Ready` publication capture**:
+   - Capture one coherent `Ready` `AgentSnapshot` publication (`PublicationToken`
+     plus expected `control_revision` and any resident `work` / `task` /
+     `episode` / `scheduling` domain snapshots used by the request).
+   - New turn/work admission runs **only** in normal `Active` posture;
+     `Updating` never consumes a stale publication and `Deleting` never admits
+     new work.
+2. **In-transaction scope, control & cross-domain dependency verification**:
+   - Capture `read_gen = cache.current_generation()` while
+     `connection.is_autocommit() == true`, then open `BEGIN DEFERRED`.
+   - Validate `ContextScopeRead` (`agent_identities` + `agent_states`
+     fingerprint, normalized registry status, positive `identity_incarnation`,
+     and `control_revision` agreement with the captured `AgentSnapshot`).
+   - For every cross-domain `work` or `task` (or `episode` / `scheduling`)
+     record, `latest` completion result, set, or empty-set boundary actually
+     depended on by the request, verify `(agent_id, identity_incarnation)`
+     scope, `work_publication_revision` / `task_publication_revision`,
+     record existence, and selection/empty-set boundaries inside the same
+     `DEFERRED` transaction (or re-select those records directly inside the same
+     `tx`; omit redundant checks only where all write paths are proven to share
+     the same fence; introduce **no** new global mutation cursor).
+3. **Post-read owner & publication admissibility re-check**:
+   - After committing/closing the read-only `DEFERRED` transaction, re-verify on
+     `MutationOwner` that the captured owner epoch / publication posture remains
+     admissible (guarding against committed-but-not-yet-published writer
+     transitions, owner replacement, or concurrent deletion start). On mismatch,
+     retry boundedly via `ContextDependencyChanged`.
+4. **Unrelated external queue appends**:
+   - Concurrent external queue appends that insert `messages` / `queue_entries`
+     without advancing `control_revision` or mutating depended domain facts do
+     **not** invalidate the read cut, provided selectors never admit unclaimed
+     queue rows into the current turn's `input_message_ids`, operator anchor
+     window (`TrustedOperator` excludes `queued`, `interrupted`, `quarantined`,
+     `withdrawn` queue entries), or turn history.
+5. **In-writer scheduler claim re-verification & `#5947` claimed-run idempotency**:
+   - Narrow out-of-turn scheduler reads are strictly advisory preflight. Inside
+     the writer `BEGIN IMMEDIATE` transaction, claim transitions must re-verify
+     candidate eligibility, priority ordering, `queue_entries.status`,
+     execution/attempt binding, and active mutual exclusion.
+   - Bounded re-selection on `ContextDependencyChanged` / `CanonicalChanged`
+     applies **only** prior to durable claim. Once an input is claimed by a run,
+     downstream settlement must complete idempotently under that original run
+     and must **never** re-dispatch the claimed input (`#5947`).
+6. **Deletion serialization before `Preview` return or model delivery**:
+   - Cache eviction alone does not serialize in-flight readers. Before returning
+     a `Preview` payload or crossing the irrevocable provider request dispatch
+     boundary, the runtime must serialize against agent deletion and
+     `delete_turn_content` fences, discarding any captured `ContextSnapshot`
+     invalidated by concurrent deletion.
+
+### 3. Write-Side OCC, In-Writer Proof Retention & Cache-Hit Verification Matrix
+
+| Boundary / Operation | Pre-Write / Reader Observation | Mandatory In-Writer (`BEGIN IMMEDIATE`) Proof & Re-Verification | Post-Commit Action & Replay Idempotency |
+| --- | --- | --- | --- |
+| **Incarnation-scoped reads (`CachedScopedEvidenceReader`)** | Pre-`BEGIN` `read_gen`; `ContextScopeRead` `(agent_id, identity_incarnation)` proof | Read-only (`PRAGMA query_only = ON`); **cache hits still verify** `input_evidence_prune_tombstones`, full `EvidenceBodyVersion` vectors (`Turn` `conversation_turn_revisions` + redaction/terminal headers), live `Message` assignment (`conversation_input_assignments`), and live `Attempt` `attempt_turn::for_load`. *(Legacy `ContextDurableRead` `WHERE agent_id = ?1` helpers are not incarnation proofs.)* | `put_if_uninvalidated(key, entry, read_gen)` drops stale snapshot reads across concurrent eviction. |
+| **Queue claim & turn admission (`Active` only)** | Narrow `DEFERRED` candidate & protocol-root cut fenced by `PublicationToken` + `control_revision` | Re-verify `Active` registry status, `owner_epoch`, `control_revision`, candidate priority, `queue_entries.status`, execution binding, and single open attempt mutual exclusion; mint canonical `input_evidence_revision` / `input_evidence_birth_seq`. | Bounded retry **only** while unclaimed; once claimed, settle idempotently under original run (`#5947`) via `InputMutationReceipt` / `command_nonce`. |
+| **Cleanup, recovery & `Deleting` terminal writes** | None (never authorized by an ordinary read snapshot) | Mint **`ExistingAdmissionInputProof`** (`input_evidence_snapshot.rs:903,3324`) **inside the write transaction before writes**, restricted to same-incarnation `Active` / `Deleting` already-admitted roots, finite derived terminal records, and `work` / `task` ownership; retain `ScopedInputWriter` and atomic `audit_events` / `runtime_index_outbox`. | Exact receipt / `command_nonce` replay idempotency; no duplicate audit or outbox rows. |
+| **Turn deletion, retention pruning & agent deletion** | Deletion admission & active-turn exclusion gates | Commit canonical row redaction/deletion and `input_evidence_prune_tombstones` under writer serialization; advance deletion fences that serialize `Preview` and provider dispatch. | Immediately invoke `cache.evict_scoped_keys` / `cache.evict_scope` / `cache.evict_agent` (with `clear_all` poison fallback). |
+
+### 4. Recovery/Replay Absence Proofs, Strict Reference Closure & Constructor Eager Validation (`#4976`)
+
+Retiring `ResidentInputEvidence` must preserve all qualification and failure
+classification guarantees currently enforced by `resident_input_evidence.rs` and
+`input_evidence_snapshot.rs`:
+
+1. **Scoped `RecoverySourceAbsence` & `RecoveryBranchStop`**
+   (`resident_input_evidence.rs:419–460`):
+   - An absence observation is scoped strictly to `(recovery_message: EvidenceLocator, source_message_id, source_turn_id, terminal_kind, absent, stop)`.
+   - `RecoveryBranchStop::{ReferenceDepth, ProviderLineageDepth, UnprovenSource, TerminalDoesNotPermitRecovery}` and cycle stops are branch-local decisions and must **never** mark the target record globally absent if reached via an independent strict reference path.
+2. **Exact `ReplaySourceAbsence`** (`resident_input_evidence.rs:461–488`):
+   - Applies exclusively when `turn.replay.reason == "interrupted_queue_claim_reentry"` with non-empty `(source_message_id, source_turn_id)` matching the exact replay `EvidenceLocator`.
+3. **Strict reference closure & non-tombstone fault preservation**:
+   - Preserve latest completion `Brief (Result) -> Transcript -> IncomingMessage` head declaration, availability, and scope ownership checks, the explicit `WorkExecution` absent-work-item exception (`ExecutionWorkPresence::Absent`), `Attempt -> Turn` attachment proofs, `TaskResult` reply-source validation, and independent strict reference edges.
+   - Never conflate cache misses, projection drift, foreign-incarnation rows, SQLite I/O errors, or traversal depth limits with `input_evidence_prune_tombstones`.
+4. **Eager bootstrap constructor validation (`#4976`)**:
+   - Agent bootstrap / constructor initialization must continue eagerly validating mandatory current-incarnation roots before opening normal admission (validation must **not** be deferred lazily until the first user request).
+   - Only when the **same transaction** confirms the current single incarnation may `UnprovenCurrentRecoverySource` and `StrictReferenceMissingWithoutTombstone` (`resident_input_evidence.rs:259–283`) map to `ProviderRecoverySourceUnproven` and `StrictInputEvidenceReferenceMissing` to isolate that single broken agent at startup (`#4976`).
+   - Steady-state runtime operations retain typed errors without isolating the agent or silently skipping missing strict references, and must not widen single-agent isolation to unrelated global storage faults.
+
+### 5. Mandatory 7-Stage Whole-Request Rollout & End-to-End Budgets
+
+Every stage switches an **entire request** between the legacy path and the
+single-layer path—never mixing half-resident and half-single-layer `InputEvidence`
+reads within one request, and never retaining permanent dual-read shadow mode.
+Because `input_evidence_revision` and `input_evidence_birth_seq` columns and
+canonical writer invariants remain intact throughout Stages 1–7, rolling back to
+an older binary at any stage reconstructs `ResidentInputEvidence` cleanly from
+SQLite.
+
+1. **Stage 1 — Baseline Budgets & Two-RFC Contract Revision**:
+   - Land the Phase 2 contract, consumer mapping, writer OCC/proof matrix,
+     standalone index gate, and quantitative budgets in both this RFC and
+     [Agent Runtime State and Context Snapshots](./agent-runtime-state-and-context-snapshots.md).
+2. **Stage 2A — Zero-DDL Incarnation-Scoped `CachedScopedEvidenceReader` & Reversibly Configurable Defaults**:
+   - Implement `CachedScopedEvidenceReader` enforcing `ContextScopeRead`
+     `(agent_id, identity_incarnation)` proof, `input_evidence_prune_tombstones`
+     exclusion, batched two-step header/version probe + miss-only body/projection
+     decode against `VersionedEvidenceCache`, live `Message` turn assignments,
+     live `Attempt` turn-attachment proofs, and batched `turn_id IN (...)`
+     `turn_transcript_keys`.
+   - Raise `DEFAULT_EVIDENCE_CACHE_BYTES` to `256 MiB` (`HOLON_EVIDENCE_CACHE_BYTES`
+     override/revert) and `DEFAULT_PREPARATION_MAX_CONNECTIONS` to `8`
+     (`runtime.db_readers.preparation_max_connections` override/revert), with
+     zero SQLite DDL changes.
+3. **Stage 2B — Standalone `tool_executions` Header Covering-Index Migration Gate**:
+   - Deliver and verify the `tool_executions` covering-index migration in its
+     own dedicated PR under the standalone `~100 GiB` fixture, `EXPLAIN QUERY PLAN`,
+     write-amplification, backup, and older-binary compatibility gates
+     (coordinating `HEAD_SCHEMA_VERSION` with `#6039` and `#6046`).
+4. **Stage 3 — Cold-Read & Loaded `Preview` Whole-Request Switchover**:
+   - Switch unloaded cold context reads and loaded `Preview` context capture onto
+     `CachedScopedEvidenceReader` with deletion serialization and behavioral
+     parity verification.
+5. **Stage 4 — Narrow Scheduler & Queue-Claim Decoupling**:
+   - Decouple scheduler candidate selection, P1/P2 batching, and queue-claim
+     preflight from full-history `ResidentInputEvidence` preparation while
+     preserving full in-writer claim re-verification and `#5947` idempotency.
+6. **Stage 5 — Provider Recovery, Task Output / Incremental `birth_after` & Claimed Settlement Decoupling**:
+   - Switch `provider_recovery`, `task_output` locator verification,
+     `birth_after` incremental queries, and claimed `TaskResult` settlement reads
+     onto bounded scoped `DEFERRED` cuts + `CachedScopedEvidenceReader`,
+     preserving `#4976` eager constructor validation.
+7. **Stage 6 — Hot `Admission` & `Execution` Context Switchover**:
+   - Gated on Stage 4 scheduler decoupling and meeting the whole-turn budgets
+     below: switch loaded `Admission` and `Execution` `ContextSnapshot` capture
+     onto the single-layer `DEFERRED` cut + `CachedScopedEvidenceReader` with
+     post-read owner/publication re-check and irrevocable delivery deletion
+     serialization.
+8. **Stage 7 — Retire Preparation Barriers & `ResidentInputEvidence` Sync Glue**:
+   - Remove `AgentSnapshot.input_evidence`, `ValidatedRecovery` / `CoverageMiss` /
+     `OwnerChange` / `input_evidence_not_prepared` barriers, and in-memory
+     `CommittedInputEvidenceDelta` / `CommittedInputQueryAdvance` /
+     `trim_and_validate` glue (retaining SQLite `input_evidence_revision` and
+     `input_evidence_birth_seq` columns, `ExistingAdmissionInputProof`, and
+     post-commit cache eviction).
+
+#### End-to-End Acceptance Budgets & Regression Matrix (Required Before Stage 6/7)
+
+Cache hit ratio alone does **not** authorize hot-path cutover. Stages 3–6 must
+benchmark and verify all of the following under (a) warm cache, (b) cache
+disabled (`0` bytes) / forced eviction, (c) concurrent `delete_turn_content` /
+retention / incarnation change, (d) same-`control_revision` `work`/`task`
+mutations, (e) same-ID deleted-agent recreation, (f) `#4976` & `#5947` fault
+fixtures, and (g) long-history (`10k+` messages, `30+` turns) + multi-MB
+`ToolExecution` fixtures:
+
+- **Reader `DEFERRED` transaction hold time**: warm context/scheduler cut
+  `p95 <= 10 ms`, `p99 <= 50 ms` (released strictly before any `.await`,
+  provider HTTP call, or subprocess/filesystem I/O);
+- **Per-cut SQL query count & payload bytes**: bounded `O(windows + miss_chunks)`
+  batched queries (zero per-turn N+1 transcript queries; zero `payload_json`
+  bytes transferred on 100% cache hits);
+- **Reader-pool checkout wait**: `preparation` and `ordinary` pool checkout
+  timeout rate `= 0` under concurrent multi-agent load, with `ordinary` HTTP
+  control-plane latency unaffected by `preparation` load;
+- **WAL & checkpoint health**: zero long-lived reader pins preventing passive or
+  restart WAL truncation;
+- **Memory & RSS**: `VersionedEvidenceCache` bounded strictly by `max_bytes`
+  (`<= 256 MiB` default) with net host RSS reduction once per-agent
+  `ResidentInputEvidence` maps retire in Stage 7;
+- **Whole-turn acquisition + claim p95 / p99**: equal or lower end-to-end turn
+  preparation p95/p99 compared to resident baseline, and complete elimination of
+  multi-second `CoverageMiss` / `ValidatedRecovery` stalls on unrelated external
+  queue appends.
 
 ## Phase 1 Acceptance Criteria
 

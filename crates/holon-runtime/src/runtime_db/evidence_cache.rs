@@ -25,9 +25,9 @@ use crate::runtime::resident_input_evidence::{
     QualifiedInputEvidence,
 };
 
-/// Conservative Phase 1 host-wide default target (128 MiB), tunable via
-/// `HOLON_EVIDENCE_CACHE_BYTES` (`0` disables caching).
-pub(crate) const DEFAULT_EVIDENCE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Host-wide default target (256 MiB, Stage 2A of `#6049`), independently
+/// tunable or revertible via `HOLON_EVIDENCE_CACHE_BYTES` (`0` disables caching).
+pub(crate) const DEFAULT_EVIDENCE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// Single-entry admission ceiling (1 MiB) so an oversized outlier payload does
 /// not evict thousands of normal turn/transcript/tool-projection entries.
 pub(crate) const DEFAULT_MAX_ENTRY_BYTES: usize = 1024 * 1024;
@@ -436,6 +436,11 @@ impl VersionedEvidenceCache {
 
     pub(crate) fn is_enabled(&self) -> bool {
         self.max_bytes > 0 && self.max_entry_bytes > 0
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
     }
 
     pub(crate) fn current_generation(&self) -> u64 {

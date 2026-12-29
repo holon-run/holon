@@ -115,7 +115,7 @@ fn runtime_db_readers_config_round_trip_defaults_and_limits() {
         .get("runtime")
         .is_none());
     let schema = config_schema();
-    for (key, default) in [(ordinary, 16), (preparation, 4)] {
+    for (key, default) in [(ordinary, 16), (preparation, 8)] {
         assert_eq!(
             schema
                 .iter()
