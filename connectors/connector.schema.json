@@ -64,7 +64,47 @@
       "properties": {
         "type": { "enum": ["none", "bearer", "oauth"] }
       },
-      "description": "First-version authentication for Remote MCP, GraphQL, and JSON-RPC packages: none, bearer, or oauth (host-managed OAuth credential profile)."
+      "description": "First-version authentication for GraphQL and JSON-RPC packages: none, bearer, or oauth (host-managed OAuth credential profile)."
+    },
+    "remoteMcpOAuthDeviceCode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["issuer", "deviceAuthorizationEndpoint"],
+      "properties": {
+        "issuer": {
+          "type": "string",
+          "pattern": "^https://[a-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~/-]*)?$",
+          "description": "Exact OAuth authorization server issuer URL verified during discovery. Public HTTPS only, without userinfo, query, or fragment."
+        },
+        "deviceAuthorizationEndpoint": {
+          "type": "string",
+          "pattern": "^https://[a-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~/-]*)?$",
+          "description": "Fallback OAuth 2.0 Device Authorization endpoint URL used only when discovery succeeds with a matching issuer, omits device_authorization_endpoint, and does not exclude device_code. Public HTTPS only, without userinfo, query, or fragment."
+        }
+      },
+      "description": "Optional Device Code fallback metadata for official Remote MCP OAuth packages whose authorization server omits device_authorization_endpoint from discovery metadata."
+    },
+    "remoteMcpAuth": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "enum": ["none", "bearer"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "oauth" },
+            "deviceCode": { "$ref": "#/$defs/remoteMcpOAuthDeviceCode" }
+          }
+        }
+      ],
+      "description": "Authentication for Remote MCP (streamable_http) packages: none, bearer, or oauth (host-managed OAuth credential profile, optionally declaring verified deviceCode fallback metadata)."
     },
     "sensitiveName": {
       "type": "string",
@@ -309,7 +349,7 @@
           "description": "Remote MCP Streamable HTTP transport. Forbids local command/args/env/config/credentials and allow_launch."
         },
         "baseUrl": { "$ref": "#/$defs/baseUrl" },
-        "auth": { "$ref": "#/$defs/simpleHttpAuth" },
+        "auth": { "$ref": "#/$defs/remoteMcpAuth" },
         "permissions": {
           "type": "array",
           "minItems": 1,

@@ -948,6 +948,49 @@ requires:
             self.assertIn("--config feishuApiBase=&lt;FEISHU_API_BASE&gt;", feishu_register)
             self.assertIn("--credential &lt;CREDENTIAL_PROFILE&gt;", feishu_register)
 
+    def test_remote_mcp_device_code_manifest_keeps_v1_index_compatible(self) -> None:
+        temp = Path(tempfile.mkdtemp(prefix="holon-catalog-device-code-"))
+        self.addCleanup(shutil.rmtree, temp, True)
+        repo = temp / "repo"
+        shutil.copytree(BUILDER.REPO / "connectors", repo / "connectors")
+        self.write(
+            repo / "connectors/weibo-device-demo/0.1.0/connector.yaml",
+            """formatVersion: 1
+id: weibo-device-demo
+version: 0.1.0
+name: Weibo Device Demo
+summary: Remote MCP OAuth package with deviceCode fallback.
+description: README.md
+protocol: mcp
+transport: streamable_http
+baseUrl: https://cli.weibo.example/mcp
+auth:
+  type: oauth
+  deviceCode:
+    issuer: https://cli.weibo.example
+    deviceAuthorizationEndpoint: https://open.weibo.example/cli/api/oauth/device/code
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-streamable-http
+""",
+        )
+        self.write(repo / "connectors/weibo-device-demo/0.1.0/README.md", "# Weibo Device Demo\n")
+        categories_path = repo / "connectors/categories.json"
+        categories = json.loads(categories_path.read_text(encoding="utf-8"))
+        categories["defaults"]["weibo-device-demo"] = ["communication"]
+        categories_path.write_text(json.dumps(categories, indent=2) + "\n", encoding="utf-8")
+
+        catalog = BUILDER.read_catalog(repo, SHA)
+        entry = next(c for c in catalog["connectors"] if c["id"] == "weibo-device-demo")
+        version = entry["versions"][0]
+        # Index keeps simple { "type": "oauth" } so older clients do not break
+        # while the digest-pinned connector.yaml preserves auth.deviceCode.
+        self.assertEqual(version["auth"], {"type": "oauth"})
+        self.assertIn("weibo-device-demo/0.1.0/connector.yaml", [f["path"] for f in version["files"]])
+
 
 if __name__ == "__main__":
     unittest.main()

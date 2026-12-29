@@ -43,6 +43,7 @@ struct Mock {
     device_code: String,
     expected: Mutex<Option<ExpectedCode>>,
     registrations: AtomicUsize,
+    registration_attempts: AtomicUsize,
     exchanges: AtomicUsize,
     device_polls: AtomicUsize,
     device_requests: AtomicUsize,
@@ -55,6 +56,7 @@ struct Mock {
     registration: RegistrationPolicy,
     resource_scopes_supported: Option<Vec<String>>,
     server_scopes_supported: Option<Vec<String>>,
+    server_response_types_supported: Option<Vec<String>>,
     require_openid_for_mcp: bool,
 }
 
@@ -67,6 +69,13 @@ enum RegistrationPolicy {
     /// Reject a request without a non-empty `redirect_uris`, as some providers
     /// do, with a description that echoes a device secret.
     RequireRedirect,
+    /// Require both non-empty `redirect_uris` and `response_types: ["code"]`
+    /// (Weibo-like DCR server), rejecting empty arrays with a secret-bearing
+    /// error description.
+    RequireRedirectAndCode,
+    /// Reject any registration carrying `response_types: ["code"]` with a
+    /// secret-bearing error description to prove single-attempt no-retry.
+    RejectCodeResponseType,
     /// Reject every request with only the `invalid_redirect_uri` code.
     RejectRedirect,
 }
@@ -79,6 +88,7 @@ struct MockOptions {
     registration: RegistrationPolicy,
     resource_scopes_supported: Option<Vec<String>>,
     server_scopes_supported: Option<Vec<String>>,
+    server_response_types_supported: Option<Vec<String>>,
     require_openid_for_mcp: bool,
 }
 
@@ -226,10 +236,14 @@ async fn metadata(State(mock): State<Arc<Mock>>) -> Json<Value> {
     if let Some(scopes) = &mock.server_scopes_supported {
         metadata["scopes_supported"] = json!(scopes);
     }
+    if let Some(response_types) = &mock.server_response_types_supported {
+        metadata["response_types_supported"] = json!(response_types);
+    }
     Json(metadata)
 }
 
 async fn register(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Response {
+    mock.registration_attempts.fetch_add(1, SeqCst);
     let redirect_uris = body["redirect_uris"]
         .as_array()
         .is_some_and(|uris| !uris.is_empty() && uris.iter().all(Value::is_string));
@@ -245,6 +259,37 @@ async fn register(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Res
                 mock.device_code
             ),
         })),
+        RegistrationPolicy::RequireRedirectAndCode => {
+            if !redirect_uris {
+                Some(json!({
+                    "error": "invalid_client_metadata",
+                    "error_description": format!(
+                        "redirect_uris must be a non-empty string array. request {}",
+                        mock.device_code
+                    ),
+                }))
+            } else if body["response_types"] != json!(["code"]) {
+                Some(json!({
+                    "error": "invalid_client_metadata",
+                    "error_description": format!(
+                        "response_types must be a non-empty string array. request {}",
+                        mock.device_code
+                    ),
+                }))
+            } else {
+                None
+            }
+        }
+        RegistrationPolicy::RejectCodeResponseType if body["response_types"] == json!(["code"]) => {
+            Some(json!({
+                "error": "invalid_client_metadata",
+                "error_description": format!(
+                    "response_types code rejected for device client. secret={}",
+                    mock.device_code
+                ),
+            }))
+        }
+        RegistrationPolicy::RejectCodeResponseType => None,
         RegistrationPolicy::RejectRedirect => Some(json!({ "error": "invalid_redirect_uri" })),
     };
     if let Some(error) = rejection {
@@ -254,7 +299,13 @@ async fn register(State(mock): State<Arc<Mock>>, Json(body): Json<Value>) -> Res
         && body["grant_types"] == json!(["authorization_code", "refresh_token"])
         && body["token_endpoint_auth_method"] == "none"
         && redirect_uris;
-    let device_code = body["response_types"] == json!([])
+    let allowed_device_response_types = matches!(
+        mock.registration,
+        RegistrationPolicy::RequireRedirectAndCode
+    ) && body["response_types"] == json!(["code"])
+        && redirect_uris
+        || body["response_types"] == json!([]);
+    let device_code = allowed_device_response_types
         && body["grant_types"]
             == json!([
                 "urn:ietf:params:oauth:grant-type:device_code",
@@ -375,6 +426,7 @@ async fn start_mock(options: MockOptions) -> Result<(Arc<Mock>, tokio::task::Joi
         registration,
         resource_scopes_supported,
         server_scopes_supported,
+        server_response_types_supported,
         require_openid_for_mcp,
     } = options;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -387,6 +439,7 @@ async fn start_mock(options: MockOptions) -> Result<(Arc<Mock>, tokio::task::Joi
         device_code: random(),
         expected: Mutex::new(None),
         registrations: AtomicUsize::new(0),
+        registration_attempts: AtomicUsize::new(0),
         exchanges: AtomicUsize::new(0),
         device_polls: AtomicUsize::new(0),
         device_requests: AtomicUsize::new(0),
@@ -399,6 +452,7 @@ async fn start_mock(options: MockOptions) -> Result<(Arc<Mock>, tokio::task::Joi
         registration,
         resource_scopes_supported,
         server_scopes_supported,
+        server_response_types_supported,
         require_openid_for_mcp,
     });
     let app = Router::new()
@@ -1781,6 +1835,307 @@ async fn scopes_supported_fallback_and_non_pkce_flows() -> Result<()> {
             .find(|form| has(form, "grant_type", "client_credentials"))
             .is_some_and(|form| !form.contains_key("scope")),
         "client_credentials sent scope parameter when neither metadata advertised scopes_supported"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn device_code_dcr_response_types_matrix_and_guardrails() -> Result<()> {
+    const REGISTRATION_REDIRECT: &str = "http://127.0.0.1:8765/callback";
+    let home = tempfile::tempdir()?;
+
+    // 1. registration_redirect_uri present + response_types_supported contains "code"
+    //    -> sends response_types: ["code"], keeps device_code + refresh_token public client.
+    let (weibo_mock, _weibo_server) = start_mock(MockOptions {
+        well_known: true,
+        advertise_device: false,
+        registration: RegistrationPolicy::RequireRedirectAndCode,
+        resource_scopes_supported: Some(vec!["mcp".into()]),
+        server_response_types_supported: Some(vec!["code".into()]),
+        ..Default::default()
+    })
+    .await?;
+    let weibo_resource = weibo_mock.resource();
+    let weibo_device = format!("{}/device", weibo_mock.base);
+    let output = run(
+        home.path(),
+        &[
+            "login",
+            "weibo-dcr-code",
+            "--endpoint",
+            &weibo_resource,
+            "--flow",
+            "device_code",
+            "--device-authorization-endpoint",
+            &weibo_device,
+            "--registration-redirect-uri",
+            REGISTRATION_REDIRECT,
+        ],
+        None,
+    )
+    .await?;
+    success(&output, &weibo_mock)?;
+    let registered = weibo_mock
+        .last_registration
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| anyhow!("no registration request"))?;
+    ensure!(
+        registered["response_types"] == json!(["code"])
+            && registered["redirect_uris"] == json!([REGISTRATION_REDIRECT])
+            && registered["grant_types"]
+                == json!([
+                    "urn:ietf:params:oauth:grant-type:device_code",
+                    "refresh_token"
+                ])
+            && registered["token_endpoint_auth_method"] == "none",
+        "unexpected Weibo-like device code DCR payload: {registered}"
+    );
+    ensure!(
+        weibo_mock.registration_attempts.load(SeqCst) == 1
+            && weibo_mock.registrations.load(SeqCst) == 1
+            && weibo_mock.device_requests.load(SeqCst) == 1,
+        "expected exactly one registration and one device request"
+    );
+
+    // 2. response_types_supported contains "code" WITHOUT registration_redirect_uri
+    //    -> keeps response_types: [] and omits redirect_uris.
+    let (no_uri_mock, _no_uri_server) = start_mock(MockOptions {
+        well_known: true,
+        advertise_device: true,
+        registration: RegistrationPolicy::Accept,
+        server_response_types_supported: Some(vec!["code".into()]),
+        ..Default::default()
+    })
+    .await?;
+    let no_uri_resource = no_uri_mock.resource();
+    success(
+        &run(
+            home.path(),
+            &[
+                "login",
+                "device-no-uri",
+                "--endpoint",
+                &no_uri_resource,
+                "--flow",
+                "device_code",
+            ],
+            None,
+        )
+        .await?,
+        &no_uri_mock,
+    )?;
+    let no_uri_reg = no_uri_mock
+        .last_registration
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    ensure!(
+        no_uri_reg["response_types"] == json!([]) && no_uri_reg.get("redirect_uris").is_none(),
+        "device_code without registration_redirect_uri must keep empty response_types: {no_uri_reg}"
+    );
+
+    // 3. registration_redirect_uri present + response_types_supported missing -> keeps [].
+    let (missing_rt_mock, _missing_rt_server) = start_mock(MockOptions {
+        well_known: true,
+        advertise_device: true,
+        registration: RegistrationPolicy::Accept,
+        server_response_types_supported: None,
+        ..Default::default()
+    })
+    .await?;
+    let missing_rt_resource = missing_rt_mock.resource();
+    success(
+        &run(
+            home.path(),
+            &[
+                "login",
+                "device-missing-rt",
+                "--endpoint",
+                &missing_rt_resource,
+                "--flow",
+                "device_code",
+                "--registration-redirect-uri",
+                REGISTRATION_REDIRECT,
+            ],
+            None,
+        )
+        .await?,
+        &missing_rt_mock,
+    )?;
+    let missing_rt_reg = missing_rt_mock
+        .last_registration
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    ensure!(
+        missing_rt_reg["response_types"] == json!([])
+            && missing_rt_reg["redirect_uris"] == json!([REGISTRATION_REDIRECT]),
+        "missing response_types_supported must keep response_types []: {missing_rt_reg}"
+    );
+
+    // 4. registration_redirect_uri present + response_types_supported does not include exact "code"
+    //    (e.g. ["token", "code token"]) -> keeps [].
+    let (mismatch_rt_mock, _mismatch_rt_server) = start_mock(MockOptions {
+        well_known: true,
+        advertise_device: true,
+        registration: RegistrationPolicy::Accept,
+        server_response_types_supported: Some(vec!["token".into(), "code token".into()]),
+        ..Default::default()
+    })
+    .await?;
+    let mismatch_rt_resource = mismatch_rt_mock.resource();
+    success(
+        &run(
+            home.path(),
+            &[
+                "login",
+                "device-mismatch-rt",
+                "--endpoint",
+                &mismatch_rt_resource,
+                "--flow",
+                "device_code",
+                "--registration-redirect-uri",
+                REGISTRATION_REDIRECT,
+            ],
+            None,
+        )
+        .await?,
+        &mismatch_rt_mock,
+    )?;
+    let mismatch_rt_reg = mismatch_rt_mock
+        .last_registration
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    ensure!(
+        mismatch_rt_reg["response_types"] == json!([])
+            && mismatch_rt_reg["redirect_uris"] == json!([REGISTRATION_REDIRECT]),
+        "mismatched response_types_supported must keep response_types []: {mismatch_rt_reg}"
+    );
+
+    // 5. Invalid registration_redirect_uri is rejected before any registration attempt.
+    let (invalid_uri_mock, _invalid_uri_server) = start_mock(MockOptions {
+        well_known: true,
+        advertise_device: true,
+        registration: RegistrationPolicy::Accept,
+        server_response_types_supported: Some(vec!["code".into()]),
+        ..Default::default()
+    })
+    .await?;
+    let invalid_uri_resource = invalid_uri_mock.resource();
+    for bad_uri in [
+        "http://example.com/callback",
+        "https://example.com/callback?foo=bar",
+        "https://example.com/callback#frag",
+        "https://user:pass@example.com/callback",
+    ] {
+        let rejected = run(
+            home.path(),
+            &[
+                "login",
+                "device-bad-uri",
+                "--endpoint",
+                &invalid_uri_resource,
+                "--flow",
+                "device_code",
+                "--registration-redirect-uri",
+                bad_uri,
+            ],
+            None,
+        )
+        .await?;
+        ensure!(
+            !rejected.status.success(),
+            "invalid registration redirect URI {bad_uri} was accepted"
+        );
+    }
+    ensure!(
+        invalid_uri_mock.registration_attempts.load(SeqCst) == 0,
+        "invalid registration redirect URI must trigger zero registration attempts"
+    );
+
+    // 6. Registration rejection sends exactly once (no retry) and redacts provider error text.
+    let (reject_mock, _reject_server) = start_mock(MockOptions {
+        well_known: true,
+        advertise_device: true,
+        registration: RegistrationPolicy::RejectCodeResponseType,
+        server_response_types_supported: Some(vec!["code".into()]),
+        ..Default::default()
+    })
+    .await?;
+    let reject_resource = reject_mock.resource();
+    let rejected = run(
+        home.path(),
+        &[
+            "login",
+            "device-rejected-once",
+            "--endpoint",
+            &reject_resource,
+            "--flow",
+            "device_code",
+            "--registration-redirect-uri",
+            REGISTRATION_REDIRECT,
+        ],
+        None,
+    )
+    .await?;
+    redacted(&rejected, &reject_mock, &[])?;
+    ensure!(
+        !rejected.status.success(),
+        "rejected registration unexpectedly succeeded"
+    );
+    ensure!(
+        reject_mock.registration_attempts.load(SeqCst) == 1,
+        "rejected registration must not retry; got {} attempts",
+        reject_mock.registration_attempts.load(SeqCst)
+    );
+    ensure!(
+        reject_mock.device_requests.load(SeqCst) == 0,
+        "device endpoint must not be called after registration rejection"
+    );
+
+    // 7. CLI explicit --client-id skips DCR completely (0 registration attempts).
+    let (prereg_mock, _prereg_server) = start_mock(MockOptions {
+        well_known: true,
+        advertise_device: false,
+        registration: RegistrationPolicy::RequireRedirectAndCode,
+        resource_scopes_supported: Some(vec!["mcp".into()]),
+        server_response_types_supported: Some(vec!["code".into()]),
+        ..Default::default()
+    })
+    .await?;
+    let prereg_resource = prereg_mock.resource();
+    let prereg_device = format!("{}/device", prereg_mock.base);
+    success(
+        &run(
+            home.path(),
+            &[
+                "login",
+                "device-prereg",
+                "--endpoint",
+                &prereg_resource,
+                "--flow",
+                "device_code",
+                "--client-id",
+                CLIENT,
+                "--device-authorization-endpoint",
+                &prereg_device,
+            ],
+            None,
+        )
+        .await?,
+        &prereg_mock,
+    )?;
+    ensure!(
+        prereg_mock.registration_attempts.load(SeqCst) == 0
+            && prereg_mock.device_requests.load(SeqCst) == 1,
+        "CLI --client-id must skip dynamic registration completely"
     );
 
     Ok(())

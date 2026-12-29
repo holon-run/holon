@@ -3158,7 +3158,7 @@ export interface paths {
         };
         /**
          * Check connector package OAuth Device Code support
-         * @description Discover whether an installed OAuth connector package's authorization server advertises device_authorization_endpoint for OAuth Device Code login. Read-only; never creates credentials or modifies configuration.
+         * @description Discover whether an installed OAuth connector package supports OAuth Device Code login via discovered device_authorization_endpoint or a verified official Remote MCP package auth.deviceCode fallback. Read-only; never registers clients, creates credentials, or modifies configuration.
          */
         get: operations["getConnectorPackageOAuthDeviceCapabilities"];
         put?: never;
@@ -10187,6 +10187,17 @@ export interface components {
         };
         /** PackageOAuthDeviceCapabilitiesResponse */
         ConnectorPackageOAuthDeviceCapabilitiesResponse: {
+            /**
+             * @description Scoped registration-only loopback redirect URI applied automatically
+             *      only for official Remote MCP OAuth packages declaring matching
+             *      `auth.deviceCode` metadata whose server advertises `code`.
+             */
+            default_registration_redirect_uri?: string | null;
+            /**
+             * @description Scoped default OAuth scopes applied automatically only for official
+             *      Remote MCP OAuth packages declaring matching `auth.deviceCode` metadata.
+             */
+            default_scopes?: string[] | null;
             issuer?: string | null;
             scopes_supported?: string[] | null;
             supported: boolean;

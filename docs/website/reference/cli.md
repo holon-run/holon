@@ -1172,9 +1172,13 @@ profile and session state without revoking consent at the provider.
 
 With `--flow device_code` and no `--client-id`, `oauth login` registers the
 client dynamically. `--registration-redirect-uri` adds a registration-only
-`redirect_uris` entry for providers that reject a registration without one; it
-does not open a callback listener or otherwise change the device code flow.
-Without it, the device code registration request sends no `redirect_uris`.
+`redirect_uris` entry for providers that reject a registration without one; when
+it is supplied and discovered `response_types_supported` explicitly includes
+`"code"`, dynamic registration sends `response_types: ["code"]` (otherwise `[]`)
+while keeping public `none` authentication and `device_code` + `refresh_token`
+grants. It does not open a callback listener or switch to the authorization code
+flow. Without `--registration-redirect-uri`, the device code registration
+request sends no `redirect_uris` and keeps `response_types: []`.
 
 ### Connector configuration
 

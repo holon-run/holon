@@ -753,6 +753,8 @@ describe("connector package client methods", () => {
       supported: true,
       issuer: "https://auth.example.com",
       scopesSupported: ["mcp", "read"],
+      defaultScopes: undefined,
+      defaultRegistrationRedirectUri: null,
     });
     expect(requestOf(fetchMock, 0)).toMatchObject({
       method: "GET",

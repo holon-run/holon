@@ -19287,6 +19287,23 @@
       },
       "ConnectorPackageOAuthDeviceCapabilitiesResponse": {
         "properties": {
+          "default_registration_redirect_uri": {
+            "description": "Scoped registration-only loopback redirect URI applied automatically\n only for official Remote MCP OAuth packages declaring matching\n `auth.deviceCode` metadata whose server advertises `code`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_scopes": {
+            "description": "Scoped default OAuth scopes applied automatically only for official\n Remote MCP OAuth packages declaring matching `auth.deviceCode` metadata.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "issuer": {
             "type": [
               "string",
@@ -59194,7 +59211,7 @@
     },
     "/api/control/connector-packages/{source}/{id}/{version}/oauth/device": {
       "get": {
-        "description": "Discover whether an installed OAuth connector package's authorization server advertises device_authorization_endpoint for OAuth Device Code login. Read-only; never creates credentials or modifies configuration.",
+        "description": "Discover whether an installed OAuth connector package supports OAuth Device Code login via discovered device_authorization_endpoint or a verified official Remote MCP package auth.deviceCode fallback. Read-only; never registers clients, creates credentials, or modifies configuration.",
         "operationId": "getConnectorPackageOAuthDeviceCapabilities",
         "parameters": [],
         "responses": {

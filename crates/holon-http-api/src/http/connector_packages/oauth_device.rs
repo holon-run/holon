@@ -25,9 +25,10 @@ use axum::{
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use holon_runtime::mcp::oauth::{
-    self, OAuthDiscoveryOptions, OAuthFlow, OAuthIdentity, OAuthTokenResult,
+    self, OAuthDiscoveryOptions, OAuthFlow, OAuthIdentity, OAuthProvider, OAuthTokenResult,
     DEVICE_LOGIN_MAX_TTL_SECONDS,
 };
+use holon_runtime::mcp::packages::RemoteMcpOAuthDeviceCodeConfig;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -43,6 +44,8 @@ pub(crate) const CONNECTOR_PACKAGE_OAUTH_DEVICE_JOB_KIND: &str =
     "connector_package.oauth.device_login";
 
 const CREDENTIAL_STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_FALLBACK_REGISTRATION_REDIRECT_URI: &str = "http://127.0.0.1:8765/callback";
+const DEFAULT_FALLBACK_MCP_SCOPE: &str = "mcp";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeviceJobLifecycle {
@@ -168,6 +171,15 @@ pub struct PackageOAuthDeviceCapabilitiesResponse {
     pub issuer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes_supported: Option<Vec<String>>,
+    /// Scoped default OAuth scopes applied automatically only for official
+    /// Remote MCP OAuth packages declaring matching `auth.deviceCode` metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_scopes: Option<Vec<String>>,
+    /// Scoped registration-only loopback redirect URI applied automatically
+    /// only for official Remote MCP OAuth packages declaring matching
+    /// `auth.deviceCode` metadata whose server advertises `code`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_registration_redirect_uri: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -205,12 +217,24 @@ pub struct PackageOAuthDeviceCancelResponse {
     pub job: JobSnapshot,
 }
 
-async fn load_oauth_package_endpoint(
+struct OAuthPackageContext {
+    endpoint: String,
+    device_code_fallback: Option<RemoteMcpOAuthDeviceCodeConfig>,
+}
+
+struct ResolvedDeviceCodePlan {
+    device_endpoint: reqwest::Url,
+    used_package_fallback: bool,
+    default_scopes: Option<Vec<String>>,
+    default_registration_redirect_uri: Option<String>,
+}
+
+async fn load_oauth_package_context(
     state: &AppState,
     source_raw: &str,
     id: &str,
     version: &str,
-) -> HttpResult<String> {
+) -> HttpResult<OAuthPackageContext> {
     let source_kind = ConnectorPackageSource::parse(source_raw)
         .ok_or_else(|| bad_request(format!("unknown package source '{source_raw}'")))?;
     ConnectorPackageSource::validate_package_id(id)
@@ -229,35 +253,133 @@ async fn load_oauth_package_endpoint(
     if package.lock.base_url.trim().is_empty() {
         return Err(bad_request("installed OAuth package is missing base_url"));
     }
-    Ok(package.lock.base_url)
+    let device_code_fallback = if source_kind == ConnectorPackageSource::Official
+        && package.lock.source == ConnectorPackageSource::Official
+        && package.lock.is_remote_mcp()
+        && package.lock.auth_type == "oauth"
+    {
+        package.oauth_device_code
+    } else {
+        None
+    };
+    Ok(OAuthPackageContext {
+        endpoint: package.lock.base_url,
+        device_code_fallback,
+    })
+}
+
+fn provider_advertises_mcp_scope(provider: &OAuthProvider) -> bool {
+    provider.scopes_supported.as_deref().is_some_and(|scopes| {
+        oauth::parse_scopes(scopes).is_ok_and(|parsed| {
+            parsed
+                .iter()
+                .any(|scope| scope == DEFAULT_FALLBACK_MCP_SCOPE)
+        })
+    })
+}
+
+/// Resolve the effective Device Code endpoint and scoped defaults for an
+/// installed OAuth package.
+///
+/// A valid discovered `device_authorization_endpoint` always takes precedence.
+/// Package-declared `auth.deviceCode` fallback is permitted ONLY when:
+/// - the package is a verified official Remote MCP OAuth package
+/// - discovery succeeded with a verified issuer that matches `auth.deviceCode.issuer` exactly
+/// - server metadata does not exclude `urn:ietf:params:oauth:grant-type:device_code`
+/// - `auth.deviceCode.deviceAuthorizationEndpoint` passes strict public-HTTPS validation
+///
+/// Scoped defaults (`mcp` scope and registration-only loopback URI) are
+/// restricted to packages whose verified `auth.deviceCode` declaration matches
+/// the discovered issuer, so other packages never have scopes widened or
+/// registration behavior altered.
+fn resolve_device_code_plan(
+    provider: &OAuthProvider,
+    package_fallback: Option<&RemoteMcpOAuthDeviceCodeConfig>,
+) -> Option<ResolvedDeviceCodePlan> {
+    let matched_fallback_endpoint = package_fallback.and_then(|declared| {
+        if provider.verified_issuer.as_deref() != Some(declared.issuer.as_str()) {
+            return None;
+        }
+        if provider.metadata_excludes_device_code() {
+            return None;
+        }
+        oauth::validate_package_device_code_url(
+            &declared.device_authorization_endpoint,
+            "package auth.deviceCode.deviceAuthorizationEndpoint",
+        )
+        .ok()
+    });
+
+    let (device_endpoint, used_package_fallback) =
+        match (&provider.device, &matched_fallback_endpoint) {
+            (Some(discovered), _) => (discovered.clone(), false),
+            (None, Some(fallback)) => (fallback.clone(), true),
+            (None, None) => return None,
+        };
+
+    let (default_scopes, default_registration_redirect_uri) = if matched_fallback_endpoint.is_some()
+    {
+        let scopes = provider_advertises_mcp_scope(provider)
+            .then(|| vec![DEFAULT_FALLBACK_MCP_SCOPE.to_owned()]);
+        let redirect = provider
+            .supports_response_type("code")
+            .then(|| DEFAULT_FALLBACK_REGISTRATION_REDIRECT_URI.to_owned());
+        (scopes, redirect)
+    } else {
+        (None, None)
+    };
+
+    Some(ResolvedDeviceCodePlan {
+        device_endpoint,
+        used_package_fallback,
+        default_scopes,
+        default_registration_redirect_uri,
+    })
 }
 
 /// `GET /control/connector-packages/{source}/{id}/{version}/oauth/device`:
 /// discover whether the installed OAuth package's authorization server
-/// advertises `device_authorization_endpoint`. Read-only; never mutates
-/// credentials or connector configuration.
+/// supports OAuth Device Code login (via discovered `device_authorization_endpoint`
+/// or a verified official Remote MCP package `auth.deviceCode` fallback).
+/// Read-only; never registers clients, never contacts fallback endpoints, and
+/// never mutates credentials or connector configuration.
 pub(crate) async fn oauth_device_capabilities(
     State(state): State<Arc<AppState>>,
     Path((source_raw, id, version)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> HttpResult<Json<PackageOAuthDeviceCapabilitiesResponse>> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    let endpoint = load_oauth_package_endpoint(&state, &source_raw, &id, &version).await?;
+    let package = load_oauth_package_context(&state, &source_raw, &id, &version).await?;
     let http = oauth::http_client().map_err(error_response)?;
     let options = OAuthDiscoveryOptions {
-        endpoint,
+        endpoint: package.endpoint,
         ..Default::default()
     };
     let response = match oauth::discover(&http, &options, OAuthFlow::DeviceCode).await {
-        Ok(provider) if provider.supports_device_code() => PackageOAuthDeviceCapabilitiesResponse {
-            supported: true,
-            issuer: provider.issuer,
-            scopes_supported: provider.scopes_supported,
-        },
-        _ => PackageOAuthDeviceCapabilitiesResponse {
+        Ok(provider) => {
+            match resolve_device_code_plan(&provider, package.device_code_fallback.as_ref()) {
+                Some(plan) => PackageOAuthDeviceCapabilitiesResponse {
+                    supported: true,
+                    issuer: provider.issuer,
+                    scopes_supported: provider.scopes_supported,
+                    default_scopes: plan.default_scopes,
+                    default_registration_redirect_uri: plan.default_registration_redirect_uri,
+                },
+                None => PackageOAuthDeviceCapabilitiesResponse {
+                    supported: false,
+                    issuer: None,
+                    scopes_supported: None,
+                    default_scopes: None,
+                    default_registration_redirect_uri: None,
+                },
+            }
+        }
+        Err(_) => PackageOAuthDeviceCapabilitiesResponse {
             supported: false,
             issuer: None,
             scopes_supported: None,
+            default_scopes: None,
+            default_registration_redirect_uri: None,
         },
     };
     Ok(Json(response))
@@ -274,12 +396,12 @@ pub(crate) async fn oauth_device_start(
     ApiJson(request): ApiJson<PackageOAuthDeviceStartRequest>,
 ) -> HttpResult<impl IntoResponse> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    let endpoint = load_oauth_package_endpoint(&state, &source_raw, &id, &version).await?;
+    let package = load_oauth_package_context(&state, &source_raw, &id, &version).await?;
     let profile = normalize_credential_profile_id(&request.profile)
         .map_err(|error| bad_request(error.to_string()))?;
-    let scopes =
+    let explicit_scopes =
         oauth::parse_scopes(&request.scopes).map_err(|error| bad_request(error.to_string()))?;
-    let registration_redirect = request
+    let explicit_registration_redirect = request
         .registration_redirect_uri
         .as_deref()
         .map(str::trim)
@@ -329,7 +451,7 @@ pub(crate) async fn oauth_device_start(
 
     let http = oauth::http_client().map_err(error_response)?;
     let discovery_options = OAuthDiscoveryOptions {
-        endpoint,
+        endpoint: package.endpoint,
         ..Default::default()
     };
     let provider = oauth::discover(&http, &discovery_options, OAuthFlow::DeviceCode)
@@ -340,15 +462,45 @@ pub(crate) async fn oauth_device_start(
                 HttpErrorEnvelope::new("oauth_discovery_failed", error.to_string()),
             )
         })?;
-    let device_endpoint = provider.device.clone().ok_or_else(|| {
-        http_error(
-            StatusCode::BAD_REQUEST,
-            HttpErrorEnvelope::new(
-                "oauth_device_code_unsupported",
-                "OAuth authorization server does not support Device Code authorization",
-            ),
-        )
-    })?;
+    let plan = resolve_device_code_plan(&provider, package.device_code_fallback.as_ref())
+        .ok_or_else(|| {
+            http_error(
+                StatusCode::BAD_REQUEST,
+                HttpErrorEnvelope::new(
+                    "oauth_device_code_unsupported",
+                    "OAuth authorization server does not support Device Code authorization",
+                ),
+            )
+        })?;
+    // For package-declared fallback endpoints, enforce connect-time public IP
+    // resolution and IP pinning BEFORE side-effecting client registration or
+    // contacting the fallback URL.
+    let device_http = if plan.used_package_fallback {
+        oauth::public_https_client_for_url(&plan.device_endpoint)
+            .await
+            .map_err(|error| {
+                http_error(
+                    StatusCode::BAD_REQUEST,
+                    HttpErrorEnvelope::new("oauth_device_endpoint_rejected", error.to_string()),
+                )
+            })?
+    } else {
+        http.clone()
+    };
+    let scopes = if explicit_scopes.is_empty() {
+        plan.default_scopes.unwrap_or_default()
+    } else {
+        explicit_scopes
+    };
+    let registration_redirect = match explicit_registration_redirect {
+        Some(uri) => Some(uri),
+        None => plan
+            .default_registration_redirect_uri
+            .as_deref()
+            .map(oauth::validate_registration_redirect_uri)
+            .transpose()
+            .map_err(error_response)?,
+    };
     let identity = provider
         .identity(
             &http,
@@ -365,8 +517,8 @@ pub(crate) async fn oauth_device_start(
             )
         })?;
     let raw_device = oauth::request_device_code(
-        &http,
-        &device_endpoint,
+        &device_http,
+        &plan.device_endpoint,
         &identity,
         &provider.resource,
         &scopes,

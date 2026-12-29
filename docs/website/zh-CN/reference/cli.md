@@ -978,7 +978,7 @@ holon config credentials oauth logout team-mcp
 
 `import --from gh` 会针对指定主机运行 `gh auth token` 并显式存储 token；`gh` 必须已完成认证。`oauth login` 还支持 `--redirect-uri`（改为提示粘贴回调 URL，而不是监听回环）、`--flow device_code` 和 `--flow client_credentials`，以及 `--scope`、`--client-id`、`--client-secret-stdin` 和 `--registration-redirect-uri`。省略 `--scope` 时，`oauth login`（`authorization_code`、`device_code`、`client_credentials`）和 `oauth start` 会默认请求 protected-resource metadata 声明的 `scopes_supported`，未声明时回退到授权服务器元数据的 `scopes_supported`，两处都未声明时不发送 `scope` 参数；显式传入 `--scope` 时仅请求指定的 scope，不与元数据 scope 合并。共享授权服务器可能声明超出目标资源所需的权限，尤其是无交互式确认的 `--flow client_credentials`，建议按需显式指定 `--scope`。省略 `--authorization-response` 时，`oauth complete` 会从标准输入读取回调 URL 或 code（优先使用完整回调 URL，以便执行 `state` 与 issuer 校验）。`oauth refresh` 需要 refresh token；`oauth logout` 只删除本地 profile 与登录会话状态，不会在提供方撤销授权。
 
-使用 `--flow device_code` 且未提供 `--client-id` 时，`oauth login` 会动态注册客户端。对于拒绝不带该字段的注册请求的服务商，`--registration-redirect-uri` 会补充一条仅用于注册的 `redirect_uris`；它不会启动回调监听，也不改变设备码流程。省略该参数时，设备码注册请求不带 `redirect_uris`。
+使用 `--flow device_code` 且未提供 `--client-id` 时，`oauth login` 会动态注册客户端。对于拒绝不带该字段的注册请求的服务商，`--registration-redirect-uri` 会补充一条仅用于注册的 `redirect_uris`；当提供了有效的 `--registration-redirect-uri` 且发现到的 `response_types_supported` 明确包含 `"code"` 时，动态注册会发送 `response_types: ["code"]`（其余情况保持 `[]`），并保留公开客户端与 `device_code` + `refresh_token` grant，不会启动回调监听，也不会转为授权码流程。省略该参数时，设备码注册请求不带 `redirect_uris` 且保持 `response_types: []`。
 
 ### 连接器配置
 

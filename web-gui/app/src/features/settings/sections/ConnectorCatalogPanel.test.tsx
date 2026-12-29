@@ -666,6 +666,155 @@ describe("ConnectorCatalogPanel", () => {
     });
   });
 
+  it("auto-applies scoped Weibo-like defaults without manual OAuth inputs or client_id/endpoint fields", async () => {
+    const startBodies: Record<string, unknown>[] = [];
+    const panel = await mountPanel({
+      packages: [
+        packageDto({
+          id: "weibo",
+          name: "Weibo",
+          protocol: "mcp",
+          transport: "streamable_http",
+          auth_type: "oauth",
+          base_url: "https://cli.weibo.example/mcp",
+        }),
+      ],
+      credentialStore: { profiles: [] },
+      onOAuthDeviceCapabilities: () => ({
+        body: {
+          supported: true,
+          issuer: "https://cli.weibo.example",
+          scopes_supported: ["mcp"],
+          default_scopes: ["mcp"],
+          default_registration_redirect_uri: "http://127.0.0.1:8765/callback",
+        },
+      }),
+      onOAuthDeviceStart: (_url, body) => {
+        startBodies.push(body);
+        return {
+          body: {
+            ok: true,
+            login_id: "job_weibo_auto",
+            profile: body.profile,
+            verification_uri: "https://open.weibo.example/verify",
+            user_code: "WB-AUTO",
+            interval: 0.1,
+            expires_at: "2027-12-28T12:00:00Z",
+            job: {
+              id: "job_weibo_auto",
+              kind: "connector_package.oauth.device_login",
+              status: "running",
+              phase: "waiting_for_user",
+            },
+          },
+        };
+      },
+      onGetJob: () => ({
+        body: {
+          ok: true,
+          job: {
+            id: "job_weibo_auto",
+            status: "completed",
+            phase: "completed",
+            result: { profile: "weibo-oauth", kind: "oauth", configured: true },
+          },
+        },
+      }),
+    });
+
+    await panel.openInstalledTab();
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    // GUI never adds client_id, client_secret, or arbitrary device endpoint inputs.
+    expect(dialog.textContent?.toLowerCase()).not.toContain("client_id");
+    expect(dialog.textContent?.toLowerCase()).not.toContain("client secret");
+    expect(dialog.textContent?.toLowerCase()).not.toContain("device authorization endpoint");
+
+    // Click login directly without opening Advanced or filling OAuth inputs.
+    await panel.click("Sign in with Device Code", dialog);
+    expect(startBodies).toEqual([
+      {
+        profile: "weibo-oauth",
+        scopes: ["mcp"],
+        registration_redirect_uri: "http://127.0.0.1:8765/callback",
+      },
+    ]);
+
+    for (let tick = 0; tick < 10 && !dialog.textContent?.includes("Authorized and saved OAuth profile"); tick += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+      });
+    }
+    expect(dialog.textContent).toContain("Authorized and saved OAuth profile weibo-oauth");
+  });
+
+  it("keeps scopes and registration redirect URI empty for packages without scoped defaults", async () => {
+    const startBodies: Record<string, unknown>[] = [];
+    const panel = await mountPanel({
+      packages: [
+        packageDto({
+          id: "generic-oauth",
+          name: "Generic OAuth MCP",
+          protocol: "mcp",
+          transport: "streamable_http",
+          auth_type: "oauth",
+          base_url: "https://mcp.generic.example/mcp",
+        }),
+      ],
+      credentialStore: { profiles: [] },
+      onOAuthDeviceCapabilities: () => ({
+        body: {
+          supported: true,
+          issuer: "https://auth.generic.example",
+          scopes_supported: ["mcp", "admin"],
+        },
+      }),
+      onOAuthDeviceStart: (_url, body) => {
+        startBodies.push(body);
+        return {
+          body: {
+            ok: true,
+            login_id: "job_generic_1",
+            profile: body.profile,
+            verification_uri: "https://auth.generic.example/verify",
+            user_code: "GEN-1",
+            interval: 0.1,
+            expires_at: "2027-12-28T12:00:00Z",
+            job: {
+              id: "job_generic_1",
+              kind: "connector_package.oauth.device_login",
+              status: "running",
+              phase: "waiting_for_user",
+            },
+          },
+        };
+      },
+      onGetJob: () => ({
+        body: {
+          ok: true,
+          job: {
+            id: "job_generic_1",
+            status: "completed",
+            phase: "completed",
+            result: { profile: "generic-oauth-oauth", kind: "oauth", configured: true },
+          },
+        },
+      }),
+    });
+
+    await panel.openInstalledTab();
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    await panel.click("Sign in with Device Code", dialog);
+    expect(startBodies).toEqual([
+      {
+        profile: "generic-oauth-oauth",
+        scopes: [],
+        registration_redirect_uri: null,
+      },
+    ]);
+  });
+
   it("allows retrying after cancel, denial, and expiration without leaving invalid profile bindings", async () => {
     let attempt = 0;
     const panel = await mountPanel({

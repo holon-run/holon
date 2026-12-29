@@ -1249,6 +1249,105 @@ class MultiProtocolCatalogValidationTests(unittest.TestCase):
                 write(registry_path, json.dumps(bad) + "\n")
                 self.assert_rejected(catalog, "categories|slug|1 to 3|string")
 
+    def test_remote_mcp_oauth_device_code_validation_and_guardrails(self) -> None:
+        catalog = self.make_five_protocol_catalog()
+        remote_manifest = catalog / "demo-remote-mcp/1.0.0/connector.yaml"
+
+        valid_manifest = """formatVersion: 1
+id: demo-remote-mcp
+version: 1.0.0
+name: Demo Remote MCP
+summary: Remote MCP with optional OAuth Device Code fallback.
+description: README.md
+protocol: mcp
+transport: streamable_http
+baseUrl: https://cli.weibo.example/mcp
+auth:
+  type: oauth
+  deviceCode:
+    issuer: https://cli.weibo.example
+    deviceAuthorizationEndpoint: https://open.weibo.example/cli/api/oauth/device/code
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-streamable-http
+"""
+        write(remote_manifest, valid_manifest)
+        VALIDATOR["validate_catalog"](catalog)
+
+        # Reject auth.deviceCode on bearer/none, extra fields, missing fields, and non-public/unsafe URLs.
+        invalid_auth_blocks = [
+            (
+                "auth:\n  type: bearer\n  deviceCode:\n    issuer: https://cli.weibo.example\n    deviceAuthorizationEndpoint: https://open.weibo.example/device\n",
+                "unexpected auth field",
+            ),
+            (
+                "auth:\n  type: oauth\n  deviceCode:\n    issuer: https://cli.weibo.example\n",
+                "issuer and deviceAuthorizationEndpoint",
+            ),
+            (
+                "auth:\n  type: oauth\n  deviceCode:\n    issuer: https://cli.weibo.example\n    deviceAuthorizationEndpoint: https://open.weibo.example/device\n    extra: nope\n",
+                "issuer and deviceAuthorizationEndpoint",
+            ),
+            (
+                "auth:\n  type: oauth\n  deviceCode:\n    issuer: http://cli.weibo.example\n    deviceAuthorizationEndpoint: https://open.weibo.example/device\n",
+                "public https:// URL",
+            ),
+            (
+                "auth:\n  type: oauth\n  deviceCode:\n    issuer: https://cli.weibo.example\n    deviceAuthorizationEndpoint: http://open.weibo.example/device\n",
+                "public https:// URL",
+            ),
+            (
+                "auth:\n  type: oauth\n  deviceCode:\n    issuer: https://cli.weibo.example\n    deviceAuthorizationEndpoint: https://user:pass@open.weibo.example/device\n",
+                "public https:// URL",
+            ),
+            (
+                "auth:\n  type: oauth\n  deviceCode:\n    issuer: https://cli.weibo.example\n    deviceAuthorizationEndpoint: https://open.weibo.example/device?foo=bar\n",
+                "public https:// URL",
+            ),
+            (
+                "auth:\n  type: oauth\n  deviceCode:\n    issuer: https://cli.weibo.example\n    deviceAuthorizationEndpoint: https://open.weibo.example/device#frag\n",
+                "public https:// URL",
+            ),
+            (
+                "auth:\n  type: oauth\n  deviceCode:\n    issuer: https://cli.weibo.example\n    deviceAuthorizationEndpoint: https://localhost/device\n",
+                "public HTTPS domain",
+            ),
+            (
+                "auth:\n  type: oauth\n  deviceCode:\n    issuer: https://cli.weibo.example\n    deviceAuthorizationEndpoint: https://127.0.0.1/device\n",
+                "non-public IP",
+            ),
+            (
+                "auth:\n  type: oauth\n  deviceCode:\n    issuer: https://cli.weibo.example\n    deviceAuthorizationEndpoint: https://10.0.0.1/device\n",
+                "non-public IP",
+            ),
+            (
+                "auth:\n  type: oauth\n  deviceCode:\n    issuer: https://cli.weibo.example\n    deviceAuthorizationEndpoint: https://169.254.169.254/latest\n",
+                "non-public IP",
+            ),
+        ]
+        prefix = valid_manifest.split("auth:\n", 1)[0]
+        suffix = "permissions:\n" + valid_manifest.split("permissions:\n", 1)[1]
+        for auth_block, pattern in invalid_auth_blocks:
+            with self.subTest(auth_block=auth_block):
+                write(remote_manifest, prefix + auth_block + suffix)
+                self.assert_rejected(catalog, pattern)
+
+        # Restore valid remote MCP manifest and confirm GraphQL / JSON-RPC reject auth.deviceCode.
+        write(remote_manifest, valid_manifest)
+        graphql_manifest = catalog / "demo-graphql/1.0.0/connector.yaml"
+        original_graphql = graphql_manifest.read_text(encoding="utf-8")
+        write(
+            graphql_manifest,
+            original_graphql.replace(
+                "auth:\n  type: bearer",
+                "auth:\n  type: oauth\n  deviceCode:\n    issuer: https://gql.example\n    deviceAuthorizationEndpoint: https://auth.gql.example/device",
+            ),
+        )
+        self.assert_rejected(catalog, "only allowed for remote MCP oauth packages")
+
 
 if __name__ == "__main__":
     unittest.main()
