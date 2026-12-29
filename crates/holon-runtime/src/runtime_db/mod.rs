@@ -328,6 +328,16 @@ pub struct RuntimeDb {
     /// prepared-input storage failure so unprepared reads report root cause.
     input_preparation_failures:
         std::sync::Arc<input_evidence_snapshot::InputPreparationFailureTracker>,
+    #[cfg(test)]
+    preview_before_return_checkpoint: std::sync::Arc<PreviewBeforeReturnCheckpoint>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct PreviewBeforeReturnCheckpoint {
+    pub(crate) armed: std::sync::atomic::AtomicBool,
+    pub(crate) reached: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
 }
 
 pub use holon_storage::{
@@ -538,6 +548,8 @@ impl RuntimeDb {
             evidence_cache: std::sync::Arc::default(),
             provider_backoffs: std::sync::Arc::default(),
             input_preparation_failures: std::sync::Arc::default(),
+            #[cfg(test)]
+            preview_before_return_checkpoint: std::sync::Arc::default(),
         })
     }
 
@@ -590,6 +602,8 @@ impl RuntimeDb {
             evidence_cache: std::sync::Arc::default(),
             provider_backoffs: std::sync::Arc::default(),
             input_preparation_failures: std::sync::Arc::default(),
+            #[cfg(test)]
+            preview_before_return_checkpoint: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         let current_version: i64 = db.connection()?.query_row(
@@ -645,6 +659,8 @@ impl RuntimeDb {
             evidence_cache: std::sync::Arc::default(),
             provider_backoffs: std::sync::Arc::default(),
             input_preparation_failures: std::sync::Arc::default(),
+            #[cfg(test)]
+            preview_before_return_checkpoint: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         let current_version = db.current_schema_version()?;
@@ -712,6 +728,8 @@ impl RuntimeDb {
             evidence_cache: std::sync::Arc::default(),
             provider_backoffs: std::sync::Arc::default(),
             input_preparation_failures: std::sync::Arc::default(),
+            #[cfg(test)]
+            preview_before_return_checkpoint: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         db.writer.activate_sidecar_protection()?;
@@ -780,6 +798,8 @@ impl RuntimeDb {
             evidence_cache: std::sync::Arc::default(),
             provider_backoffs: std::sync::Arc::default(),
             input_preparation_failures: std::sync::Arc::default(),
+            #[cfg(test)]
+            preview_before_return_checkpoint: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         db.writer.activate_sidecar_protection()?;
@@ -1017,6 +1037,29 @@ impl RuntimeDb {
             detail,
             self.last_input_preparation_failure(scope),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_before_return_checkpoint_for_tests(
+        &self,
+    ) -> &std::sync::Arc<PreviewBeforeReturnCheckpoint> {
+        &self.preview_before_return_checkpoint
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn await_preview_before_return_checkpoint_for_tests(&self) {
+        use std::sync::atomic::Ordering;
+        if self
+            .preview_before_return_checkpoint
+            .armed
+            .swap(false, Ordering::SeqCst)
+        {
+            self.preview_before_return_checkpoint.reached.notify_one();
+            self.preview_before_return_checkpoint
+                .release
+                .notified()
+                .await;
+        }
     }
 
     #[cfg(test)]

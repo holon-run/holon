@@ -141,6 +141,7 @@ async fn ready_preview_bypasses_owner_and_storage_without_a_default_trigger() ->
     let writes = writer.write_channel_admissions_for_tests()?;
     let ordinary = db.reader_pool_stats_for_tests().checkout_attempts;
     let preparation = db.preparation_pool_stats_for_tests().checkout_attempts;
+    let cache_misses = db.evidence_cache().stats().misses;
     let denied = crate::diagnostics::io_probe::DenyResourceReaders::new();
     let captured = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -153,10 +154,16 @@ async fn ready_preview_bypasses_owner_and_storage_without_a_default_trigger() ->
     assert_eq!(denied.attempts(), 0);
     drop(denied);
     assert_eq!(db.reader_pool_stats_for_tests().checkout_attempts, ordinary);
+    // `#6049` Stage 3: Ready Preview still bypasses `MutationOwner::reserve()`,
+    // writer admissions, filesystem resource reads, and `ordinary` readers, while
+    // performing two short `DEFERRED` checkouts on `preparation_readers` (one
+    // warm cached context cut + one post-render deletion-fence verification)
+    // with zero `VersionedEvidenceCache` body misses.
     assert_eq!(
         db.preparation_pool_stats_for_tests().checkout_attempts,
-        preparation
+        preparation + 2
     );
+    assert_eq!(db.evidence_cache().stats().misses, cache_misses);
     assert_eq!(writer.write_channel_admissions_for_tests()?, writes);
     assert_eq!(owner.capture_ready_snapshot()?.unwrap().token, root.token);
     assert_eq!(captured.identity, original.identity);
@@ -472,9 +479,24 @@ async fn covered_preview_uses_the_publication_without_scope_tables() -> Result<(
         )?;
         Ok(())
     })?;
-    let captured = captured???;
-    assert_eq!(captured.identity.agent_id, original.identity.agent_id);
-    assert!(captured
+    // `#6049` Stage 3: Preview validates `agent_states`, `work_domain_current`,
+    // and `task_domain_current` inside its short `DEFERRED` cut and must fail
+    // closed when those scope/domain tables are unavailable, without mutating
+    // the held `MutationOwner` publication.
+    let error = captured??.expect_err("Preview must fail closed without scope/domain tables");
+    assert!(
+        error.to_string().contains("no such table"),
+        "expected missing scope/domain table failure, got: {error:#}"
+    );
+    assert_eq!(owner.capture()?.unwrap().token, token);
+    let recovered = runtime
+        .preview_prompt(
+            "inspect the publication".into(),
+            AuthorityClass::OperatorInstruction,
+        )
+        .await?;
+    assert_eq!(recovered.identity.agent_id, original.identity.agent_id);
+    assert!(recovered
         .rendered_context_attachment
         .contains("inspect the publication"));
     assert_eq!(owner.capture()?.unwrap().token, token);
