@@ -406,7 +406,8 @@ pub async fn public_https_client_for_url(url: &Url) -> Result<Client> {
     let port = validated.port_or_known_default().unwrap_or(443);
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none());
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
     match validated.host() {
         Some(url::Host::Ipv4(ip)) => {
             if !is_public_ipv4(ip) {
@@ -1009,3 +1010,6 @@ pub fn build_token_state(
             .map(|seconds| Utc::now().timestamp().saturating_add(seconds)),
     })
 }
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod tests;
