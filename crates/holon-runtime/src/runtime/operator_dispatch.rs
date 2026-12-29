@@ -353,25 +353,32 @@ impl RuntimeHandle {
                 false
             };
             if let Some(recovery) = model_selection.recovery.as_ref() {
-                let mut mutation = self.begin_mutation().await?;
-                let roots = crate::runtime::provider_recovery::continuity_sources(message)?
-                    .map(|(turn, source, _)| {
-                        std::collections::BTreeSet::from([
-                            super::resident_input_evidence::InputEvidenceKey::new(
-                                super::resident_input_evidence::InputEvidenceFamily::Turn,
-                                turn,
-                            ),
-                            super::resident_input_evidence::InputEvidenceKey::new(
-                                super::resident_input_evidence::InputEvidenceFamily::Message,
-                                source,
-                            ),
-                        ])
-                    })
-                    .unwrap_or_default();
-                mutation
-                    .prepare_owner_inputs(roots, Default::default())
-                    .await?;
-                let captured = mutation.capture_input_evidence()?;
+                let mutation = self.begin_mutation().await?;
+                let (mut roots, _, _) = mutation.context_input_evidence_policy()?;
+                roots.insert(super::resident_input_evidence::InputEvidenceKey::new(
+                    super::resident_input_evidence::InputEvidenceFamily::Message,
+                    &message.id,
+                ));
+                if let Some((turn, source, _)) =
+                    crate::runtime::provider_recovery::continuity_sources(message)?
+                {
+                    roots.insert(super::resident_input_evidence::InputEvidenceKey::new(
+                        super::resident_input_evidence::InputEvidenceFamily::Turn,
+                        turn,
+                    ));
+                    roots.insert(super::resident_input_evidence::InputEvidenceKey::new(
+                        super::resident_input_evidence::InputEvidenceFamily::Message,
+                        source,
+                    ));
+                }
+                let captured = mutation.capture_scoped_input_roots_read(
+                    "operator_dispatch.recovery_turn_started",
+                    roots,
+                    Default::default(),
+                    true,
+                    None,
+                    None,
+                )?;
                 let protocol = captured.protocol_state()?;
                 let source = crate::runtime::provider_recovery::resolve_from_captured(
                     &captured, message, &protocol,

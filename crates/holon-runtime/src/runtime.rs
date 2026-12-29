@@ -7214,15 +7214,32 @@ impl RuntimeHandle {
         let mut mutation = self.begin_mutation().await?;
         // The original pause already published its source. Readback may repair
         // an unapplied projection, so it must not prepare from that candidate.
-        let inputs = mutation.capture_input_evidence()?;
-        let source = provider_recovery::captured_message(&inputs, message_id)?
-            .context("parked provider source message missing")?;
-        let durable = self
-            .inner
-            .runtime_db
-            .agent_states()
-            .latest_for_incarnation(&source.agent_id, self.inner.identity_incarnation)?
-            .context("parked provider agent state missing")?;
+        let scope = mutation.input_evidence_scope();
+        let (source, durable) = self.inner.runtime_db.read_for_preparation_labelled(
+            "provider_pause.restore_parked_source",
+            |tx| {
+                let read =
+                    crate::runtime_db::context_inputs::ContextDurableRead::new(tx, &scope.agent_id)
+                        .scope_read()?;
+                let reader =
+                    crate::runtime_db::cached_scoped_evidence_reader::CachedScopedEvidenceReader::new(
+                        tx,
+                        scope.clone(),
+                        &read,
+                        versioned_domain::ScopeLiveness::ActiveOnly,
+                        read.facts().control_revision,
+                    )?;
+                let source = reader
+                    .message_by_id(message_id)?
+                    .context("parked provider source message missing")?;
+                let durable = read
+                    .into_facts(tx, &scope)?
+                    .state
+                    .map(Arc::unwrap_or_clone)
+                    .context("parked provider agent state missing")?;
+                Ok((source, durable))
+            },
+        )?;
         if mutation
             .queue
             .select(|queued| queued.id == source.id)

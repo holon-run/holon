@@ -1822,6 +1822,128 @@ pub(crate) fn prepare_narrow_scheduler_inputs_tx(
     resident.capture_for_request(&capture_request)
 }
 
+/// Acquires one bounded root-scoped `CapturedInputEvidence` cut inside an active
+/// `DEFERRED` transaction backed by `VersionedEvidenceCache` (`#6049`, Stage 5)
+/// without mutating or overwriting `AgentSnapshot.input_evidence`.
+pub(crate) fn prepare_scoped_input_roots_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    request: &InputEvidenceLoadRequest,
+    liveness: crate::runtime::versioned_domain::ScopeLiveness,
+    read: &ContextScopeRead<'_>,
+    include_live_execution_roots: bool,
+    budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+) -> Result<crate::runtime::resident_input_evidence::CapturedInputEvidence> {
+    read.validate(tx, scope)?;
+    ensure!(
+        request.query.is_none()
+            && request.windows.is_empty()
+            && request.selected_completion_brief_ids.is_empty(),
+        "scoped input root read cannot request incremental query, windows, or completion brief closure"
+    );
+    ensure!(
+        read.facts().identity.as_ref().is_some_and(|identity| {
+            identity.agent_id == scope.agent_id
+                && identity.incarnation == scope.identity_incarnation
+                && liveness.accepts(identity.status)
+        }),
+        "scoped input root read scope retired"
+    );
+    let source = if liveness.allows_deleting_recovery() {
+        prepare_attribution::Source::ValidatedRecovery
+    } else {
+        prepare_attribution::Source::Generic
+    };
+    let resident = prepare_input_records_tx(
+        tx,
+        scope,
+        request.borrowed(),
+        Some(read),
+        include_live_execution_roots,
+        source,
+    )?
+    .with_budget(budget.clone())?;
+    let mut capture_request = request.clone();
+    if include_live_execution_roots {
+        capture_request.extend_admitted_roots(|| resident.scheduler_execution_roots())?;
+    }
+    resident.capture_for_request(&capture_request)
+}
+
+/// Reads the current durable `input_evidence_birth` cursor for `scope` inside an
+/// active `DEFERRED` transaction (`#6049`, Stage 5).
+pub(crate) fn read_scoped_birth_cursor_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    read: &ContextScopeRead<'_>,
+) -> Result<u64> {
+    read.validate(tx, scope)?;
+    ensure!(
+        read.facts().identity.as_ref().is_some_and(|identity| {
+            identity.agent_id == scope.agent_id
+                && identity.incarnation == scope.identity_incarnation
+                && identity.status == AgentRegistryStatus::Active
+        }),
+        "birth cursor read scope retired"
+    );
+    ensure!(
+        native_birth::installed(tx)?,
+        crate::runtime::resident_input_evidence::InputQueryError::NeedsPreparation
+    );
+    Ok(native_birth::cursor_tx(tx, scope)?.unwrap_or(0))
+}
+
+/// Acquires one incremental `birth_after` `CapturedBirthInputs` cut inside an
+/// active `DEFERRED` transaction over `BIRTH_ROWS` + `VersionedEvidenceCache`
+/// (`#6049`, Stage 5) without mutating or reading `AgentSnapshot.input_evidence`.
+pub(crate) fn prepare_captured_birth_inputs_tx(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    selection: &crate::runtime::resident_input_evidence::InputQuerySelection,
+    read: &ContextScopeRead<'_>,
+    budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+) -> Result<crate::runtime::resident_input_evidence::CapturedBirthInputs> {
+    read.validate(tx, scope)?;
+    ensure!(
+        read.facts().identity.as_ref().is_some_and(|identity| {
+            identity.agent_id == scope.agent_id
+                && identity.incarnation == scope.identity_incarnation
+                && identity.status == AgentRegistryStatus::Active
+        }),
+        "birth input read scope retired"
+    );
+    let limits = budget.limits();
+    let byte_limit = usize::try_from(
+        limits
+            .history_per_agent_bytes
+            .checked_add(limits.pending_per_agent_bytes)
+            .context("birth input read combined byte limit overflow")?,
+    )?;
+    let record_limit = usize::try_from(limits.record_limit)?;
+    let request = InputEvidenceLoadRequest {
+        query: Some(crate::runtime::resident_input_evidence::InputQueryRead {
+            selection: selection.clone(),
+            ledger: budget.clone(),
+        }),
+        windows: Vec::new(),
+        mandatory_roots: BTreeSet::new(),
+        interrupted_sources: BTreeSet::new(),
+        selected_completion_brief_ids: BTreeSet::new(),
+        record_limit,
+        byte_limit,
+    };
+    let resident = prepare_input_records_tx(
+        tx,
+        scope,
+        request.borrowed(),
+        Some(read),
+        false,
+        prepare_attribution::Source::Generic,
+    )?
+    .with_budget(budget.clone())?;
+    resident.capture_birth_inputs(selection, budget)
+}
+
 #[derive(Debug)]
 struct ObservedInputQualification {
     fingerprint: Fingerprint,

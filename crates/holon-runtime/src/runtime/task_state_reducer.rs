@@ -136,35 +136,18 @@ impl RuntimeHandle {
         use super::resident_input_evidence::{
             InputEvidenceFamily, InputEvidenceKey, PreparedInputEvidence,
         };
-        let mut mutation = self.begin_mutation().await?;
-        let (mut roots, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
+        let mutation = self.begin_mutation().await?;
+        let (mut roots, _, _) = mutation.context_input_evidence_policy()?;
         let key = InputEvidenceKey::new(InputEvidenceFamily::Attempt, activation_id);
         roots.insert(key.clone());
-        let request = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
-            query: None,
-            windows: Vec::new(),
-            mandatory_roots: roots,
-            interrupted_sources: Default::default(),
-            selected_completion_brief_ids: Default::default(),
-            record_limit,
-            byte_limit,
-        };
-        let episode_limit = self
-            .inner
-            .config_snapshot
-            .load_full()
-            .base_context_config
-            .recent_episode_candidates;
-        mutation
-            .prepare_owner_input_request(&request, episode_limit)
-            .await?;
-        let inputs = {
-            let root = mutation.capture_published_root()?;
-            root.input_evidence
-                .as_ref()
-                .context("task result admission Input domain missing")?
-                .capture_for_request(&request)?
-        };
+        let inputs = mutation.capture_scoped_input_roots_read(
+            "task_result.admit_projection",
+            roots,
+            Default::default(),
+            false,
+            None,
+            None,
+        )?;
         drop(mutation);
         let projection = match inputs.lookup(&key)?.map(|row| &row.record) {
             Some(PreparedInputEvidence::Attempt(attempt))
@@ -208,40 +191,22 @@ impl RuntimeHandle {
             .required_trigger_message_ids
             .insert(message.id.clone());
         mutation.prepare_owner_work_request(&work_request).await?;
-        let (mut roots, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
+        let work = mutation
+            .capture_owner_work_prepared_once(&work_request)
+            .await?;
+        let (mut roots, _, _) = mutation.context_input_evidence_policy()?;
         roots.insert(InputEvidenceKey::new(
             InputEvidenceFamily::Attempt,
             activation_id,
         ));
-        let request = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
-            query: None,
-            windows: Vec::new(),
-            mandatory_roots: roots,
-            interrupted_sources: Default::default(),
-            selected_completion_brief_ids: Default::default(),
-            record_limit,
-            byte_limit,
-        };
-        let episode_limit = self
-            .inner
-            .config_snapshot
-            .load_full()
-            .base_context_config
-            .recent_episode_candidates;
-        mutation
-            .prepare_owner_input_request(&request, episode_limit)
-            .await?;
-        let root = mutation.capture_published_root()?;
-        let work = root
-            .work
-            .as_ref()
-            .context("exact task wait Work domain was not prepared")?
-            .capture(&work_request)?;
-        let inputs = root
-            .input_evidence
-            .as_ref()
-            .context("exact task wait Input domain was not prepared")?
-            .capture_for_request(&request)?;
+        let inputs = mutation.capture_scoped_input_roots_read(
+            "task_result.exact_task_wait",
+            roots,
+            Default::default(),
+            true,
+            Some(work.revision),
+            None,
+        )?;
         let key = InputEvidenceKey::new(InputEvidenceFamily::Attempt, activation_id);
         let Some(PreparedInputEvidence::Attempt(attempt)) =
             inputs.lookup(&key)?.map(|row| &row.record)

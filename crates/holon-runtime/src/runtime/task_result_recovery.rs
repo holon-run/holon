@@ -361,7 +361,7 @@ impl RuntimeHandle {
         use super::resident_input_evidence::{
             InputEvidenceFamily, InputEvidenceKey, ObservedWorkExecution,
         };
-        let (mut roots, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
+        let (mut roots, _, _) = mutation.context_input_evidence_policy()?;
         roots.insert(InputEvidenceKey::new(
             InputEvidenceFamily::Message,
             source_id,
@@ -372,60 +372,49 @@ impl RuntimeHandle {
                 owner_id,
             ));
         }
-        let input_request = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
-            query: None,
-            windows: Vec::new(),
-            mandatory_roots: roots,
-            interrupted_sources: Default::default(),
-            selected_completion_brief_ids: Default::default(),
-            record_limit,
-            byte_limit,
-        };
-        let episode_limit = self
-            .inner
-            .config_snapshot
-            .load_full()
-            .base_context_config
-            .recent_episode_candidates;
-        mutation
-            .prepare_owner_input_request(&input_request, episode_limit)
-            .await?;
-        let (tasks, work, inputs) = {
+        let (tasks, work) = {
+            // A concurrent committed write can drop the Work resident between
+            // the named preparation and this read (#5044); re-run the same
+            // named preparation once instead of failing the parent settlement.
+            let work = match mutation
+                .capture_published_root()?
+                .work
+                .as_ref()
+                .ok_or_else(|| {
+                    anyhow::Error::new(super::resident_work::WorkReadError::IncompleteLive)
+                })
+                .and_then(|work| work.capture(&work_request))
+            {
+                Ok(work) => work,
+                Err(error) if super::state_mutation::work_read_incomplete(&error) => {
+                    mutation.reload_owner_work_request(&work_request).await?;
+                    mutation
+                        .capture_published_root()?
+                        .work
+                        .as_ref()
+                        .ok_or_else(|| {
+                            anyhow::Error::new(super::resident_work::WorkReadError::IncompleteLive)
+                        })?
+                        .capture(&work_request)?
+                }
+                Err(error) => return Err(error),
+            };
             let root = mutation.capture_published_root()?;
             let tasks = root
                 .tasks
                 .as_ref()
                 .context("exact recovery Task domain missing")?
                 .capture(&task_request)?;
-            let inputs = root
-                .input_evidence
-                .as_ref()
-                .context("exact recovery Input domain missing")?
-                .capture_for_request(&input_request)?;
-            // A concurrent committed write can drop the Work resident between
-            // the named preparation and this read (#5044); re-run the same
-            // named preparation once instead of failing the parent settlement.
-            let work = match match root.work.as_ref() {
-                Some(work) => work.capture(&work_request),
-                None => Err(super::resident_work::WorkReadError::IncompleteLive.into()),
-            } {
-                Ok(work) => work,
-                Err(error) if super::state_mutation::work_read_incomplete(&error) => {
-                    mutation.reload_owner_work_request(&work_request).await?;
-                    let root = mutation.capture_published_root()?;
-                    match root.work.as_ref() {
-                        Some(work) => work.capture(&work_request)?,
-                        None => {
-                            return Err(anyhow::Error::new(
-                                super::resident_work::WorkReadError::IncompleteLive,
-                            ))
-                        }
-                    }
-                }
-                Err(error) => return Err(error),
-            };
-            (tasks, work, inputs)
+            (tasks, work)
         };
+        let inputs = mutation.capture_scoped_input_roots_read(
+            "task_result_recovery.exact_wait",
+            roots,
+            Default::default(),
+            true,
+            Some(work.revision),
+            Some(tasks.revision),
+        )?;
         if work.wait_condition(&predecessor.id)? != Some(predecessor)
             || !matches!(
                 &tasks.result_dependency(&record.result_identity)?.relation,

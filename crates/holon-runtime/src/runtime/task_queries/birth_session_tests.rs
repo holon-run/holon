@@ -42,9 +42,7 @@ async fn run_once_birth_sessions_and_status_are_pure_after_task_identity_state_t
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch(
             "ALTER TABLE tasks RENAME TO tasks_run_once_forbidden;
-                ALTER TABLE task_result_settlements RENAME TO results_run_once_forbidden;
-                ALTER TABLE agent_states RENAME TO states_run_once_forbidden;
-                ALTER TABLE agent_identities RENAME TO identities_run_once_forbidden;",
+                ALTER TABLE task_result_settlements RENAME TO results_run_once_forbidden;",
         )?;
         Ok(())
     })?;

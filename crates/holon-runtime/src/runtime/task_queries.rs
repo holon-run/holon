@@ -401,37 +401,26 @@ impl super::RuntimeHandle {
             .capture_ready_snapshot()?
             .context("Task birth session root is unpublished")?;
         if root
-            .input_evidence
+            .current
             .as_ref()
-            .is_some_and(|inputs| inputs.query_coverage().is_ok())
-            && root
-                .current
-                .as_ref()
-                .is_some_and(|current| current.query.is_some())
+            .is_some_and(|current| current.query.is_some())
         {
             return self.register_birth_session(&root);
         }
         drop(reservation);
-        // Only a missing frontier needs an explicit preparation actor. Once
-        // prepared, session registration remains a pure held-owner operation.
+        // Only a missing Current frontier needs an explicit preparation actor.
+        // Once prepared, session registration remains a pure held-owner
+        // operation without overwriting `AgentSnapshot.input_evidence` (#6049).
         let mut mutation = self.begin_mutation().await?;
-        let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
-        // Establish only a birth frontier under this same held owner. A
-        // cursor is metadata, not permission to read historical Input bodies.
-        let request = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
-            query: Some(super::resident_input_evidence::InputQueryRead {
-                selection: Default::default(),
-                ledger: self.inner.input_evidence_budget.clone(),
-            }),
-            windows: Vec::new(),
-            mandatory_roots: Default::default(),
-            interrupted_sources: Default::default(),
-            selected_completion_brief_ids: Default::default(),
-            record_limit,
-            byte_limit,
-        };
-        mutation.prepare_owner_input_request(&request, 0).await?;
-        mutation.prepare_current_query(None).await?;
+        if mutation
+            .capture_published_root()?
+            .current
+            .as_ref()
+            .and_then(|current| current.query.as_ref())
+            .is_none()
+        {
+            mutation.prepare_current_query(None).await?;
+        }
         let root = self
             .inner
             .mutation_owner
@@ -457,16 +446,49 @@ impl super::RuntimeHandle {
             .query
             .birth_cursor
             .ok_or(TaskReadError::IncompleteQuery)?;
-        let input_source = root
-            .input_evidence
-            .as_ref()
-            .context("Input birth session root is unpublished")?
-            .query_coverage()?;
+        let input_birth_cursor = self.runtime_db().read_for_preparation_labelled(
+            "task_birth_session.input_cursor",
+            |tx| {
+                let read = crate::runtime_db::context_inputs::ContextDurableRead::new(
+                    tx,
+                    &tasks.scope().agent_id,
+                )
+                .scope_read()?;
+                anyhow::ensure!(
+                    read.facts().state.as_deref() == Some(root.state.as_ref())
+                        && read.facts().control_revision.is_some(),
+                    "Task birth session canonical State changed during cursor read"
+                );
+                let _fenced_reader =
+                    crate::runtime_db::cached_scoped_evidence_reader::CachedScopedEvidenceReader::new(
+                        tx,
+                        tasks.scope().clone(),
+                        &read,
+                        super::versioned_domain::ScopeLiveness::ActiveOnly,
+                        read.facts().control_revision,
+                    )?
+                    .with_task_revision(tasks.scope(), tasks.coverage().revision)?;
+                crate::runtime_db::input_evidence_snapshot::read_scoped_birth_cursor_tx(
+                    tx,
+                    tasks.scope(),
+                    &read,
+                )
+            },
+        )?;
+        let post_root = self
+            .inner
+            .mutation_owner
+            .capture()?
+            .context("Task birth session root is unpublished")?;
+        anyhow::ensure!(
+            post_root.token == root.token,
+            "Task birth session publication token changed during cursor read"
+        );
         let input_lease = self.inner.input_queries.register(
             tasks.scope(),
             root.token.owner_epoch,
             &super::resident_input_evidence::InputQuerySelection {
-                birth_after: Some(input_source.birth_cursor),
+                birth_after: Some(input_birth_cursor),
                 ..Default::default()
             },
             &self.inner.input_evidence_budget,
@@ -533,12 +555,6 @@ impl super::RuntimeHandle {
             root.token.owner_epoch,
             &self.inner.input_evidence_budget,
         )?;
-        let source = root
-            .input_evidence
-            .as_ref()
-            .context("Input birth session root is unpublished")?
-            .query_coverage()?;
-        source.validate_selection(session.input_lease.selection())?;
         Ok(())
     }
 }
