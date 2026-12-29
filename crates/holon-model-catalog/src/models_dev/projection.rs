@@ -232,7 +232,10 @@ pub(super) fn project_model(model_ref: &ModelRef, model: &ModelsDevModel) -> Bui
     // Moonshot documents a 128K default separately from its 1M output ceiling.
     // Do not turn the upstream capability ceiling into the request budget.
     let default_max_output_tokens = match (model_ref.provider.as_str(), model_ref.model.as_str()) {
-        ("moonshot", "kimi-k3" | "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed") => Some(131_072),
+        (
+            "moonshot",
+            "kimi-k3" | "kimi-k3.1-pro" | "kimi-k3.1-pro-highspeed" | "kimi-k3.2-flash",
+        ) => Some(131_072),
         _ => max_output_tokens_upper_limit,
     };
 

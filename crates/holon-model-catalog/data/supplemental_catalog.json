@@ -1009,6 +1009,34 @@
       "source": "models_dev_supplement"
     },
     {
+      "model_ref": "moonshot/kimi-k3.2-flash",
+      "display_name": "Kimi K3.2 Flash",
+      "description": "Smaller, faster multimodal Kimi model with a 1M-token context window and always-on reasoning for everyday coding, research, and agentic tasks",
+      "context_window_tokens": 1048576,
+      "effective_context_window_percent": 95,
+      "auto_compact_token_limit": 996147,
+      "default_max_output_tokens": 131072,
+      "max_output_tokens_upper_limit": 1048576,
+      "default_verbosity": null,
+      "tool_output_truncation_estimated_tokens": 2500,
+      "capabilities": {
+        "agent_turn": true,
+        "parallel_tool_calls": false,
+        "image_input": true,
+        "image_generation": false,
+        "supports_reasoning": true,
+        "interactive_exec": false
+      },
+      "reasoning_effort_options": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "source": "models_dev_supplement"
+    },
+    {
       "model_ref": "openai-codex/gpt-5.6",
       "display_name": "GPT-5.6",
       "description": "Frontier GPT-5.6 model for complex professional work, coding, and agentic workflows",

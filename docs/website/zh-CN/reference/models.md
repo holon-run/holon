@@ -11,7 +11,7 @@ summary: Holon 内置支持的所有模型和提供商的完整参考。
 # Supported Models
 
 Holon includes built-in configuration for **40 provider accounts**
-across **54 endpoints** and **408 static models**.
+across **54 endpoints** and **409 static models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -288,6 +288,7 @@ and capabilities.
 | `moonshot` | `kimi-k3` | `moonshot/kimi-k3` | 1048576 | 131072 | ✅ | ✅ |
 | `moonshot` | `kimi-k3.1-pro` | `moonshot/kimi-k3.1-pro` | 1048576 | 131072 | ✅ | ✅ |
 | `moonshot` | `kimi-k3.1-pro-highspeed` | `moonshot/kimi-k3.1-pro-highspeed` | 1048576 | 131072 | ✅ | ✅ |
+| `moonshot` | `kimi-k3.2-flash` | `moonshot/kimi-k3.2-flash` | 1048576 | 131072 | ✅ | ✅ |
 | `nearai` | `Qwen/Qwen3-VL-30B-A3B-Instruct` | `nearai/Qwen/Qwen3-VL-30B-A3B-Instruct` | 16384 | 8192 | — | ✅ |
 | `nearai` | `Qwen/Qwen3.5-122B-A10B` | `nearai/Qwen/Qwen3.5-122B-A10B` | 262144 | 16384 | ✅ | ✅ |
 | `nearai` | `Qwen/Qwen3.6-35B-A3B-FP8` | `nearai/Qwen/Qwen3.6-35B-A3B-FP8` | 262144 | 8192 | ✅ | — |
