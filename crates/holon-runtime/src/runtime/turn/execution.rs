@@ -2723,9 +2723,40 @@ impl RuntimeHandle {
         {
             return Ok(false);
         }
+        let mut roots = guard.context_input_evidence_policy()?.0;
+        if let Some(turn_id) = guard.state.current_turn_id.as_deref() {
+            roots.insert(
+                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,
+                    turn_id,
+                ),
+            );
+        }
+        if let Some(binding) = guard.state.current_execution_binding.as_ref() {
+            roots.insert(
+                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+                    &binding.source_message_id,
+                ),
+            );
+            roots.insert(
+                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,
+                    &binding.turn_id,
+                ),
+            );
+            if let Some(attempt_id) = binding.activation_id.as_deref() {
+                roots.insert(
+                    crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                        crate::runtime::resident_input_evidence::InputEvidenceFamily::Attempt,
+                        attempt_id,
+                    ),
+                );
+            }
+        }
         let inputs = guard.capture_scoped_input_roots_read(
             "turn.cooling_interjection_inputs",
-            guard.context_input_evidence_policy()?.0,
+            roots,
             Default::default(),
             true,
             None,
@@ -2857,9 +2888,46 @@ impl RuntimeHandle {
                     };
                     let message = source.message.as_ref();
                     let expected_state = guard.state.clone();
+                    let mut roots = guard.context_input_evidence_policy()?.0;
+                    roots.insert(
+                        crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                            crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+                            &message.id,
+                        ),
+                    );
+                    if let Some(turn_id) = expected_state.current_turn_id.as_deref() {
+                        roots.insert(
+                            crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                                crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,
+                                turn_id,
+                            ),
+                        );
+                    }
+                    if let Some(binding) = expected_state.current_execution_binding.as_ref() {
+                        roots.insert(
+                            crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                                crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+                                &binding.source_message_id,
+                            ),
+                        );
+                        roots.insert(
+                            crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                                crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,
+                                &binding.turn_id,
+                            ),
+                        );
+                        if let Some(attempt_id) = binding.activation_id.as_deref() {
+                            roots.insert(
+                                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Attempt,
+                                    attempt_id,
+                                ),
+                            );
+                        }
+                    }
                     let inputs = guard.capture_scoped_input_roots_read(
                         "turn.operator_interjection_inputs",
-                        guard.context_input_evidence_policy()?.0,
+                        roots,
                         Default::default(),
                         true,
                         None,

@@ -326,17 +326,17 @@ async fn standalone_message_ack_and_prune_keep_task_revision_unchanged_and_rejec
     );
     drop(read);
 
-    // 2. RunOnce cross-view protection: while `queued` is still non-terminal in `tasks`,
-    //    capture_run_once_statuses normally succeeds in one consistent cut; if another
-    //    connection advances `input_evidence_birth` or prunes a born message without
-    //    advancing `task_domain_current.revision` or updating `PublishedRootSnapshot`,
-    //    `capture_run_once_statuses` refuses to stitch the mismatched views.
+    // 2. RunOnce cross-view & single-cut protection: while `queued` is still
+    //    non-terminal in `tasks`, `capture_run_once_statuses` succeeds in one
+    //    consistent `DEFERRED` cut (`#6080`); an unremoved row paired with an
+    //    out-of-band prune tombstone is rejected inside that cut, `validate_run_once_input_cut_tx`
+    //    rejects stitching `consistent_poll.inputs` across a prune, and a full
+    //    out-of-band delete+tombstone prune observes one coherent post-prune cut.
     let consistent_poll = runtime.capture_run_once_statuses(&session)?;
     assert_eq!(
         consistent_poll.task_output_status(&queued.id)?,
         TaskStatus::Completed
     );
-    drop(consistent_poll);
 
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
     runtime.runtime_db().transaction(|tx| {
@@ -348,12 +348,43 @@ async fn standalone_message_ack_and_prune_keep_task_revision_unchanged_and_rejec
         )?;
         Ok(())
     })?;
-    let stitch_err = runtime
-        .capture_run_once_statuses(&session)
-        .expect_err("pruned born message on another connection must not stitch with stale root");
+    let cross_cut_err = runtime
+        .runtime_db()
+        .read_for_preparation(|tx| {
+            crate::runtime_db::task_snapshot::validate_run_once_input_cut_tx(
+                tx,
+                &consistent_poll.tasks.scope,
+                &consistent_poll.inputs,
+            )
+        })
+        .expect_err("pruned born message on another connection must not stitch with prior cut");
     assert!(
-        format!("{stitch_err:#}").contains("RunOnce Input record changed or was pruned"),
-        "unexpected cross-view error: {stitch_err:#}"
+        format!("{cross_cut_err:#}").contains("RunOnce Input record changed or was pruned"),
+        "unexpected cross-view error: {cross_cut_err:#}"
+    );
+    drop(consistent_poll);
+
+    let resurrect_err = runtime
+        .capture_run_once_statuses(&session)
+        .expect_err("surviving canonical message alongside prune tombstone must fail closed");
+    assert!(
+        format!("{resurrect_err:#}")
+            .contains("pruned evidence reappeared without committed writer"),
+        "unexpected tombstone-consistency error: {resurrect_err:#}"
+    );
+
+    runtime.runtime_db().transaction(|tx| {
+        tx.execute(
+            "DELETE FROM messages WHERE message_id = ?1",
+            [&committed_msg.id],
+        )?;
+        Ok(())
+    })?;
+    let pruned_poll = runtime.capture_run_once_statuses(&session)?;
+    assert_eq!(pruned_poll.messages().count(), 0);
+    assert_eq!(
+        pruned_poll.task_output_status(&queued.id)?,
+        TaskStatus::Queued
     );
     Ok(())
 }

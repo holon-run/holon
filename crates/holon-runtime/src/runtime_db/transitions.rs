@@ -117,6 +117,8 @@ pub(crate) enum TransitionFaultPoint {
     #[cfg(test)]
     TerminalBeginBusy,
     #[cfg(test)]
+    TerminalInputEvidenceNotPrepared,
+    #[cfg(test)]
     TerminalWitnessBusy,
     #[cfg(any(test, feature = "http-test-support"))]
     BeforeCommitIndeterminate,

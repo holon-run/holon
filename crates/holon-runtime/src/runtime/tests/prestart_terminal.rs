@@ -614,8 +614,10 @@ async fn unprepared_resident_input_domain_before_turn_binding_preserves_retryabl
             .context("execution protocol missing")?;
         ensure!(execution_before.attempts[&attempt_id].turn_id.is_none());
 
-        // Simulate resident input domain being unprepared when message processing
-        // and terminal interruption settlement execute.
+        // Simulate terminal interruption settlement encountering `NotPreparedYet`
+        // across both the initial write and confirmed-uncommitted retry (#5913),
+        // even though Stage 4 (#6078) allows normal cold-resident settlements to
+        // resolve pending message bodies via `CachedScopedEvidenceReader`.
         let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
             agent_id: "default".into(),
             identity_incarnation: runtime.inner.identity_incarnation,
@@ -624,6 +626,15 @@ async fn unprepared_resident_input_domain_before_turn_binding_preserves_retryabl
             let mut mutation = runtime.begin_mutation().await?;
             mutation.unprepare_input_evidence_fixture().await?;
         }
+        runtime
+            .inner
+            .terminal_transition_faults
+            .lock()
+            .unwrap()
+            .extend([
+            crate::runtime_db::transitions::TransitionFaultPoint::TerminalInputEvidenceNotPrepared,
+            crate::runtime_db::transitions::TransitionFaultPoint::TerminalInputEvidenceNotPrepared,
+        ]);
 
         let processing_err = anyhow::Error::new(InputEvidenceSnapshotError::NotPreparedYet {
             scope: scope.clone(),
@@ -719,6 +730,9 @@ async fn unprepared_resident_input_domain_before_turn_binding_preserves_retryabl
             Ok(())
         })?;
 
+        runtime.inject_next_terminal_transition_fault(
+            crate::runtime_db::transitions::TransitionFaultPoint::TerminalInputEvidenceNotPrepared,
+        );
         let fence_refused_err = runtime
             .commit_queue_terminal_settlement_resilient(
                 interrupted_record.clone(),
@@ -739,8 +753,9 @@ async fn unprepared_resident_input_domain_before_turn_binding_preserves_retryabl
             "fence refusal after NotPreparedYet must keep retryable classification, got {fence_desc:?}"
         );
 
-        // Once the clean unbound attempt is restored and resident input domain is
-        // prepared again, interrupted terminal settlement completes cleanly.
+        // Once the clean unbound attempt is restored, Stage 4 (#6078) completes
+        // interrupted terminal settlement cleanly via `CachedScopedEvidenceReader`
+        // even while `AgentSnapshot.input_evidence` remains `None`!
         db.transaction(|tx| {
             tx.execute(
                 "UPDATE execution_protocol_attempts
@@ -750,18 +765,13 @@ async fn unprepared_resident_input_domain_before_turn_binding_preserves_retryabl
             )?;
             Ok(())
         })?;
-        {
-            use crate::runtime::resident_input_evidence::{
-                InputEvidenceFamily as Family, InputEvidenceKey as Key,
-            };
-            let mut mutation = runtime.begin_mutation().await?;
-            mutation
-                .prepare_owner_inputs(
-                    std::collections::BTreeSet::from([Key::new(Family::Message, &source.id)]),
-                    Default::default(),
-                )
-                .await?;
-        }
+        ensure!(runtime
+            .inner
+            .mutation_owner
+            .capture()?
+            .context("published root missing")?
+            .input_evidence
+            .is_none());
         let disposition = runtime
             .commit_queue_terminal_settlement_resilient(
                 interrupted_record,

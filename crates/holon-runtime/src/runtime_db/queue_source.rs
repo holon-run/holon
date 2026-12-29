@@ -474,12 +474,24 @@ impl RuntimeDb {
         message_id: &str,
         now: DateTime<Utc>,
     ) -> Result<PendingSourceRead> {
+        self.qualify_selected_pending_source_with_scheduling_status(scope, budget, message_id, now)
+            .map(|(read, _)| read)
+    }
+
+    pub(crate) fn qualify_selected_pending_source_with_scheduling_status(
+        &self,
+        scope: &InputEvidenceScope,
+        budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+        message_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(PendingSourceRead, bool)> {
         let initial = self.selected_pending_source(scope, message_id)?;
         let PendingSourceRead::Rejected(PendingSourceFailure::RequiredTimerProtocol, version) =
             &initial
         else {
-            return Ok(initial);
+            return Ok((initial, false));
         };
+        let mut scheduling_invalidated = false;
         // The writer repeats canonical source qualification before repairing a
         // legacy tick. Modern fires always require their atomically written Wake.
         let write = |tx: &Transaction<'_>| {
@@ -535,6 +547,7 @@ impl RuntimeDb {
                 "selected legacy Tick did not create its Wake"
             );
             proof.finish_tx(tx, &writes.wake_pairs)?;
+            scheduling_invalidated = true;
             Ok(())
         };
         // A competing SQLite writer must not stall selection indefinitely.
@@ -542,7 +555,10 @@ impl RuntimeDb {
             RuntimeDbWriteContext::sync("qualify_selected_pending_source", "queue_source"),
             write,
         )?;
-        self.selected_pending_source(scope, message_id)
+        Ok((
+            self.selected_pending_source(scope, message_id)?,
+            scheduling_invalidated,
+        ))
     }
 
     /// An indeterminate writer result is not permission to replay. Accept
