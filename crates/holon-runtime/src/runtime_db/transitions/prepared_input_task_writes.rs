@@ -347,7 +347,7 @@ pub(super) fn prepare_task_transaction_tx<'tx, 'connection, 'command: 'tx>(
                 | InputTransitionCommand::ProviderResultHandoff(_)
         )
         || matches!(prepared.command.as_ref(), InputTransitionCommand::Queue(q)
-        if q.task_result_settlement.is_some());
+        if q.task_result_settlement.is_some() || q.command.turn_record.as_ref().and_then(result::suppressed_trigger).is_some());
     if !matches!(prepared.command.as_ref(), InputTransitionCommand::Task(_))
         && !has_attempt
         && !has_result
@@ -392,6 +392,20 @@ pub(super) fn prepare_task_transaction_tx<'tx, 'connection, 'command: 'tx>(
                     limits,
                 )?;
                 Some(selection.materialize(limits)?)
+            }
+            None if queue
+                .command
+                .turn_record
+                .as_ref()
+                .and_then(result::suppressed_trigger)
+                .is_some() =>
+            {
+                let turn = queue
+                    .command
+                    .turn_record
+                    .as_ref()
+                    .context("missing suppressed turn")?;
+                Some(result::select_suppressed_tx(tx, turn, limits)?.materialize(limits)?)
             }
             None => None,
         },

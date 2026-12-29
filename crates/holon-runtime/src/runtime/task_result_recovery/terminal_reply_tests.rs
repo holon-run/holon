@@ -706,7 +706,10 @@ async fn dropped_reply_does_not_settle_while_activation_is_open() {
         .task_result_settlements()
         .recovery_can_converge(&record, due)
         .unwrap());
-    assert!(!runtime.converge_task_result(&record, due).await.unwrap());
+    assert!(!runtime
+        .converge_task_result(&record, due, false)
+        .await
+        .unwrap());
     assert!(!runtime.emit_due_task_result_recovery().await.unwrap());
     let pending = latest(runtime, message_id);
     assert_eq!(pending.state, TaskResultSettlementState::PersistedPending);

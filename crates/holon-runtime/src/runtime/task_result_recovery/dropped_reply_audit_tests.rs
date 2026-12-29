@@ -85,7 +85,7 @@ async fn dropped_reply_entrypoints_do_not_access_audit_events() -> anyhow::Resul
             ) if reason == "terminal_reply_source_unavailable"
         ));
         assert!(runtime
-            .converge_task_result(&record, due)
+            .converge_task_result(&record, due, false)
             .await
             .context("ConvergeRecovery")?);
         let settled = latest(runtime, &record.message_id);

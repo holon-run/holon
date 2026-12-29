@@ -13,6 +13,16 @@ async fn pending_result(
     task_id: &str,
     owner: Option<&str>,
 ) -> MessageEnvelope {
+    pending_result_with_child_fence(runtime, now, task_id, owner, None).await
+}
+
+async fn pending_result_with_child_fence(
+    runtime: &RuntimeHandle,
+    now: DateTime<Utc>,
+    task_id: &str,
+    owner: Option<&str>,
+    compact_child: Option<bool>,
+) -> MessageEnvelope {
     if runtime
         .storage()
         .read_turn_by_id("parent")
@@ -42,7 +52,7 @@ async fn pending_result(
     result.created_at = now;
     result.task_id = Some(task_id.into());
     result.work_item_id = owner.map(str::to_owned);
-    let task = TaskRecord {
+    let mut task = TaskRecord {
         id: task_id.into(),
         agent_id: "default".into(),
         kind: TaskKind::CommandTask,
@@ -60,16 +70,50 @@ async fn pending_result(
         })),
         recovery: None,
     };
+    if let Some(compact) = compact_child {
+        task.kind = TaskKind::ActorInvocation;
+        let detail = task.detail.as_mut().unwrap().as_object_mut().unwrap();
+        detail.insert("created_new_subagent".into(), true.into());
+        detail.insert("child_agent_id".into(), "new-child".into());
+        if compact {
+            detail.remove("rejoin_obligation_id");
+            detail.remove("rejoin_generation");
+            detail.insert("task_rejoin".into(), true.into());
+        }
+    }
     result.metadata = Some(serde_json::json!({
         "task_id": task.id,
-        "task_kind": "command_task",
+        "task_kind": task.kind,
         "task_status": "completed",
         "task_detail": task.detail,
     }));
-    runtime
-        .commit_terminal_task_result(&task, "task_completed", &result)
-        .await
-        .unwrap();
+    if compact_child.is_some() {
+        // Retain a durable source without also scheduling original ingress.
+        runtime
+            .persist_task_transition_with_message(&task, "task_status_updated", &result)
+            .await
+            .unwrap();
+        result = runtime
+            .storage()
+            .read_message_by_id(&result.id)
+            .unwrap()
+            .unwrap();
+        runtime
+            .apply_task_result_operation((&task.id, &result, now), || {
+                crate::runtime_db::transitions::TaskResultOperation::EnsurePending {
+                    task_id: task.id.clone(),
+                    message: Box::new(result.clone()),
+                    at: now,
+                }
+            })
+            .await
+            .unwrap();
+    } else {
+        runtime
+            .commit_terminal_task_result(&task, "task_completed", &result)
+            .await
+            .unwrap();
+    }
     // The terminal writer starts its deadline at runtime.now(), not Message time.
     // Model the already-aged recheck through the same qualified Result writer.
     let deadline = now + chrono::Duration::seconds(30);
@@ -460,6 +504,85 @@ async fn settled_recovery_requires_durable_source_identity_and_excludes_exact_wa
     let mut untrusted = source;
     untrusted.authority_class = AuthorityClass::ExternalEvidence;
     assert!(!settlements.settled_recovery_source(&untrusted).unwrap());
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+#[tokio::test(start_paused = true)]
+async fn supervised_invocation_recovery_admits_both_fences() {
+    for compact in [true, false] {
+        let provider = Arc::new(CountingProvider {
+            calls: Mutex::new(0),
+            reply: "recovered",
+        });
+        let harness = LifecycleHarness::with_provider(provider.clone());
+        let runtime = harness.runtime();
+        let result = pending_result_with_child_fence(
+            runtime,
+            harness.now() - chrono::Duration::seconds(60),
+            "child",
+            None,
+            Some(compact),
+        )
+        .await;
+        assert!(runtime.emit_due_task_result_recovery().await.unwrap());
+        process_next(runtime).await;
+        assert_eq!(*provider.calls.lock().await, 1);
+        let row = runtime
+            .runtime_db()
+            .task_result_settlements()
+            .latest_for_message(&result.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, TaskResultSettlementState::Settled);
+        assert_eq!(row.recovery_attempts, 1);
+    }
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+#[tokio::test(start_paused = true)]
+async fn queued_recovery_cannot_run_a_model_after_pause() {
+    let provider = Arc::new(CountingProvider {
+        calls: Mutex::new(0),
+        reply: "unexpected",
+    });
+    let harness = LifecycleHarness::with_provider(provider.clone());
+    let runtime = harness.runtime();
+    let id = pending_result_with_child_fence(
+        runtime,
+        harness.now() - chrono::Duration::seconds(60),
+        "pause-child",
+        None,
+        Some(false),
+    )
+    .await
+    .id;
+    assert!(runtime.emit_due_task_result_recovery().await.unwrap());
+    let mut row = runtime
+        .runtime_db()
+        .task_result_settlements()
+        .latest_for_message(&id)
+        .unwrap()
+        .unwrap();
+    row.recovery_paused_at = Some(harness.now());
+    row.next_recheck_at = None;
+    row.deferred_reason = Some("non_reply_source_not_admissible".into());
+    let identity = row.result_identity.clone();
+    super::budget_tests::owned_settlement_write(runtime, &identity, move |tx| {
+        holon_storage::task_result_settlement::update_tx(tx, &row)?;
+        Ok(())
+    })
+    .await;
+    process_next(runtime).await;
+    assert_eq!(*provider.calls.lock().await, 0);
+    let row = runtime
+        .runtime_db()
+        .task_result_settlements()
+        .latest_for_message(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, TaskResultSettlementState::PersistedPending);
+    assert_eq!(row.recovery_attempts, 0);
+    assert!(row.recovery_paused_at.is_some());
 }
 
 #[cfg(holon_lib_test_shard = "a")]

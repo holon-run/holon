@@ -98,6 +98,23 @@ the delay or reset the budget. Scanner rechecks are not admissions.
 
 ## Scanner convergence
 
+The original non-reply Result may finish without a model activation. Only a
+completed turn for that exact runtime TaskResult with terminal reason
+`reducer_only/parent_turn_already_delivered` proves suppression. Queue settles
+the unbound pending identity as `InvalidOrStale` in the same commit. The due
+scanner rechecks the same proof for older rows before queuing a wake. A brief,
+processed queue entry or reply reference is not proof. Exact waiters and
+existing delivery claims retain priority. This is not a successful delivery.
+
+Both scanner and dispatch require a selectable source. Non-reply sources must
+belong to a command or a child task, including an ActorInvocation that created
+a new subagent with a child ID. Existing peers still require the reply path.
+If a qualified pending non-reply source deterministically fails admission,
+the writer rechecks the identity and pauses it with
+`non_reply_source_not_admissible`. This can happen before any root exists.
+The same epoch diagnostic and offline rearm apply; no attempt is charged.
+Transient blockers, contention and storage errors are not admission failures.
+
 When a provider chain releases its last consumer, Queue may settle an
 activation only if **every** remaining admission has the same proven terminal
 disposition. A terminal parent or missing deadline alone is insufficient.

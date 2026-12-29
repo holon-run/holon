@@ -434,6 +434,20 @@ impl RuntimeHandle {
                     if Box::pin(self.admit_idle_task_results(message, available_bytes)).await? {
                         continue;
                     }
+                    // The scheduler's candidate was only a snapshot. A changed
+                    // waiter, owner or input budget can still leave this wake
+                    // without a grant. Never run a model on the wake itself.
+                    if matches!(&message.origin, crate::types::MessageOrigin::System { subsystem }
+                        if subsystem == "task_result_recovery")
+                    {
+                        let transition = self
+                            .build_reducer_only_terminal_transition(
+                                "reducer_only/no_selectable_task_result",
+                                false,
+                            )
+                            .await?;
+                        return Ok(PreparedInteractiveTurn::Settled(transition));
+                    }
                 }
                 if !idle_batch_checked {
                     idle_batch_checked = true;

@@ -60,11 +60,11 @@ pub(crate) use local_dispatch::{
 };
 pub(crate) mod live_turn;
 mod obligation;
-pub(in crate::runtime_db) use obligation::settled_recovery_source_tx;
 pub(crate) use obligation::{
     classify_obligation_tx, classify_obligation_with_waits_tx, exact_waiter_recovery_wait_tx,
     TaskResultObligation,
 };
+pub(in crate::runtime_db) use obligation::{settled_recovery_source_tx, suppressed_trigger};
 mod provider_handoff;
 pub(in crate::runtime_db) mod provider_release;
 pub(crate) use provider_handoff::transfer_provider_admitted_tx;
@@ -1086,16 +1086,25 @@ impl TaskResultSettlementRepository<'_> {
             else {
                 return Ok(false);
             };
-            Ok(&current == expected && recovery_convergence_tx(tx, &current, now)?.is_some())
+            Ok(
+                &current == expected
+                    && recovery_convergence_tx(tx, &current, now, false)?.is_some(),
+            )
         })
     }
+}
+
+enum RecoveryConvergence {
+    Settle(TaskResultSettlementDisposition),
+    Pause,
 }
 
 fn recovery_convergence_tx(
     tx: &Transaction<'_>,
     record: &TaskResultSettlementRecord,
     now: DateTime<Utc>,
-) -> Result<Option<TaskResultSettlementDisposition>> {
+    rejected_non_reply: bool,
+) -> Result<Option<RecoveryConvergence>> {
     use crate::domain::execution_protocol::ExecutionAttemptState;
     use TaskResultSettlementDisposition as Disposition;
     if record.state == TaskResultSettlementState::Settled
@@ -1113,15 +1122,43 @@ fn recovery_convergence_tx(
             return Ok(None);
         }
     }
-    match obligation::classify_obligation_tx(tx, record, None, record.work_item_id.as_deref())? {
-        TaskResultObligation::InvalidOrStale => {}
-        // A dropped reply is terminally unavailable, so no waiter can ever
-        // consume it: settle by owner state without consulting wait facts.
-        TaskResultObligation::Recoverable
-            if record.state == TaskResultSettlementState::PersistedPending
-                && reply_is_dropped_tx(tx, record)? => {}
-        _ => return Ok(None),
-    }
+    let pause =
+        match obligation::classify_obligation_tx(tx, record, None, record.work_item_id.as_deref())?
+        {
+            TaskResultObligation::InvalidOrStale => false,
+            TaskResultObligation::Recoverable
+                if obligation::suppressed_pending_tx(tx, record, None)? =>
+            {
+                false
+            }
+            // A dropped reply is terminally unavailable, so no waiter can ever
+            // consume it: settle by owner state without consulting wait facts.
+            TaskResultObligation::Recoverable
+                if record.state == TaskResultSettlementState::PersistedPending
+                    && reply_is_dropped_tx(tx, record)? =>
+            {
+                false
+            }
+            TaskResultObligation::Recoverable
+                if rejected_non_reply
+                    && record.state == TaskResultSettlementState::PersistedPending
+                    && record.activation_id.is_none()
+                    && !obligation::priority_consumer_tx(tx, record)? =>
+            {
+                let read = TaskResultSourceRead::new(tx, &record.agent_id);
+                let Some(message) = read.message(&record.message_id)? else {
+                    return Ok(None);
+                };
+                if message.id != record.message_id
+                    || crate::wake_contract::agent_message_reply_reference(&message).is_some()
+                    || full_non_reply_task_matches(&read, record)?
+                {
+                    return Ok(None);
+                }
+                true
+            }
+            _ => return Ok(None),
+        };
     let owner_state: Option<String> = match record.work_item_id.as_deref() {
         Some(owner) => tx
             .query_row(
@@ -1132,11 +1169,14 @@ fn recovery_convergence_tx(
             .optional()?,
         None => None,
     };
-    Ok(Some(match owner_state.as_deref() {
-        None if record.work_item_id.is_some() => Disposition::OwnerMissing,
-        Some(state) if state != "open" => Disposition::OwnerClosed,
-        _ => Disposition::InvalidOrStale,
-    }))
+    Ok(Some(RecoveryConvergence::Settle(
+        match owner_state.as_deref() {
+            None if record.work_item_id.is_some() => Disposition::OwnerMissing,
+            Some(state) if state != "open" => Disposition::OwnerClosed,
+            _ if pause => return Ok(Some(RecoveryConvergence::Pause)),
+            _ => Disposition::InvalidOrStale,
+        },
+    )))
 }
 
 fn reply_is_dropped_tx(tx: &Transaction<'_>, record: &TaskResultSettlementRecord) -> Result<bool> {
@@ -1610,11 +1650,24 @@ fn full_non_reply_task_matches(
     let Some(task) = matching_durable_task_read(read, record)? else {
         return Ok(false);
     };
-    Ok(matches!(
-        task.kind,
-        crate::types::TaskKind::CommandTask | crate::types::TaskKind::ChildAgentTask
-    ) && serde_json::to_value(&task.status)?.as_str() == Some(record.task_status.as_str())
-        && task.parent_message_id.as_deref() == Some(record.message_id.as_str()))
+    non_reply_task_matches(&task, record)
+}
+
+pub(crate) fn non_reply_task_matches(
+    task: &TaskRecord,
+    record: &TaskResultSettlementRecord,
+) -> Result<bool> {
+    Ok(
+        (task.kind == crate::types::TaskKind::CommandTask || task.is_child_agent_task())
+            && task.id == record.task_id
+            && task.agent_id == record.agent_id
+            && task.work_item_id == record.work_item_id
+            && serde_json::to_value(&task.status)?.as_str() == Some(record.task_status.as_str())
+            && task.parent_message_id.as_deref() == Some(record.message_id.as_str())
+            && task.rejoin_fence().is_ok_and(|fence| {
+                fence.generation == record.rejoin_generation && fence.source == record.source
+            }),
+    )
 }
 
 #[cfg(test)]
@@ -1945,7 +1998,10 @@ impl NonReplyTaskIdentity {
             && self.agent_id == record.agent_id
             && self.work_item_id == record.work_item_id
             && self.parent_message_id.as_deref() == Some(record.message_id.as_str())
-            && matches!(self.kind, TaskKind::CommandTask | TaskKind::ChildAgentTask)
+            && (matches!(self.kind, TaskKind::CommandTask | TaskKind::ChildAgentTask)
+                || (self.kind == TaskKind::ActorInvocation
+                    && fence.created_new_subagent
+                    && fence.has_child_id))
             && matches!(
                 self.status,
                 TaskStatus::Completed
@@ -1972,6 +2028,8 @@ impl NonReplyTaskIdentity {
 }
 
 struct NonReplyTaskFence {
+    created_new_subagent: bool,
+    has_child_id: bool,
     rejoin_obligation_id: Option<String>,
     rejoin_generation: u64,
     parent_turn_id: Option<String>,
@@ -1986,6 +2044,8 @@ impl<'de> Deserialize<'de> for NonReplyTaskFence {
         #[derive(Deserialize)]
         #[serde(field_identifier, rename_all = "snake_case")]
         enum Field {
+            CreatedNewSubagent,
+            ChildAgentId,
             TaskRejoin,
             RejoinObligationId,
             RejoinGeneration,
@@ -2005,12 +2065,27 @@ impl<'de> Deserialize<'de> for NonReplyTaskFence {
                 mut map: A,
             ) -> std::result::Result<Self::Value, A::Error> {
                 let mut compact = false;
+                let mut created_new_subagent = None;
+                let mut has_child_id = None;
                 let mut obligation = None;
                 let mut generation = None;
                 let mut parent = None;
                 let mut creation = None;
                 while let Some(field) = map.next_key::<Field>()? {
                     match field {
+                        Field::CreatedNewSubagent => {
+                            if created_new_subagent.is_some() {
+                                return Err(A::Error::duplicate_field("created_new_subagent"));
+                            }
+                            created_new_subagent = Some(map.next_value::<bool>()?);
+                        }
+                        Field::ChildAgentId => {
+                            if has_child_id.is_some() {
+                                return Err(A::Error::duplicate_field("child_agent_id"));
+                            }
+                            map.next_value::<SourceJsonString>()?;
+                            has_child_id = Some(true);
+                        }
                         Field::TaskRejoin => {
                             if compact || !map.next_value::<bool>()? {
                                 return Err(A::Error::custom("invalid task_rejoin"));
@@ -2054,6 +2129,8 @@ impl<'de> Deserialize<'de> for NonReplyTaskFence {
                     _ => return Err(A::Error::custom("ambiguous or missing creator")),
                 };
                 Ok(NonReplyTaskFence {
+                    created_new_subagent: created_new_subagent.unwrap_or(false),
+                    has_child_id: has_child_id.unwrap_or(false),
                     rejoin_obligation_id: obligation,
                     rejoin_generation,
                     parent_turn_id: parent,

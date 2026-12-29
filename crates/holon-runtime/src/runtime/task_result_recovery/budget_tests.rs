@@ -19,6 +19,15 @@ async fn pending_command_result(
     task_id: &str,
     now: DateTime<Utc>,
 ) -> TaskResultSettlementRecord {
+    pending_non_reply(runtime, task_id, now, TaskKind::CommandTask).await
+}
+
+async fn pending_non_reply(
+    runtime: &RuntimeHandle,
+    task_id: &str,
+    now: DateTime<Utc>,
+    kind: TaskKind,
+) -> TaskResultSettlementRecord {
     let mut signal = MessageEnvelope::new(
         "default",
         MessageKind::TaskResult,
@@ -39,7 +48,7 @@ async fn pending_command_result(
     let task = TaskRecord {
         id: task_id.into(),
         agent_id: "default".into(),
-        kind: TaskKind::CommandTask,
+        kind: kind.clone(),
         status: TaskStatus::Completed,
         created_at: now,
         updated_at: now,
@@ -47,7 +56,8 @@ async fn pending_command_result(
         work_item_id: None,
         summary: None,
         detail: Some(serde_json::json!({
-            "rejoin_obligation_id": task_id, "rejoin_generation": 1, "parent_turn_id": "parent"
+            "rejoin_obligation_id": task_id, "rejoin_generation": 1, "parent_turn_id": "parent",
+            "terminal_reentry": kind == TaskKind::ActorInvocation
         })),
         recovery: None,
     };
@@ -79,7 +89,7 @@ async fn pending_command_result(
 }
 
 // Legacy fixture fields have no equivalent native operation (including None).
-async fn owned_settlement_write(
+pub(in crate::runtime) async fn owned_settlement_write(
     runtime: &RuntimeHandle,
     result_identity: &str,
     write: impl FnMut(&rusqlite::Transaction<'_>) -> anyhow::Result<()> + Send + 'static,
@@ -340,6 +350,63 @@ async fn dispatch_prepare_surfaces_registered_dependency_write_across_the_frozen
         tasks,
         reused.tasks.as_ref().unwrap()
     ));
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+#[tokio::test(start_paused = true)]
+async fn rejected_non_reply_pauses_before_first_root_and_survives_restart() {
+    let mut harness = LifecycleHarness::new();
+    crate::runtime::tests::support::persist_completed_task_parent_fixture(
+        harness.runtime(),
+        "parent",
+        None,
+    )
+    .await
+    .unwrap();
+    let record = pending_non_reply(
+        harness.runtime(),
+        "existing-agent-without-reply",
+        harness.now() - chrono::Duration::seconds(120),
+        TaskKind::ActorInvocation,
+    )
+    .await;
+    for cycle in 0..4 {
+        if cycle == 1 {
+            harness.restart();
+        }
+        harness.advance(std::time::Duration::from_secs(31)).await;
+        assert!(!harness
+            .runtime()
+            .emit_due_task_result_recovery()
+            .await
+            .unwrap());
+        let paused = harness
+            .runtime()
+            .runtime_db()
+            .task_result_settlements()
+            .latest_for_message(&record.message_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(paused.state, TaskResultSettlementState::PersistedPending);
+        assert_eq!(paused.recovery_attempts, 0);
+        assert_eq!(paused.last_recovery_root_attempt_id, None);
+        assert_eq!(paused.next_recheck_at, None);
+        assert!(paused.recovery_paused_at.is_some());
+        assert_eq!(
+            paused.deferred_reason.as_deref(),
+            Some("non_reply_source_not_admissible")
+        );
+    }
+    let briefs = harness.runtime().storage().read_recent_briefs(20).unwrap();
+    assert_eq!(briefs.len(), 1);
+    assert!(briefs[0].text.contains("non_reply_source_not_admissible"));
+    assert!(briefs[0].text.contains("attempts=0/5"));
+    assert!(harness
+        .runtime()
+        .runtime_db()
+        .task_result_settlements()
+        .rearm_recovery("default", &record.result_identity, harness.now())
+        .unwrap());
 }
 
 #[cfg(holon_lib_test_shard = "a")]

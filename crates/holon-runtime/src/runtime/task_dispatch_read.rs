@@ -413,6 +413,11 @@ fn result_delivery<'a>(
     );
     let task =
         dispatch_task_record(tasks, &record.task_id)?.context("dispatch related Task is absent")?;
+    if metadata.reply_message_id.is_none()
+        && !crate::runtime_db::task_result_settlement::non_reply_task_matches(task, record)?
+    {
+        return Ok(TaskResultRecoveryDelivery::Unavailable);
+    }
     if !(task.agent_id == record.agent_id
         && task.effective_work_item_id() == record.work_item_id.as_deref()
         && super::super::task_state_reducer::is_terminal_task_status(&task.status)
