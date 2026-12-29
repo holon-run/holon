@@ -805,3 +805,6 @@ pub(crate) async fn build_connect_options_with_fingerprint(
 
 #[cfg(all(test, holon_lib_test_shard = "d"))]
 mod tests;
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod legacy_fallback_tests;
