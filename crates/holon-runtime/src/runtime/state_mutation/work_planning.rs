@@ -125,15 +125,16 @@ impl RuntimeMutation {
         interrupted_sources: BTreeSet<String>,
         now: chrono::DateTime<Utc>,
     ) -> Result<PreparedSchedulerRead> {
-        let version = self.runtime.inner.config_snapshot.load_full();
-        let config = if version.provider_reconfig.is_some() {
-            version.model_catalog.resolved_context_config(
-                &version.base_context_config,
-                self.state.model_override.as_ref(),
-            )
-        } else {
-            version.base_context_config.clone()
+        use crate::{
+            runtime::{
+                resident_scheduling::SchedulingCaptureRequest, versioned_domain::ScopeLiveness,
+            },
+            runtime_db::{
+                cached_scoped_evidence_reader::CachedScopedEvidenceReader,
+                input_evidence_snapshot::prepare_narrow_scheduler_inputs_tx,
+            },
         };
+
         let mut request = WorkCaptureRequest::current();
         let mut recovery_source_ids = BTreeSet::new();
         // A resident envelope is a cache, not an independent recovery root.
@@ -176,51 +177,46 @@ impl RuntimeMutation {
                 .required_trigger_message_ids
                 .insert(binding.source_message_id.clone());
             // Episode receipt recovery can preserve this binding while
-            // invalidating Input/Work. Explicitly prepare its qualified source
-            // before using that source to name a focused Task relation.
-            let (_, record_limit, byte_limit) = self.context_input_evidence_policy()?;
-            let mut roots = BTreeSet::from([
-                Key::new(Family::Message, &binding.source_message_id),
-                Key::new(Family::Turn, &binding.turn_id),
-            ]);
-            if let Some(attempt) = &binding.activation_id {
-                roots.insert(Key::new(Family::Attempt, attempt));
-            }
-            let binding_request = InputEvidenceLoadRequest {
-                query: None,
-                windows: Vec::new(),
-                mandatory_roots: roots,
-                interrupted_sources: Default::default(),
-                selected_completion_brief_ids: Default::default(),
-                record_limit,
-                byte_limit,
-            };
-            self.prepare_owner_input_request(&binding_request, config.recent_episode_candidates)
-                .await?;
-            let inputs = self
-                .input_evidence
-                .as_ref()
-                .context("scheduler Input domain is unpublished")?;
-            let captured;
-            let current = match inputs.lookup_prepared_request_root(
-                &binding_request,
-                Family::Message,
-                &binding.source_message_id,
-            )? {
-                Some(current) => current,
-                None => {
-                    // Inconclusive preparation proof still uses the exact
-                    // binding closure, never the whole resident history.
-                    captured = inputs.capture_for_request(&binding_request)?;
-                    captured
-                        .lookup_borrowed(Family::Message, &binding.source_message_id)?
-                        .context("scheduler current source is unavailable")?
-                }
-            };
-            let PreparedInputEvidence::Message(current) = &current.record else {
-                anyhow::bail!("scheduler current source family differs");
-            };
-            if super::super::task_reads::scheduler_recovery_source_required(current) {
+            // invalidating Input/Work. Read its qualified source through a
+            // narrow scoped DEFERRED cut backed by VersionedEvidenceCache
+            // without overwriting `AgentSnapshot.input_evidence` (#6049 Stage 4).
+            let root = self.capture_published_root()?;
+            anyhow::ensure!(
+                root.state.as_ref() == &self.candidate.state,
+                "scheduler preparation cannot inspect a private candidate"
+            );
+            let scope = self.input_evidence_scope();
+            let current = self
+                .runtime
+                .inner
+                .runtime_db
+                .read_for_preparation_labelled("scheduler.current_binding_source", |tx| {
+                    let scope_read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
+                    anyhow::ensure!(
+                        scope_read.facts().state.as_deref() == Some(root.state.as_ref())
+                            && scope_read.facts().control_revision.is_some(),
+                        "scheduler binding source canonical State differs from the published root"
+                    );
+                    let reader = CachedScopedEvidenceReader::new(
+                        tx,
+                        scope.clone(),
+                        &scope_read,
+                        ScopeLiveness::ActiveOnly,
+                        scope_read.facts().control_revision,
+                    )?;
+                    reader
+                        .message_by_id(&binding.source_message_id)?
+                        .context("scheduler current source is unavailable")
+                })?;
+            let after_root = self.capture_published_root()?;
+            anyhow::ensure!(
+                after_root.token == root.token
+                    && after_root.state == root.state
+                    && after_root.token.owner_epoch
+                        == self.reservations[self.primary_index].owner_epoch(),
+                "scheduler binding source publication changed during read"
+            );
+            if super::super::task_reads::scheduler_recovery_source_required(&current) {
                 recovery_source_ids.insert(current.id.clone());
             }
             if current.kind == MessageKind::TaskResult {
@@ -240,6 +236,8 @@ impl RuntimeMutation {
                     .insert(WorkKey::new(WorkFamily::Work, &key.id));
             }
         }
+        self.prepare_owner_scheduling_only_request(&SchedulingCaptureRequest::current())
+            .await?;
         {
             let tasks = super::super::task_reads::scheduler_task_request(
                 &request,
@@ -252,16 +250,29 @@ impl RuntimeMutation {
             self.prepare_dispatch_tasks(&tasks, recovery_at).await?;
         }
         self.prepare_owner_work_request(&request).await?;
+
+        let root = self.capture_published_root()?;
+        anyhow::ensure!(
+            root.state.as_ref() == &self.candidate.state,
+            "scheduler preparation cannot read a private candidate"
+        );
+        let scope = self.input_evidence_scope();
         // Execution inputs need live Work and explicitly addressed terminal
         // records; preserve the owner's separate display window.
-        request.nonopen_limit = 0;
-        let work = self.capture_work(&request)?;
+        let mut exec_work_request = request.clone();
+        exec_work_request.nonopen_limit = 0;
+        let exec_work = root
+            .work
+            .as_ref()
+            .ok_or(super::super::resident_work::WorkReadError::IncompleteLive)?
+            .capture(&exec_work_request)?;
         let (mut roots, record_limit, byte_limit) = self.context_input_evidence_policy()?;
         roots.extend(input_roots);
         // Exact Work observations, including terminal or explicit absent execution,
         // must accompany every Work body used by canonical scheduler decisions.
         roots.extend(
-            work.records
+            exec_work
+                .records
                 .iter()
                 .filter_map(|record| match &record.record {
                     CanonicalWorkRecord::Work(work) => {
@@ -270,11 +281,10 @@ impl RuntimeMutation {
                     _ => None,
                 }),
         );
+        drop(exec_work);
         // The canonical planner's Work queue still includes display history;
         // that does not promote those records into execution Input roots.
         request.nonopen_limit = WorkCaptureRequest::current().nonopen_limit;
-        // Owner preparation below retains all Queue roots independently. This
-        // read needs the actual source, not every queued Message's source index.
         if let Some(source) = message {
             roots.insert(Key::new(Family::Message, &source.id));
         }
@@ -289,7 +299,7 @@ impl RuntimeMutation {
         // metadata must still reach the canonical rejection planner.
         let mut windows = Vec::new();
         super::super::scheduler::include_scheduler_brief_window(&mut windows);
-        let mut input_request = InputEvidenceLoadRequest {
+        let input_request = InputEvidenceLoadRequest {
             query: None,
             windows,
             mandatory_roots: roots,
@@ -298,84 +308,169 @@ impl RuntimeMutation {
             record_limit,
             byte_limit,
         };
-        drop(work);
-        self.prepare_owner_input_request(&input_request, config.recent_episode_candidates)
-            .await?;
-        let mut read = {
-            let inputs = self
-                .input_evidence
-                .as_ref()
-                .context("scheduler Input domain is unpublished")?;
-            input_request.extend_admitted_roots(|| inputs.scheduler_execution_roots())?;
-            self.capture_scheduler_read_with_request(
-                &request,
-                Some(&input_request),
-                Some(&recovery_source_ids),
-                now,
-                SchedulerAdapterRoot::Revalidate,
-            )?
-        };
-        if let Some(source) = message.filter(|source| {
+
+        let task_request = super::super::task_reads::scheduler_task_request(
+            &request,
+            root.tasks.as_ref().map(|tasks| tasks.coverage()),
+            Some(&recovery_source_ids),
+        )?;
+        let resident_tasks = root
+            .tasks
+            .as_ref()
+            .ok_or(super::super::resident_task::TaskReadError::IncompleteActive)?;
+        if !task_request.recovery_source_ids.is_empty() {
+            resident_tasks
+                .coverage()
+                .recovery_sources_prepared_at(&task_request.recovery_source_ids, Some(now))?;
+        }
+        let work = root
+            .work
+            .as_ref()
+            .ok_or(super::super::resident_work::WorkReadError::IncompleteLive)?
+            .capture(&request)?;
+        let mut tasks = resident_tasks.capture(&task_request)?;
+        if !task_request.recovery_source_ids.is_empty() {
+            tasks.coverage.recovery_at = Some(now);
+        }
+        let scheduling = root
+            .scheduling
+            .as_ref()
+            .ok_or(super::super::resident_scheduling::SchedulingReadError::IncompleteLive)?
+            .capture(&SchedulingCaptureRequest::current())?;
+        anyhow::ensure!(
+            work.scope == scope && tasks.scope == scope && scheduling.scope == scope,
+            "scheduler domains differ"
+        );
+        let trigger_snapshot = scheduling.clone_trigger_records()?;
+        let recovery_scanner_source = message.filter(|source| {
             matches!(&source.origin, MessageOrigin::System { subsystem }
                 if subsystem == "task_result_recovery")
-        }) {
-            read.recovered_replies = self.runtime.with_idle_read(Some(&read.state), |idle| {
-                let mut eligible = BTreeSet::new();
-                idle.validate_task_observation(read.tasks.revision)?;
-                let exact = super::super::task_reads::exact_recovery_metadata(
-                    source,
-                    &read.tasks,
-                    &read.work,
+        });
+
+        let (inputs, metadata, recovered_replies) = self
+            .runtime
+            .inner
+            .runtime_db
+            .read_for_preparation_labelled("scheduler.prepare_read", |tx| {
+                let scope_read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
+                let facts = scope_read.facts();
+                anyhow::ensure!(
+                    facts.state.as_deref() == Some(root.state.as_ref())
+                        && facts.control_revision.is_some(),
+                    "scheduler adapter State changed"
+                );
+                let _fenced_reader = CachedScopedEvidenceReader::new(
+                    tx,
+                    scope.clone(),
+                    &scope_read,
+                    ScopeLiveness::ActiveOnly,
+                    facts.control_revision,
+                )?
+                .with_captured_work(&work, &root.state, &trigger_snapshot.records, None)?
+                .with_captured_tasks(&tasks)?
+                .with_scheduling_revision(&scheduling.scope, scheduling.revision)?;
+
+                let inputs = prepare_narrow_scheduler_inputs_tx(
+                    tx,
+                    &scope,
+                    &input_request,
+                    &scope_read,
+                    &self.runtime.inner.input_evidence_budget,
                 )?;
-                let candidates = if let Some(exact) = exact {
-                    let mut selected = [None;
+                let interrupted: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM queue_entries WHERE agent_id=?1 AND status='interrupted')",
+                    [&root.state.id],
+                    |row| row.get(0),
+                )?;
+                let queued = crate::runtime_db::current_query::has_queued_input(tx, &root.state.id)?;
+                let latest_error = scheduler_latest_runtime_error_on(tx, &root.state.id)?;
+
+                let recovered_replies = if let Some(source) = recovery_scanner_source {
+                    let idle = super::super::input_consumption::read::IdleRead::new_in_tx(
+                        &self.runtime,
+                        tx,
+                        Some(&root.state),
+                    )?;
+                    let mut eligible = BTreeSet::new();
+                    idle.validate_task_observation(tasks.revision)?;
+                    let exact =
+                        super::super::task_reads::exact_recovery_metadata(source, &tasks, &work)?;
+                    let candidates = if let Some(exact) = exact {
+                        let mut selected = [None;
+                            crate::runtime_db::task_result_settlement::TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT];
+                        selected[0] = Some(exact);
+                        selected
+                    } else {
+                        super::super::task_reads::recovery_result_candidates(
+                            &tasks,
+                            source.work_item_id.as_deref(),
+                        )?
+                    };
+                    idle.prepare_result_sources(
+                        candidates
+                            .iter()
+                            .flatten()
+                            .filter(|row| row.reply_message_id.is_some())
+                            .map(|row| row.result_identity.as_str()),
+                    )?;
+                    let mut source_records = [None;
                         crate::runtime_db::task_result_settlement::TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT];
-                    selected[0] = Some(exact);
-                    selected
-                } else {
-                    super::super::task_reads::recovery_result_candidates(
-                        &read.tasks,
-                        source.work_item_id.as_deref(),
-                    )?
-                };
-                idle.prepare_result_sources(
-                    candidates
-                        .iter()
-                        .flatten()
-                        .filter(|row| row.reply_message_id.is_some())
-                        .map(|row| row.result_identity.as_str()),
-                )?;
-                let mut source_records = [None;
-                    crate::runtime_db::task_result_settlement::TASK_RESULT_SETTLEMENT_ADMISSION_LIMIT];
-                for (slot, metadata) in source_records.iter_mut().zip(
-                    candidates
-                        .iter()
-                        .flatten()
-                        .filter(|row| row.reply_message_id.is_some()),
-                ) {
-                    *slot = Some(super::super::task_reads::result_record(
-                        &read.tasks,
-                        metadata,
-                    )?);
-                }
-                idle.prepare_reply_source_work_records(source_records.into_iter().flatten())?;
-                for metadata in candidates.into_iter().flatten() {
-                    if metadata.reply_message_id.is_some() {
-                        let record =
-                            super::super::task_reads::result_record(&read.tasks, metadata)?;
-                        let exact_waiter = exact
-                            .is_some_and(|exact| exact.result_identity == record.result_identity);
-                        if idle.reply_source_recoverable(record)?
-                            || (exact_waiter
-                                && idle.reply_source_available_for_exact_wait(record)?)
-                        {
-                            eligible.insert(metadata.result_identity.clone());
+                    for (slot, metadata) in source_records.iter_mut().zip(
+                        candidates
+                            .iter()
+                            .flatten()
+                            .filter(|row| row.reply_message_id.is_some()),
+                    ) {
+                        *slot = Some(super::super::task_reads::result_record(&tasks, metadata)?);
+                    }
+                    idle.prepare_reply_source_work_records(source_records.into_iter().flatten())?;
+                    for metadata in candidates.into_iter().flatten() {
+                        if metadata.reply_message_id.is_some() {
+                            let record =
+                                super::super::task_reads::result_record(&tasks, metadata)?;
+                            let exact_waiter = exact
+                                .is_some_and(|exact| exact.result_identity == record.result_identity);
+                            if idle.reply_source_recoverable(record)?
+                                || (exact_waiter
+                                    && idle.reply_source_available_for_exact_wait(record)?)
+                            {
+                                eligible.insert(metadata.result_identity.clone());
+                            }
                         }
                     }
-                }
-                Ok(eligible)
+                    eligible
+                } else {
+                    BTreeSet::new()
+                };
+
+                Ok((inputs, (interrupted, queued, latest_error), recovered_replies))
             })?;
-        }
+
+        // Re-verify owner and Ready publication admissibility after leaving the
+        // DEFERRED read cut so a stale or superseded owner cannot plan against it.
+        let current = self.capture_published_root()?;
+        anyhow::ensure!(
+            current.token == root.token
+                && current.state == root.state
+                && current.token.owner_epoch == self.reservations[self.primary_index].owner_epoch(),
+            "scheduler preparation reservation/publication generation differs"
+        );
+
+        let mut read = derive_scheduler_read(
+            SchedulerReadDomains {
+                state: root.state.clone(),
+                work,
+                inputs,
+                tasks,
+                scheduling,
+            },
+            &request,
+            self.queue.len(),
+            now,
+            metadata,
+            &self.runtime.inner.input_evidence_budget,
+        )?;
+        read.recovered_replies = recovered_replies;
         Ok(read)
     }
 
@@ -1112,6 +1207,11 @@ pub(crate) fn derive_scheduler_read(
 #[cfg(test)]
 #[path = "work_planning_tests.rs"]
 mod tests;
+
+#[cfg(holon_lib_test_shard = "a")]
+#[cfg(test)]
+#[path = "scheduler_stage4_tests.rs"]
+mod stage4_tests;
 
 #[cfg(any(test, feature = "http-test-support"))]
 #[path = "work_planning_test_support.rs"]

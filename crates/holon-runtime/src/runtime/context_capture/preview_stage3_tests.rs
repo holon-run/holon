@@ -489,6 +489,125 @@ async fn loaded_and_cold_preview_discard_stale_output_when_delete_turn_content_c
 }
 
 #[tokio::test]
+async fn loaded_and_cold_preview_discard_stale_output_when_prune_tombstone_commits_before_return(
+) -> Result<()> {
+    use crate::runtime::resident_input_evidence::{
+        InputEvidenceFamily, InputEvidenceKey, InputEvidenceScope,
+    };
+    use crate::runtime_db::input_evidence_snapshot::prune_input_evidence_for_test_tx;
+
+    let (_home, host, runtime) = stage3_host([
+        "PRUNE_TURN_ONE_ASSISTANT_551",
+        "PRUNE_TURN_TWO_ASSISTANT_552",
+        "SURVIVING_TURN_THREE_ASSISTANT_553",
+    ])
+    .await?;
+    let agent_id = runtime.agent_id().await?;
+    let turn1_id = run_operator_turn(&runtime, &agent_id, "PRUNE_TURN_ONE_USER_551").await?;
+    let turn2_id = run_operator_turn(&runtime, &agent_id, "PRUNE_TURN_TWO_USER_552").await?;
+    let _turn3_id = run_operator_turn(&runtime, &agent_id, "SURVIVING_TURN_THREE_USER_553").await?;
+
+    let _run_loop = runtime.pause_run_loop_for_monitor_test().await;
+    let _refresh = runtime.hold_resource_refresh_for_test().await?;
+    let db = host.runtime_db();
+    let scope = InputEvidenceScope {
+        agent_id: agent_id.clone(),
+        identity_incarnation: runtime.inner.identity_incarnation,
+    };
+    let checkpoint = db.preview_before_return_checkpoint_for_tests().clone();
+
+    let prune_turn_transcripts_and_turn = |target_turn_id: &str| -> Result<()> {
+        db.transaction(|tx| {
+            let transcript_ids: Vec<String> = tx
+                .prepare(
+                    "SELECT evidence_id FROM transcript_entries
+                      WHERE agent_id = ?1 AND identity_incarnation = ?2 AND turn_id = ?3",
+                )?
+                .query_map(
+                    rusqlite::params![scope.agent_id, scope.identity_incarnation, target_turn_id],
+                    |row| row.get(0),
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut keys: Vec<InputEvidenceKey> = transcript_ids
+                .into_iter()
+                .map(|id| InputEvidenceKey::new(InputEvidenceFamily::Transcript, id))
+                .collect();
+            keys.push(InputEvidenceKey::new(
+                InputEvidenceFamily::Turn,
+                target_turn_id,
+            ));
+            let _ = prune_input_evidence_for_test_tx(tx, &scope, &keys)?;
+            Ok(())
+        })
+    };
+
+    // 1. Race pure `input_evidence_prune_tombstones` retention pruning (without
+    //    `delete_turn_content` or changing `agent_states`) against Loaded Preview.
+    checkpoint.armed.store(true, Ordering::SeqCst);
+    let loaded_task = tokio::spawn({
+        let runtime = runtime.clone();
+        async move {
+            runtime
+                .preview_prompt(
+                    "CHECK_LOADED_PRUNE_TOMBSTONE_FENCE".into(),
+                    AuthorityClass::OperatorInstruction,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), checkpoint.reached.notified()).await?;
+    prune_turn_transcripts_and_turn(&turn1_id)?;
+    checkpoint.release.notify_one();
+
+    let loaded_prompt = tokio::time::timeout(Duration::from_secs(5), loaded_task).await???;
+    let loaded_dump = loaded_prompt.render_dump();
+    assert!(
+        !loaded_dump.contains("PRUNE_TURN_ONE_USER_551")
+            && !loaded_dump.contains("PRUNE_TURN_ONE_ASSISTANT_551"),
+        "Loaded Preview must discard pre-prune render when input_evidence_prune_tombstones advances before return"
+    );
+    assert!(loaded_dump.contains("PRUNE_TURN_TWO_USER_552"));
+    assert!(loaded_dump.contains("SURVIVING_TURN_THREE_USER_553"));
+
+    // 2. Race pure `input_evidence_prune_tombstones` retention pruning against
+    //    Cold `host.preview_public_agent_prompt` at the exact same post-render fence.
+    checkpoint.armed.store(true, Ordering::SeqCst);
+    let cold_task = tokio::spawn({
+        let host = host.clone();
+        let agent_id = agent_id.clone();
+        async move {
+            host.preview_public_agent_prompt(
+                &agent_id,
+                "CHECK_COLD_PRUNE_TOMBSTONE_FENCE".into(),
+                AuthorityClass::OperatorInstruction,
+                None,
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), checkpoint.reached.notified()).await?;
+    prune_turn_transcripts_and_turn(&turn2_id)?;
+    checkpoint.release.notify_one();
+
+    let cold_prompt = tokio::time::timeout(Duration::from_secs(5), cold_task)
+        .await??
+        .expect("cold preview retries cleanly after concurrent retention prune");
+    let cold_dump = cold_prompt.render_dump();
+    assert!(
+        !cold_dump.contains("PRUNE_TURN_ONE_USER_551")
+            && !cold_dump.contains("PRUNE_TURN_TWO_USER_552")
+            && !cold_dump.contains("PRUNE_TURN_TWO_ASSISTANT_552"),
+        "Cold Preview must discard pre-prune render when input_evidence_prune_tombstones advances before return"
+    );
+    assert!(cold_dump.contains("SURVIVING_TURN_THREE_USER_553"));
+    assert!(cold_dump.contains("SURVIVING_TURN_THREE_ASSISTANT_553"));
+
+    drop((_refresh, _run_loop));
+    host.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn loaded_and_cold_preview_fail_closed_when_agent_deletion_commits_before_return(
 ) -> Result<()> {
     let (_home, host, _default_runtime) = stage3_host([

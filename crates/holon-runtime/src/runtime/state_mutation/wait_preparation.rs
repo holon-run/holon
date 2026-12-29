@@ -130,7 +130,7 @@ impl RuntimeMutation {
                 match self.capture_scheduling_read(&request) {
                     Ok(_) => {}
                     Err(error) if error.downcast_ref::<SchedulingReadError>().is_some() => {
-                        self.prepare_owner_scheduling_request(&request).await?
+                        self.prepare_owner_scheduling_only_request(&request).await?
                     }
                     Err(error) => return Err(error),
                 }

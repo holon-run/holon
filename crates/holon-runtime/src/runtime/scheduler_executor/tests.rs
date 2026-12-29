@@ -1923,10 +1923,10 @@ async fn conversation_replay_lineage_requires_exact_trusted_source_and_owner() {
         )
         .await
         .unwrap();
-    let inputs = guard.capture_input_evidence().unwrap();
+    let inputs = &read.inputs;
     let planned = executor
         .plan_execution_protocol_claim_from_captured(
-            &inputs,
+            inputs,
             &read.tasks,
             &message,
             &scenario,

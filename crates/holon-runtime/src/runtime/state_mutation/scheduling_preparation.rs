@@ -105,23 +105,152 @@ impl RuntimeMutation {
         &'a mut self,
         capture: &'a SchedulingCaptureRequest,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            let root = self.capture_published_root()?;
-            let scope = self.input_evidence_scope();
-            if let Some(scheduling) = &root.scheduling {
-                anyhow::ensure!(
-                    scheduling.scope() == &scope,
-                    "published Scheduling scope differs"
-                );
-                match scheduling.validate_capture_request(capture) {
-                    Ok(()) => return Ok(()),
-                    Err(error) if error.downcast_ref::<SchedulingReadError>().is_some() => {}
-                    Err(error) => return Err(error),
-                }
+        Box::pin(self.prepare_owner_scheduling_only_request_inner(capture))
+    }
+
+    async fn prepare_owner_scheduling_only_request_inner(
+        &mut self,
+        capture: &SchedulingCaptureRequest,
+    ) -> Result<()> {
+        use crate::{
+            runtime::{
+                resident_scheduling::SCHEDULING_HISTORY_WINDOW, versioned_domain::ScopeLiveness,
+            },
+            runtime_db::{
+                context_inputs::ContextDurableRead,
+                scheduling_snapshot::{
+                    load_scheduling_with_context_scope_tx,
+                    prepare_scheduling_with_context_scope_tx, SchedulingDomainLoadRequest,
+                },
+                write_queue::RuntimeDbWriteContext,
+            },
+        };
+
+        let root = self.capture_published_root()?;
+        anyhow::ensure!(
+            root.state.as_ref() == &self.candidate.state,
+            "Scheduling preparation cannot publish a private candidate"
+        );
+        let scope = self.input_evidence_scope();
+        if let Some(scheduling) = &root.scheduling {
+            anyhow::ensure!(
+                scheduling.scope() == &scope,
+                "published Scheduling scope differs"
+            );
+            match scheduling.validate_capture_request(capture) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.downcast_ref::<SchedulingReadError>().is_some() => {}
+                Err(error) => return Err(error),
             }
-            drop(root);
-            self.reload_owner_scheduling_request(capture).await
-        })
+        }
+        // Owner publications always preserve the full history window so a
+        // narrow `history_limit: 0` caller never shrinks shared coverage.
+        let widened_capture = SchedulingCaptureRequest {
+            include_live: capture.include_live,
+            history_limit: SCHEDULING_HISTORY_WINDOW,
+            required_keys: capture.required_keys.clone(),
+        };
+        let (_, record_limit, byte_limit) = self.context_input_evidence_policy()?;
+        let load_request = SchedulingDomainLoadRequest {
+            capture: widened_capture,
+            record_limit,
+            byte_limit,
+        };
+        let db = &self.runtime.inner.runtime_db;
+        let budget = &self.runtime.inner.input_evidence_budget;
+        let read_once = || {
+            db.read_for_preparation_labelled("scheduling.prepare_owner_only", |tx| {
+                let scope_read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
+                let facts = scope_read.facts();
+                anyhow::ensure!(
+                    facts.state.as_deref() == Some(root.state.as_ref())
+                        && facts.control_revision.is_some(),
+                    "Scheduling preparation canonical State differs from the published root"
+                );
+                let identity = facts
+                    .identity
+                    .as_ref()
+                    .context("Scheduling preparation identity missing")?;
+                anyhow::ensure!(
+                    identity.agent_id == scope.agent_id
+                        && identity.incarnation == scope.identity_incarnation,
+                    "Scheduling preparation incarnation differs"
+                );
+                let liveness = if identity.status == crate::types::AgentRegistryStatus::Deleting {
+                    ScopeLiveness::ActiveOrDeletingRecovery
+                } else {
+                    ScopeLiveness::ActiveOnly
+                };
+                let loaded = load_scheduling_with_context_scope_tx(
+                    tx,
+                    &scope,
+                    &load_request,
+                    budget,
+                    liveness,
+                    &scope_read,
+                )?
+                .require_current()?;
+                anyhow::ensure!(
+                    loaded.facts.identity == facts.identity
+                        && loaded.facts.state == facts.state
+                        && loaded.facts.control_revision == facts.control_revision,
+                    "Scheduling preparation domains differ from the same read view"
+                );
+                Ok(loaded.resident)
+            })
+        };
+        let mut loaded = read_once();
+        if loaded.as_ref().err().is_some_and(|error| {
+            matches!(
+                error.downcast_ref::<SchedulingReadError>(),
+                Some(SchedulingReadError::IncompleteLive)
+            )
+        }) {
+            db.transaction_with_context(
+                RuntimeDbWriteContext::sync(
+                    "runtime_db.scheduling_preparation",
+                    "scheduling_qualification",
+                ),
+                |tx| {
+                    let scope_read = ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
+                    let facts = scope_read.facts();
+                    anyhow::ensure!(
+                        facts.state.as_deref() == Some(root.state.as_ref())
+                            && facts.control_revision.is_some(),
+                        "Scheduling qualification canonical State differs from the published root"
+                    );
+                    let identity = facts
+                        .identity
+                        .as_ref()
+                        .context("Scheduling qualification identity missing")?;
+                    anyhow::ensure!(
+                        identity.agent_id == scope.agent_id
+                            && identity.incarnation == scope.identity_incarnation,
+                        "Scheduling qualification incarnation differs"
+                    );
+                    let liveness = if identity.status == crate::types::AgentRegistryStatus::Deleting
+                    {
+                        ScopeLiveness::ActiveOrDeletingRecovery
+                    } else {
+                        ScopeLiveness::ActiveOnly
+                    };
+                    prepare_scheduling_with_context_scope_tx(
+                        tx,
+                        &scope,
+                        &load_request,
+                        budget,
+                        liveness,
+                        &scope_read,
+                    )?
+                    .require_current()?;
+                    Ok(())
+                },
+            )?;
+            loaded = read_once();
+        }
+        let scheduling = loaded?;
+        self.publish_prepared_scheduling_only(&root, scheduling)
+            .await
     }
 
     #[inline(never)]
@@ -136,15 +265,22 @@ impl RuntimeMutation {
         &mut self,
         capture: &SchedulingCaptureRequest,
     ) -> Result<()> {
-        use crate::runtime_db::{
-            context_inputs::ContextDurableRead,
-            scheduling_snapshot::{
-                prepare_original_scheduling_recovery_snapshot_tx,
-                prepare_scheduling_domain_snapshot_tx, SchedulingDomainLoadRequest,
+        use crate::{
+            runtime::resident_scheduling::SCHEDULING_HISTORY_WINDOW,
+            runtime_db::{
+                context_inputs::ContextDurableRead,
+                scheduling_snapshot::{
+                    prepare_original_scheduling_recovery_snapshot_tx,
+                    prepare_scheduling_domain_snapshot_tx, SchedulingDomainLoadRequest,
+                },
             },
         };
 
         let root = self.capture_published_root()?;
+        anyhow::ensure!(
+            root.state.as_ref() == &self.candidate.state,
+            "Scheduling reload cannot publish a private candidate"
+        );
         let scope = self.input_evidence_scope();
         if let Some(scheduling) = &root.scheduling {
             anyhow::ensure!(
@@ -154,7 +290,11 @@ impl RuntimeMutation {
         }
         let (_, record_limit, byte_limit) = self.context_input_evidence_policy()?;
         let load_request = SchedulingDomainLoadRequest {
-            capture: capture.clone(),
+            capture: SchedulingCaptureRequest {
+                include_live: capture.include_live,
+                history_limit: SCHEDULING_HISTORY_WINDOW,
+                required_keys: capture.required_keys.clone(),
+            },
             record_limit,
             byte_limit,
         };
@@ -198,6 +338,15 @@ impl RuntimeMutation {
             );
             Ok(prepared.resident)
         })?;
+        self.publish_prepared_scheduling_only(&root, scheduling)
+            .await
+    }
+
+    async fn publish_prepared_scheduling_only(
+        &mut self,
+        root: &super::super::resident_state::AgentSnapshot,
+        scheduling: super::super::resident_scheduling::ResidentSchedulingDomain,
+    ) -> Result<()> {
         let current = self.reservations[self.primary_index]
             .capture_ready_snapshot()?
             .context("Scheduling reload lost its published root")?;

@@ -402,17 +402,18 @@ async fn idle_scheduler_prepares_its_window_and_replans_new_queue_input() -> Res
         error.downcast_ref::<crate::runtime::resident_input_evidence::InputEvidenceReadError>(),
         Some(crate::runtime::resident_input_evidence::InputEvidenceReadError::WindowNotPrepared)
     ));
-    drop(runtime.prepare_idle_scheduler_projection().await?.unwrap());
-    let mutation = runtime.begin_mutation().await?;
-    assert!(mutation
-        .capture_input_evidence()?
+    let prepared = runtime.prepare_idle_scheduler_projection().await?.unwrap();
+    assert!(prepared
+        .inputs
         .window(
             &InputWindowSelector::RecentBriefs,
             crate::runtime::scheduler::SCHEDULER_BRIEF_LIMIT,
         )?
         .is_empty());
-    drop(mutation);
-    drop(runtime.capture_scheduler_projection().await?);
+    // Stage 4 (#6049): `prepare_scheduler_read` acquires its narrow `RecentBriefs`
+    // cut directly via `DEFERRED` SQLite + `VersionedEvidenceCache` without
+    // mutating or overwriting `AgentSnapshot.input_evidence`.
+    assert!(runtime.capture_scheduler_projection().await.is_err());
 
     runtime
         .enqueue(MessageEnvelope::new(

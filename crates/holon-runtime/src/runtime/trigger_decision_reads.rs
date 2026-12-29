@@ -67,7 +67,7 @@ impl RuntimeHandle {
             Err(error) if command_scheduling_needs_preparation(&error) => {
                 // Preparation replaces the shared domain, including its history coverage.
                 if let Err(prep_error) = owner
-                    .prepare_owner_scheduling_request(&SchedulingCaptureRequest::current())
+                    .prepare_owner_scheduling_only_request(&SchedulingCaptureRequest::current())
                     .await
                 {
                     if super::versioned_domain::DomainDrift::has_scheduling_drift(&prep_error) {

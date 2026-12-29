@@ -119,14 +119,6 @@ fn required_domains(mutation: &state_mutation::RuntimeMutation) -> Result<()> {
     let root = mutation.capture_published_root()?;
     root.tasks.as_ref().ok_or(TaskReadError::IncompleteActive)?;
     root.work.as_ref().ok_or(WorkReadError::IncompleteLive)?;
-    root.input_evidence.as_ref().ok_or_else(|| {
-        resident_input_evidence::InputEvidenceReadError::NeedsPreparation(
-            resident_input_evidence::InputEvidenceKey::new(
-                resident_input_evidence::InputEvidenceFamily::Message,
-                "TaskResult route",
-            ),
-        )
-    })?;
     Ok(())
 }
 fn capture_domains(
@@ -138,12 +130,8 @@ fn capture_domains(
     let scope = mutation.input_evidence_scope();
     let work = root.work.as_ref().ok_or(WorkReadError::IncompleteLive)?;
     let tasks = root.tasks.as_ref().ok_or(TaskReadError::IncompleteActive)?;
-    let inputs = root
-        .input_evidence
-        .as_ref()
-        .context("TaskResult Input domain is not prepared")?;
     anyhow::ensure!(
-        work.scope() == &scope && tasks.scope() == &scope && inputs.scope() == &scope,
+        work.scope() == &scope && tasks.scope() == &scope,
         "TaskResult publication scopes differ"
     );
     Ok((

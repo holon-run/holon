@@ -1462,17 +1462,59 @@ impl RuntimeMutation {
                 }) {
                 message.clone()
             } else {
-                use super::resident_input_evidence::{
-                    InputEvidenceFamily as Family, InputEvidenceKey as Key, PreparedInputEvidence,
+                use super::{
+                    resident_input_evidence::{
+                        InputEvidenceFamily as Family, InputEvidenceKey as Key,
+                        PreparedInputEvidence,
+                    },
+                    versioned_domain::ScopeLiveness,
                 };
-                let captured = self.capture_input_evidence()?;
-                let record = captured
-                    .lookup(&Key::new(Family::Message, &entry.message_id))?
-                    .context("pending mutation canonical Message was pruned")?;
-                let PreparedInputEvidence::Message(message) = &record.record else {
-                    bail!("pending Message has a different family");
+                use crate::runtime_db::{
+                    cached_scoped_evidence_reader::CachedScopedEvidenceReader,
+                    context_inputs::ContextDurableRead,
                 };
-                message.clone()
+                let key = Key::new(Family::Message, &entry.message_id);
+                let resident_message = self
+                    .input_evidence
+                    .as_ref()
+                    .and_then(|inputs| inputs.capture().ok())
+                    .and_then(|captured| {
+                        captured.lookup(&key).ok().flatten().and_then(|record| {
+                            match &record.record {
+                                PreparedInputEvidence::Message(message) => Some(message.clone()),
+                                _ => None,
+                            }
+                        })
+                    });
+                match resident_message {
+                    Some(message) => message,
+                    None => {
+                        let scope = self.input_evidence_scope();
+                        let committed_state = self.committed_state();
+                        self.runtime
+                            .inner
+                            .runtime_db
+                            .read_for_preparation_labelled("queue.pending_message_body", |tx| {
+                                let scope_read =
+                                    ContextDurableRead::new(tx, &scope.agent_id).scope_read()?;
+                                anyhow::ensure!(
+                                    scope_read.facts().state.as_deref() == Some(committed_state)
+                                        && scope_read.facts().control_revision.is_some(),
+                                    "pending mutation canonical State changed during Message lookup"
+                                );
+                                let reader = CachedScopedEvidenceReader::new(
+                                    tx,
+                                    scope.clone(),
+                                    &scope_read,
+                                    ScopeLiveness::ActiveOnly,
+                                    scope_read.facts().control_revision,
+                                )?;
+                                reader
+                                    .message_by_id(&entry.message_id)?
+                                    .context("pending mutation canonical Message was pruned")
+                            })?
+                    }
+                }
             };
             queue.command.message_evidence.push(message);
         }

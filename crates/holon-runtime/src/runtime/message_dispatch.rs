@@ -334,12 +334,11 @@ impl RuntimeHandle {
                 self.now(),
             )
             .await?;
-        let inputs = mutation.capture_input_evidence()?;
         let plan = self.build_message_dispatch_plan_from_captured(
             &message,
             prior_closure,
             &read.state,
-            &inputs,
+            &read.inputs,
             &read.work,
             &read.tasks,
         )?;
