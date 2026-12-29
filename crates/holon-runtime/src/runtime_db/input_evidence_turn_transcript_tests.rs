@@ -2,6 +2,132 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
+fn batches_turn_relations_including_empty_turns() -> Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let (_dir, db) = fresh()?;
+    let mut connection = db.connection()?;
+    let reads = Arc::new(AtomicUsize::new(0));
+    connection.authorizer(Some({
+        let reads = reads.clone();
+        move |context: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name: "transcript_entries",
+                column_name: "agent_id",
+                ..
+            } = context.action
+            {
+                reads.fetch_add(1, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }
+    }));
+    let tx = connection.transaction()?;
+    let turns: Vec<_> = (0..513).map(|i| format!("turn-{i}")).collect();
+    qualified_turn_transcript_keys(&tx, &scope(), turns[..1].iter())?;
+    let single = reads.swap(0, Ordering::Relaxed);
+    assert!(single > 0);
+    let sets = qualified_turn_transcript_keys(&tx, &scope(), turns.iter())?;
+    assert_eq!(sets.len(), turns.len());
+    assert!(sets.values().all(BTreeSet::is_empty));
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        single * turns.len().div_ceil(INPUT_PREPARE_PREFETCH_BATCH_SIZE)
+    );
+    Ok(())
+}
+
+#[test]
+fn message_birth_reuses_history_but_not_operator_window() -> Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let (_dir, db) = fresh()?;
+    let mut policy = request(InputWindowSelector::GlobalTurns, 2);
+    policy.windows.push(InputWindowRequest {
+        selector: InputWindowSelector::OwnerTurns {
+            owner: TurnOwner::WorkItem {
+                work_item_id: "owned-work".into(),
+            },
+        },
+        limit: 2,
+    });
+    policy.windows.push(InputWindowRequest {
+        selector: InputWindowSelector::TrustedOperator,
+        limit: 1,
+    });
+    let base = db.transaction(|tx| {
+        let mut turn = TurnRecord::new("agent-a", "turn-1", 1);
+        turn.current_work_item_id = Some("owned-work".into());
+        upsert_turn_record_tx(tx, &turn)?;
+        register_committed_input_evidence_tx(tx, &scope(), &[CanonicalInputEvidence::Turn(turn)])?;
+        Ok(current(load_input_evidence_snapshot_tx(tx, &scope(), &policy)?).resident)
+    })?;
+    assert!(base.coverage().turn_transcript_keys["turn-1"].is_empty());
+    db.transaction(|tx| {
+        let proof = native_birth::NativeInputWriteProof::prepare_tx(tx, &scope(), |visit| {
+            visit(Family::Message, "new")
+        })?
+        .unwrap();
+        let (stored, _) = append_message_tx(tx, &message("new"))?;
+        let mut delta = register_committed_input_evidence_tx(
+            tx,
+            &scope(),
+            &[CanonicalInputEvidence::Message(stored)],
+        )?;
+        proof.finish_delta_tx(tx, &mut delta)
+    })?;
+    let mut connection = db.connection()?;
+    let reads = Arc::new(AtomicUsize::new(0));
+    connection.authorizer(Some({
+        let reads = reads.clone();
+        move |context: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name: "turn_records",
+                column_name: "turn_index",
+                ..
+            }
+            | AuthAction::Read {
+                table_name: "transcript_entries",
+                column_name: "turn_id",
+                ..
+            } = context.action
+            {
+                reads.fetch_add(1, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }
+    }));
+    let tx = connection.transaction()?;
+    let prepare = || {
+        prepare_input_records_inner_tx(
+            &tx,
+            &scope(),
+            Some(&base),
+            policy.borrowed(),
+            None,
+            false,
+            prepare_attribution::Source::Generic,
+        )
+    };
+    let advanced = prepare()?;
+    assert_eq!(
+        advanced
+            .capture()?
+            .window(&InputWindowSelector::TrustedOperator, 1)?[0]
+            .locator
+            .key
+            .id,
+        "new"
+    );
+    // The exact Turn body is still qualified once (reads turn_index).
+    // Neither ORDER BY turn_index window nor the transcript IN list runs.
+    assert_eq!(reads.swap(0, Ordering::Relaxed), 1);
+    // An additional mutation with no birth cannot be attributed to a family.
+    bump_input_evidence_mutation_tx(&tx, "agent-a", 1)?;
+    prepare()?;
+    assert!(reads.load(Ordering::Relaxed) >= 4);
+    Ok(())
+}
+
+#[test]
 fn owner_window_prepares_legacy_turn_selected_by_global_window() -> Result<()> {
     let (_directory, db) = fresh()?;
     let owner = TurnOwner::WorkItem {
@@ -120,7 +246,9 @@ fn turn_transcript_lookup_uses_canonical_scope_and_bounds_history_scans() -> Res
      -> Result<Vec<String>> {
         let tx = connection.transaction()?;
         Ok(
-            qualified_turn_transcript_keys(&tx, scope, &Binding { seed_id: None }, turn, 1)?
+            qualified_turn_transcript_keys(&tx, scope, [turn.to_owned()].iter())?
+                .remove(turn)
+                .unwrap()
                 .into_iter()
                 .map(|key| key.id)
                 .collect(),
@@ -365,12 +493,10 @@ fn committed_transcripts_extend_turn_coverage_without_refreshing_existing_turns(
     for turn_id in [turn.turn_id, successor.turn_id] {
         let cold_keys = db.transaction(|tx| {
             let scope = scope();
-            qualified_turn_transcript_keys(
-                tx,
-                &scope,
-                &binding_on(tx, &scope)?,
-                &turn_id,
-                MAX_RECORDS,
+            Ok(
+                qualified_turn_transcript_keys(tx, &scope, std::iter::once(&turn_id))?
+                    .remove(&turn_id)
+                    .unwrap(),
             )
         })?;
         // A warm capture can still address a known pruned attachment as

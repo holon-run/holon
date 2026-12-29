@@ -350,12 +350,46 @@ fn v157_to_v158_recent_evidence_indexes_skip_backup_and_support_bidirectional_wr
 }
 
 #[test]
+fn v158_to_v159_operator_index_is_additive_and_skips_backup() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    ensure_migration_table(&db)?;
+    for step in MIGRATIONS
+        .iter()
+        .filter(|m| m.version < INPUT_TRUSTED_OPERATOR_INDEX_VERSION)
+    {
+        apply_migration(&mut db, step, |_, _| Ok(()))?;
+    }
+    let plan = inspect_upgrade(&db)?;
+    assert_eq!(plan.current, 158);
+    assert!(!plan.verified_backup);
+    let insert =
+        |db: &Connection, id: &str, seq: i64| {
+            db.execute(
+            "INSERT INTO messages(agent_id,evidence_id,message_seq,created_at,kind,payload_json,
+                                  identity_incarnation,input_evidence_revision)
+             VALUES ('agent',?1,?2,'2026-01-01','test','{}',1,1)", rusqlite::params![id,seq])
+        };
+    insert(&db, "before", 1)?;
+    let step = MIGRATIONS
+        .iter()
+        .find(|m| m.version == INPUT_TRUSTED_OPERATOR_INDEX_VERSION)
+        .unwrap();
+    apply_migration(&mut db, step, |_, _| Ok(()))?;
+    assert!(check_history(&db, step.version, plan.current)?);
+    insert(&db, "after", 2)?;
+    assert_eq!(db.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='idx_messages_input_trusted_operator_scope'",
+        [], |row| row.get::<_, i64>(0))?, 1);
+    Ok(())
+}
+
+#[test]
 fn recent_evidence_indexes_tolerate_missing_tables() -> Result<()> {
     let mut db = Connection::open_in_memory()?;
     seed(&db, 154)?;
     for step in MIGRATIONS
         .iter()
-        .filter(|m| (155..=158).contains(&m.version))
+        .filter(|m| (155..=159).contains(&m.version))
     {
         apply_migration(&mut db, step, |_, _| Ok(()))?;
     }

@@ -517,6 +517,67 @@ fn recent_transcript_canonical_window_excludes_other_generations_and_bounds_work
 }
 
 #[test]
+fn trusted_operator_scoped_plan_avoids_history_and_temp_sort() -> Result<()> {
+    let (_dir, db) = fresh()?;
+    db.transaction(|tx| {
+        let (_, sql, values) =
+            qualified_window_query(&scope(), &InputWindowSelector::TrustedOperator, 2)?;
+        let plan = tx
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+            .query_map(rusqlite::params_from_iter(values), |row| {
+                row.get::<_, String>(3)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .join("\n");
+        assert!(
+            plan.contains("SEARCH r USING INDEX idx_messages_input_trusted_operator_scope"),
+            "{plan}"
+        );
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        eprintln!("{plan}");
+        Ok(())
+    })
+}
+
+#[test]
+fn trusted_operator_index_guards_malformed_queued_history() -> Result<()> {
+    // Exercise the migration on corrupt input without the unrelated v81
+    // anchor, whose own json_extract would reject this fixture at INSERT.
+    let mut db = Connection::open_in_memory()?;
+    ensure_migration_table(&db)?;
+    apply_migration(
+        &mut db,
+        MIGRATIONS.iter().find(|m| m.version == 155).unwrap(),
+    )?;
+    db.execute_batch(r#"
+        CREATE TABLE messages(agent_id TEXT,identity_incarnation INTEGER,evidence_id TEXT,
+            message_seq INTEGER,created_at TEXT,payload_json TEXT);
+        CREATE TABLE queue_entries(message_id TEXT,status TEXT);
+        CREATE TABLE input_evidence_prune_tombstones(agent_id TEXT,identity_incarnation INTEGER,family TEXT,record_id TEXT);
+        INSERT INTO messages VALUES ('agent-a',1,'bad',3,'now','{');
+        INSERT INTO queue_entries VALUES ('bad','queued'),('pending','queued');
+    "#)?;
+    apply_migration(
+        &mut db,
+        MIGRATIONS.iter().find(|m| m.version == 159).unwrap(),
+    )?;
+    let tx = db.transaction()?;
+    tx.execute_batch(r#"INSERT INTO messages VALUES
+        ('agent-a',1,'bad-after',4,'now','{'),
+        ('agent-a',1,'pending',2,'now','{"authority_class":"trusted_operator","origin":{"kind":"operator"}}'),
+        ('agent-a',1,'visible',1,'now','{"authority_class":"operator_instruction","origin":{"kind":"operator"}}');"#)?;
+    let keys = qualified_window_keys(
+        &tx,
+        &scope(),
+        &Binding { seed_id: None },
+        &InputWindowSelector::TrustedOperator,
+        2,
+    )?;
+    assert_eq!(keys, [Key::new(Family::Message, "visible")]);
+    Ok(())
+}
+
+#[test]
 fn trusted_operator_window_stops_after_visible_head_and_lookahead() -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

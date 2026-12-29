@@ -5406,6 +5406,11 @@ ALTER TABLE provider_quota_incidents
         name: RECENT_EVIDENCE_INDEXES_NAME,
         sql: "",
     },
+    Migration {
+        version: INPUT_TRUSTED_OPERATOR_INDEX_VERSION,
+        name: INPUT_TRUSTED_OPERATOR_INDEX_NAME,
+        sql: "",
+    },
 ];
 
 pub const DEAD_LEGACY_TABLES_RETIREMENT_VERSION: i64 = 143;
@@ -5433,6 +5438,8 @@ pub const WORKSPACE_STATE_EXECUTION_ROOT_INDEXES_NAME: &str =
     "workspace_state_execution_root_indexes";
 pub const RECENT_EVIDENCE_INDEXES_VERSION: i64 = 158;
 pub const RECENT_EVIDENCE_INDEXES_NAME: &str = "recent_evidence_indexes";
+pub const INPUT_TRUSTED_OPERATOR_INDEX_VERSION: i64 = 159;
+pub const INPUT_TRUSTED_OPERATOR_INDEX_NAME: &str = "input_trusted_operator_index";
 
 /// Durable safe-point injection requests for the pending-queue management
 /// API (#5859). A request is an ordering hint only: delivery still goes
@@ -6621,6 +6628,21 @@ fn apply_migration_transaction(
     }
     if migration.name == RECENT_EVIDENCE_INDEXES_NAME {
         migrate_recent_evidence_indexes(transaction)?;
+    }
+    if migration.name == INPUT_TRUSTED_OPERATOR_INDEX_NAME
+        && table_exists_internal(transaction, "messages")?
+    {
+        // Keep the guarded expression identical to window_query. The legacy
+        // operator anchor has different authority and tie-break contracts.
+        transaction.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_messages_input_trusted_operator_scope
+             ON messages(agent_id, identity_incarnation, message_seq DESC, created_at DESC, evidence_id DESC)
+             WHERE identity_incarnation IS NOT NULL AND message_seq IS NOT NULL
+               AND CASE WHEN json_valid(payload_json) THEN
+                 json_extract(payload_json,'$.authority_class') IN ('operator_instruction','trusted_operator')
+                 AND json_extract(payload_json,'$.origin.kind')='operator'
+               ELSE 0 END;",
+        )?;
     }
     if migration.version >= MIGRATION_COMPATIBILITY_VERSION {
         transaction.execute(
