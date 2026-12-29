@@ -52,6 +52,10 @@ The authorization server metadata advertises `scopes_supported: ["mcp", "read",
 
 ### Manual CLI setup (older Holon builds or pre-registered `client_id`)
 
+Older Holon builds **without** #6068 reject `auth.deviceCode` in `0.1.1`'s
+manifest; those builds must install and bind `weibo@0.1.0` (`--version 0.1.0`).
+Only Holon builds including #6068 can install `weibo@0.1.1`.
+
 If you are on an older Holon build without #6068 or prefer a pre-registered
 public client, register once and run the CLI Device Code login:
 
@@ -70,7 +74,11 @@ holon config credentials oauth login weibo \
   --device-authorization-endpoint https://open.weibo.com/cli/api/oauth/device/code \
   --client-id "$cid"
 
-# 3. Install the catalog package and bind the credential profile.
+# 3a. On older Holon builds without #6068 (pin 0.1.0; older builds reject 0.1.1's auth.deviceCode):
+holon config connector install weibo --version 0.1.0
+holon config connector add weibo --package weibo@0.1.0 --credential weibo
+
+# 3b. On Holon builds including #6068 (when using a pre-registered client_id with 0.1.1):
 holon config connector install weibo --version 0.1.1
 holon config connector add weibo --package weibo@0.1.1 --credential weibo
 ```
