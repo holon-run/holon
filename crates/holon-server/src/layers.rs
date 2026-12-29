@@ -21,7 +21,10 @@ use tracing::{error, info, warn, Span};
 
 use crate::{
     error::{runtime_error_domain_str, scope_http_error_metadata, HttpServerErrorMetadata},
-    response::{add_retry_after_to_service_unavailable, is_slow_or_large_response},
+    response::{
+        add_retry_after_to_service_unavailable, classify_slow_or_large_response,
+        large_response_warn_bytes,
+    },
 };
 
 mod in_flight;
@@ -190,24 +193,35 @@ where
                                 delivery_id = metadata.delivery_id.as_deref(),
                                 "HTTP 5xx response"
                             );
-                        } else if is_slow_or_large_response(elapsed, response_bytes) {
-                            warn!(
-                                target: "holon::http",
-                                status = status.as_u16(),
-                                elapsed_ms,
-                                response_bytes,
-                                in_flight,
-                                "slow or large HTTP response"
-                            );
                         } else {
-                            info!(
-                                target: "holon::http",
-                                status = status.as_u16(),
-                                elapsed_ms,
-                                response_bytes,
-                                in_flight,
-                                "HTTP response"
-                            );
+                            let route = response
+                                .extensions()
+                                .get::<HttpRequestCorrelation>()
+                                .map(|c| c.route.as_str())
+                                .unwrap_or("<unmatched>");
+                            if let Some(reason) =
+                                classify_slow_or_large_response(route, elapsed, response_bytes)
+                            {
+                                warn!(
+                                    target: "holon::http",
+                                    status = status.as_u16(),
+                                    reason = reason.as_str(),
+                                    elapsed_ms,
+                                    response_bytes,
+                                    large_threshold_bytes = large_response_warn_bytes(route),
+                                    in_flight,
+                                    "slow or large HTTP response"
+                                );
+                            } else {
+                                info!(
+                                    target: "holon::http",
+                                    status = status.as_u16(),
+                                    elapsed_ms,
+                                    response_bytes,
+                                    in_flight,
+                                    "HTTP response"
+                                );
+                            }
                         }
                     },
                 )

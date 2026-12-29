@@ -8,21 +8,70 @@ use axum::{
     response::{IntoResponse, Response as AxumResponse},
 };
 
-const HTTP_SLOW_RESPONSE_WARN_AFTER: Duration = Duration::from_secs(2);
-const HTTP_LARGE_RESPONSE_WARN_BYTES: usize = 128 * 1024;
+pub(crate) const HTTP_SLOW_RESPONSE_WARN_AFTER: Duration = Duration::from_secs(2);
+pub(crate) const HTTP_LARGE_RESPONSE_WARN_BYTES: usize = 128 * 1024;
+/// Aggregate roster/catalog endpoints routinely serialize to ~200–300 KiB on
+/// ~85-agent installations. Warn at 2 MiB (half of the 4 MiB roster snapshot
+/// hard cap) so normal polling stays quiet while anomalous multi-MiB payloads
+/// still surface.
+pub(crate) const HTTP_AGGREGATE_LARGE_RESPONSE_WARN_BYTES: usize = 2 * 1024 * 1024;
 
-pub(crate) fn is_slow_or_large_response(elapsed: Duration, bytes: Option<usize>) -> bool {
-    elapsed >= HTTP_SLOW_RESPONSE_WARN_AFTER
-        || bytes.is_some_and(|size| size >= HTTP_LARGE_RESPONSE_WARN_BYTES)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponseWarnReason {
+    Slow,
+    Large,
+    SlowAndLarge,
+}
+
+impl ResponseWarnReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Slow => "slow",
+            Self::Large => "large",
+            Self::SlowAndLarge => "slow_and_large",
+        }
+    }
+}
+
+fn normalized_api_route(route: &str) -> &str {
+    if route.starts_with("/api/") {
+        &route[4..]
+    } else {
+        route
+    }
+}
+
+pub(crate) fn large_response_warn_bytes(route: &str) -> usize {
+    match normalized_api_route(route) {
+        "/agents/snapshot" | "/agents/list" | "/models" => HTTP_AGGREGATE_LARGE_RESPONSE_WARN_BYTES,
+        _ => HTTP_LARGE_RESPONSE_WARN_BYTES,
+    }
+}
+
+pub(crate) fn classify_slow_or_large_response(
+    route: &str,
+    elapsed: Duration,
+    bytes: Option<usize>,
+) -> Option<ResponseWarnReason> {
+    let is_slow = elapsed >= HTTP_SLOW_RESPONSE_WARN_AFTER;
+    let is_large = bytes.is_some_and(|size| size >= large_response_warn_bytes(route));
+    match (is_slow, is_large) {
+        (false, false) => None,
+        (true, false) => Some(ResponseWarnReason::Slow),
+        (false, true) => Some(ResponseWarnReason::Large),
+        (true, true) => Some(ResponseWarnReason::SlowAndLarge),
+    }
 }
 
 pub fn warn_if_slow_json_response(route: &'static str, build_elapsed: Duration, bytes: usize) {
-    if is_slow_or_large_response(build_elapsed, Some(bytes)) {
+    if let Some(reason) = classify_slow_or_large_response(route, build_elapsed, Some(bytes)) {
         tracing::warn!(
             target: "holon::http",
             route,
+            reason = reason.as_str(),
             handler_build_ms = build_elapsed.as_millis() as u64,
             response_bytes = bytes,
+            large_threshold_bytes = large_response_warn_bytes(route),
             "large or slow HTTP JSON payload built"
         );
     }

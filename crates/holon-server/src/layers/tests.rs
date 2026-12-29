@@ -511,3 +511,174 @@ async fn unified_5xx_logging_covers_upstream_metadata_fallback_and_forbids_leaks
         );
     }
 }
+
+#[tokio::test]
+async fn trace_layer_uses_route_aware_slow_and_large_thresholds() {
+    use crate::response::{
+        HTTP_AGGREGATE_LARGE_RESPONSE_WARN_BYTES, HTTP_LARGE_RESPONSE_WARN_BYTES,
+        HTTP_SLOW_RESPONSE_WARN_AFTER,
+    };
+    use holon_config::ApiCorsConfigFile;
+
+    let normal_aggregate_body = Bytes::from(vec![b'a'; 300 * 1024]);
+    let upper_normal_aggregate_body = Bytes::from(vec![b'b'; 500 * 1024]);
+    let oversized_aggregate_body =
+        Bytes::from(vec![b'c'; HTTP_AGGREGATE_LARGE_RESPONSE_WARN_BYTES]);
+    let oversized_entity_body = Bytes::from(vec![b'd'; HTTP_LARGE_RESPONSE_WARN_BYTES]);
+
+    fn sized_response(body: Bytes) -> Response<Body> {
+        let len = body.len().to_string();
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(axum::http::header::CONTENT_LENGTH, len)
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    let api = Router::new()
+        .route(
+            "/agents/snapshot",
+            get({
+                let body = normal_aggregate_body.clone();
+                move || {
+                    let body = body.clone();
+                    async move { sized_response(body) }
+                }
+            }),
+        )
+        .route(
+            "/agents/list",
+            get({
+                let body = upper_normal_aggregate_body.clone();
+                move || {
+                    let body = body.clone();
+                    async move { sized_response(body) }
+                }
+            }),
+        )
+        .route(
+            "/models",
+            get({
+                let body = normal_aggregate_body.clone();
+                move || {
+                    let body = body.clone();
+                    async move { sized_response(body) }
+                }
+            }),
+        )
+        .route(
+            "/agents/{agent_id}/state",
+            get({
+                let body = oversized_entity_body.clone();
+                move || {
+                    let body = body.clone();
+                    async move { sized_response(body) }
+                }
+            }),
+        );
+
+    let app = super::apply_http_layers(
+        Router::new().nest("/api", api).route(
+            "/agents/snapshot",
+            get({
+                let body = oversized_aggregate_body.clone();
+                move || {
+                    let body = body.clone();
+                    async move { sized_response(body) }
+                }
+            }),
+        ),
+        &ApiCorsConfigFile::default(),
+    );
+
+    let capture = CaptureSubscriber::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+
+    // Fast aggregate routes (300–500 KiB) must not emit WARN.
+    for uri in ["/api/agents/snapshot", "/api/agents/list", "/api/models"] {
+        let response = app.clone().oneshot(get_request(uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let fast_events = capture.events.lock().unwrap().clone();
+    assert!(
+        fast_events
+            .iter()
+            .all(|event| event.level != tracing::Level::WARN),
+        "fast aggregate responses must not emit WARN: {fast_events:#?}"
+    );
+    let fast_info_bytes: Vec<&str> = fast_events
+        .iter()
+        .filter(|event| event.level == tracing::Level::INFO && event.target == "holon::http")
+        .filter_map(|event| event.fields.get("response_bytes").map(String::as_str))
+        .collect();
+    assert_eq!(
+        fast_info_bytes,
+        vec![
+            normal_aggregate_body.len().to_string(),
+            upper_normal_aggregate_body.len().to_string(),
+            normal_aggregate_body.len().to_string(),
+        ],
+        "expected TraceLayer to observe Content-Length for fast aggregate routes"
+    );
+
+    // Oversized aggregate response (2 MiB) on unprefixed route must emit WARN.
+    let response = app
+        .clone()
+        .oneshot(get_request("/agents/snapshot"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Single-entity route at 128 KiB must still emit WARN.
+    let response = app
+        .clone()
+        .oneshot(get_request("/api/agents/a1/state"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Slow response (>= 2s) on an aggregate route must still emit WARN.
+    let slow_app = super::apply_http_layers(
+        Router::new().nest(
+            "/api",
+            Router::new().route(
+                "/agents/snapshot",
+                get(|| async {
+                    tokio::time::sleep(
+                        HTTP_SLOW_RESPONSE_WARN_AFTER + std::time::Duration::from_millis(20),
+                    )
+                    .await;
+                    StatusCode::OK
+                }),
+            ),
+        ),
+        &ApiCorsConfigFile::default(),
+    );
+    let response = slow_app
+        .oneshot(get_request("/api/agents/snapshot"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let events = capture.events.lock().unwrap().clone();
+    let warns: Vec<_> = events
+        .iter()
+        .filter(|event| event.level == tracing::Level::WARN)
+        .collect();
+    assert_eq!(warns.len(), 3, "expected 3 WARN events, got: {warns:#?}");
+
+    assert_eq!(warns[0].target, "holon::http");
+    assert_eq!(warns[0].fields["reason"], "large");
+    assert_eq!(
+        warns[0].fields["large_threshold_bytes"],
+        HTTP_AGGREGATE_LARGE_RESPONSE_WARN_BYTES.to_string()
+    );
+    assert_eq!(warns[1].target, "holon::http");
+    assert_eq!(warns[1].fields["reason"], "large");
+    assert_eq!(
+        warns[1].fields["large_threshold_bytes"],
+        HTTP_LARGE_RESPONSE_WARN_BYTES.to_string()
+    );
+    assert_eq!(warns[2].target, "holon::http");
+    assert_eq!(warns[2].fields["reason"], "slow");
+}
