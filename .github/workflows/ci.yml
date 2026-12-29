@@ -1253,8 +1253,10 @@ jobs:
     needs: changes
     if: github.event_name != 'push' && (needs.changes.outputs.runtime_tests_only == 'true' || needs.changes.outputs.full_sweep == 'true' || needs.changes.outputs.rust_sweep == 'true' || needs.changes.outputs.root_rust == 'true' || (needs.changes.outputs.rust == 'true' && needs.changes.outputs.rust_crates != '[]'))
     runs-on: ubuntu-latest
-    # Temporarily allow lib-a to finish the full sweep (see #4944).
-    timeout-minutes: ${{ matrix.shard == 'lib-a' && 75 || 60 }}
+    # Temporarily allow the lib shards to finish the full sweep on a cold
+    # build cache (see #4944, #6094). Measured 2026-12-29: compile ~15 min
+    # (lib-a) / ~13 min (lib-b); test execution ~65 min / ~50 min.
+    timeout-minutes: ${{ matrix.shard == 'lib-a' && 95 || (matrix.shard == 'lib-b' && 75 || 60) }}
     strategy:
       fail-fast: false
       matrix:
