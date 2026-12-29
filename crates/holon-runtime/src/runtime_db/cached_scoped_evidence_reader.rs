@@ -447,6 +447,54 @@ impl<'a> CachedScopedEvidenceReader<'a> {
         Ok(self)
     }
 
+    /// Verifies inside `self.tx` that `work_scope == self.scope` and
+    /// `work_domain_current` has `revision == Some(expected_revision)`.
+    pub(crate) fn with_work_revision(
+        self,
+        work_scope: &InputEvidenceScope,
+        expected_revision: u64,
+    ) -> Result<Self> {
+        ensure!(
+            work_scope == &self.scope,
+            "scoped evidence reader Work attachment scope mismatch"
+        );
+        let actual =
+            current_domain_revision_tx(self.tx, "work_domain_current", &self.scope.agent_id)?;
+        if actual != Some(expected_revision) {
+            return Err(ScopedEvidenceReadError::WorkPublicationMismatch {
+                scope: self.scope,
+                expected: expected_revision,
+                actual,
+            }
+            .into());
+        }
+        Ok(self)
+    }
+
+    /// Verifies inside `self.tx` that `task_scope == self.scope` and
+    /// `task_domain_current` has `revision == Some(expected_revision)`.
+    pub(crate) fn with_task_revision(
+        self,
+        task_scope: &InputEvidenceScope,
+        expected_revision: u64,
+    ) -> Result<Self> {
+        ensure!(
+            task_scope == &self.scope,
+            "scoped evidence reader Task attachment scope mismatch"
+        );
+        let actual =
+            current_domain_revision_tx(self.tx, "task_domain_current", &self.scope.agent_id)?;
+        if actual != Some(expected_revision) {
+            return Err(ScopedEvidenceReadError::TaskPublicationMismatch {
+                scope: self.scope,
+                expected: expected_revision,
+                actual,
+            }
+            .into());
+        }
+        Ok(self)
+    }
+
     /// Verifies inside `self.tx` that `scheduling_scope == self.scope` and
     /// `scheduling_domain_current` has `revision == Some(expected_revision)`.
     pub(crate) fn with_scheduling_revision(

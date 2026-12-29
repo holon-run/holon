@@ -180,19 +180,23 @@ impl crate::runtime::RuntimeHandle {
         read.inputs
             .validate_binding(&read.tasks.scope, &self.inner.input_evidence_budget)?;
         let count = read.tools().count();
-        let mut connection = self.runtime_db().connection()?;
-        let transaction = connection.transaction()?;
-        let mut tools = Vec::with_capacity(count);
-        for accepted in &read.inputs.records {
-            if matches!(accepted.record, PreparedInputEvidence::ToolExecution(_)) {
-                tools.push(
-                    crate::runtime_db::input_evidence_snapshot::qualified_tool_body_on(
-                        &transaction,
-                        accepted,
-                    )?,
-                );
-            }
-        }
+        let mut tools = self.runtime_db().read_for_preparation_labelled(
+            "run_once.tool_bodies",
+            |transaction| {
+                let mut tools = Vec::with_capacity(count);
+                for accepted in &read.inputs.records {
+                    if matches!(accepted.record, PreparedInputEvidence::ToolExecution(_)) {
+                        tools.push(
+                            crate::runtime_db::input_evidence_snapshot::qualified_tool_body_on(
+                                transaction,
+                                accepted,
+                            )?,
+                        );
+                    }
+                }
+                Ok(tools)
+            },
+        )?;
         tools.sort_by(|left, right| {
             left.created_at
                 .cmp(&right.created_at)
@@ -264,119 +268,156 @@ impl crate::runtime::RuntimeHandle {
         session: &TaskBirthSession,
         statuses: bool,
     ) -> Result<RunOnceRead> {
-        let root = self
-            .inner
-            .mutation_owner
-            .capture()?
-            .context("RunOnce root is unpublished")?;
-        self.validate_task_birth_session_from_root(session, &root)?;
-        let domain = root.tasks.as_ref().ok_or(TaskReadError::IncompleteActive)?;
-        let inputs = root
-            .input_evidence
-            .as_ref()
-            .context("RunOnce Input domain is unpublished")?;
-        anyhow::ensure!(
-            inputs.scope() == domain.scope(),
-            "RunOnce Task/Input scope differs"
-        );
-        let inputs = inputs.capture_birth_inputs(
-            session.input_lease.selection(),
-            &self.inner.input_evidence_budget,
-        )?;
-        let current = root
-            .current
-            .as_ref()
-            .and_then(|current| current.query.as_ref())
-            .context("RunOnce Current query is unpublished")?
-            .capture(
-                session.current_lease.selection(),
-                &self.inner.input_evidence_budget,
-            )?;
-        let tasks = if statuses {
-            // References choose existing qualified Task bodies, never hydrate
-            // canonical rows or turn an unobserved address into an empty set.
-            let selection = TaskQuerySelection {
-                birth_after: Some(session.cursor),
-                required_keys: referenced_task_ids(&inputs, &current)
-                    .map(|id| TaskKey::new(TaskFamily::Task, id))
-                    .collect(),
-                ..Default::default()
-            };
-            domain.capture_query(&selection)?
-        } else {
-            domain.capture_query(session.lease.selection())?
-        };
-        let output_heads = if statuses {
-            let active_ids: Vec<&str> = tasks
-                .records
-                .iter()
-                .filter_map(|record| match &record.fact {
-                    crate::runtime::resident_task::CanonicalTaskFact::Task(task)
-                        if !matches!(
-                            task.status,
-                            crate::types::TaskStatus::Completed
-                                | crate::types::TaskStatus::Failed
-                                | crate::types::TaskStatus::Cancelled
-                                | crate::types::TaskStatus::Interrupted
-                                | crate::types::TaskStatus::Cancelling
-                        ) =>
-                    {
-                        Some(task.id.as_str())
-                    }
-                    _ => None,
-                })
-                .collect();
-            if active_ids.is_empty() {
-                Some(crate::runtime::resident_task::TaskOutputCoverage {
-                    window: Some(crate::runtime::resident_task::TaskOutputWindowObservation {
-                        message_ids: Vec::new(),
-                        is_exhaustive: true,
-                    }),
-                    heads: std::collections::BTreeMap::new(),
-                })
-            } else {
-                let limits = self.inner.input_evidence_budget.limits();
-                let byte_limit = usize::try_from(
-                    limits
-                        .history_per_agent_bytes
-                        .checked_add(limits.pending_per_agent_bytes)
-                        .context("RunOnce status combined limit overflow")?,
+        const RUN_ONCE_PUBLICATION_RETRIES: usize = 3;
+        for attempt in 0..=RUN_ONCE_PUBLICATION_RETRIES {
+            let root = self
+                .inner
+                .mutation_owner
+                .capture()?
+                .context("RunOnce root is unpublished")?;
+            self.validate_task_birth_session_from_root(session, &root)?;
+            let domain = root.tasks.as_ref().ok_or(TaskReadError::IncompleteActive)?;
+            let current = root
+                .current
+                .as_ref()
+                .and_then(|current| current.query.as_ref())
+                .context("RunOnce Current query is unpublished")?
+                .capture(
+                    session.current_lease.selection(),
+                    &self.inner.input_evidence_budget,
                 )?;
-                let record_limit = usize::try_from(limits.record_limit)?;
-                let request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
-                    recovery_at: None,
-                    query: Default::default(),
-                    capture: Default::default(),
-                    record_limit,
-                    byte_limit,
-                };
-                Some(self.runtime_db().read_for_preparation(|tx| {
-                    crate::runtime_db::task_snapshot::validate_run_once_input_cut_tx(
+            let limits = self.inner.input_evidence_budget.limits();
+            let byte_limit = usize::try_from(
+                limits
+                    .history_per_agent_bytes
+                    .checked_add(limits.pending_per_agent_bytes)
+                    .context("RunOnce status combined limit overflow")?,
+            )?;
+            let record_limit = usize::try_from(limits.record_limit)?;
+            let cut = self.runtime_db().read_for_preparation_labelled(
+                "run_once.capture_birth_inputs",
+                |tx| {
+                    let scope_read = crate::runtime_db::context_inputs::ContextDurableRead::new(
                         tx,
-                        &tasks.scope,
-                        &inputs,
-                    )?;
-                    crate::runtime_db::task_snapshot::observe_authorized_task_output_heads_tx(
-                        tx,
-                        &root.state,
-                        &tasks,
-                        &active_ids,
-                        &request,
-                        &self.inner.input_evidence_budget,
+                        &domain.scope().agent_id,
                     )
-                })?)
+                    .scope_read()?;
+                    if scope_read.facts().state.as_deref() != Some(root.state.as_ref())
+                        || scope_read.facts().control_revision.is_none()
+                    {
+                        return Ok(None);
+                    }
+                    if crate::runtime_db::cached_scoped_evidence_reader::CachedScopedEvidenceReader::new(
+                        tx,
+                        domain.scope().clone(),
+                        &scope_read,
+                        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+                        scope_read.facts().control_revision,
+                    )?
+                    .with_task_revision(domain.scope(), domain.coverage().revision)
+                    .is_err()
+                    {
+                        return Ok(None);
+                    }
+                    let inputs =
+                        crate::runtime_db::input_evidence_snapshot::prepare_captured_birth_inputs_tx(
+                            tx,
+                            domain.scope(),
+                            session.input_lease.selection(),
+                            &scope_read,
+                            &self.inner.input_evidence_budget,
+                        )?;
+                    let tasks = if statuses {
+                        // References choose existing qualified Task bodies, never hydrate
+                        // canonical rows or turn an unobserved address into an empty set.
+                        let selection = TaskQuerySelection {
+                            birth_after: Some(session.cursor),
+                            required_keys: referenced_task_ids(&inputs, &current)
+                                .map(|id| TaskKey::new(TaskFamily::Task, id))
+                                .collect(),
+                            ..Default::default()
+                        };
+                        domain.capture_query(&selection)?
+                    } else {
+                        domain.capture_query(session.lease.selection())?
+                    };
+                    let output_heads = if statuses {
+                        let active_ids: Vec<&str> = tasks
+                            .records
+                            .iter()
+                            .filter_map(|record| match &record.fact {
+                                crate::runtime::resident_task::CanonicalTaskFact::Task(task)
+                                    if !matches!(
+                                        task.status,
+                                        crate::types::TaskStatus::Completed
+                                            | crate::types::TaskStatus::Failed
+                                            | crate::types::TaskStatus::Cancelled
+                                            | crate::types::TaskStatus::Interrupted
+                                            | crate::types::TaskStatus::Cancelling
+                                    ) =>
+                                {
+                                    Some(task.id.as_str())
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        if active_ids.is_empty() {
+                            Some(crate::runtime::resident_task::TaskOutputCoverage {
+                                window: Some(
+                                    crate::runtime::resident_task::TaskOutputWindowObservation {
+                                        message_ids: Vec::new(),
+                                        is_exhaustive: true,
+                                    },
+                                ),
+                                heads: std::collections::BTreeMap::new(),
+                            })
+                        } else {
+                            let request = crate::runtime_db::task_snapshot::TaskDomainLoadRequest {
+                                recovery_at: None,
+                                query: Default::default(),
+                                capture: Default::default(),
+                                record_limit,
+                                byte_limit,
+                            };
+                            Some(
+                                crate::runtime_db::task_snapshot::observe_authorized_task_output_heads_tx(
+                                    tx,
+                                    &root.state,
+                                    &tasks,
+                                    &active_ids,
+                                    &request,
+                                    &self.inner.input_evidence_budget,
+                                )?,
+                            )
+                        }
+                    } else {
+                        None
+                    };
+                    Ok(Some((inputs, tasks, output_heads)))
+                },
+            )?;
+            let post_root = self
+                .inner
+                .mutation_owner
+                .capture()?
+                .context("RunOnce root is unpublished")?;
+            if let Some((inputs, tasks, output_heads)) = cut {
+                if post_root.token == root.token {
+                    return Ok(RunOnceRead {
+                        state: root.state.clone(),
+                        tasks: Arc::new(tasks),
+                        output_heads,
+                        inputs,
+                        current,
+                        cursor: session.cursor,
+                    });
+                }
             }
-        } else {
-            None
-        };
-        Ok(RunOnceRead {
-            state: root.state.clone(),
-            tasks: Arc::new(tasks),
-            output_heads,
-            inputs,
-            current,
-            cursor: session.cursor,
-        })
+            if attempt == RUN_ONCE_PUBLICATION_RETRIES {
+                anyhow::bail!("RunOnce publication changed during DEFERRED birth-input read");
+            }
+        }
+        unreachable!("RunOnce publication retry loop always returns")
     }
 
     pub(crate) fn run_once_records(

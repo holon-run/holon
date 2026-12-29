@@ -1166,10 +1166,7 @@ impl RuntimeHandle {
             activation_id: lease.activation_id(),
             source,
         };
-        let mut mutation = self.begin_mutation().await?;
-        mutation
-            .prepare_owner_inputs(Default::default(), Default::default())
-            .await?;
+        let _mutation = self.begin_mutation().await?;
         let acknowledged = self.inner.runtime_db.transaction_once(|tx| {
             crate::runtime_db::provider_admission::acknowledge_stopped_provider_pause_tx(
                 tx, &original, pause,
@@ -1186,23 +1183,40 @@ impl RuntimeHandle {
         pause: &ProviderDispatchPause,
         duration_ms: u64,
     ) -> Result<()> {
-        let inputs = {
-            let mut mutation = self.begin_mutation().await?;
-            mutation
-                .prepare_owner_inputs(
-                    std::collections::BTreeSet::from([
-                        super::resident_input_evidence::InputEvidenceKey::new(
-                            super::resident_input_evidence::InputEvidenceFamily::Message,
-                            &message.id,
-                        ),
-                    ]),
-                    Default::default(),
-                )
-                .await?;
-            mutation.capture_input_evidence()?
+        let source = {
+            let mutation = self.begin_mutation().await?;
+            let root = mutation.capture_published_root()?;
+            let scope = mutation.input_evidence_scope();
+            let source = self.inner.runtime_db.read_for_preparation_labelled(
+                "provider_pause.source_message",
+                |tx| {
+                    let read =
+                        crate::runtime_db::context_inputs::ContextDurableRead::new(tx, &scope.agent_id)
+                            .scope_read()?;
+                    ensure!(
+                        read.facts().state.as_deref() == Some(root.state.as_ref())
+                            && read.facts().control_revision.is_some(),
+                        "provider pause canonical State changed during source lookup"
+                    );
+                    let reader =
+                        crate::runtime_db::cached_scoped_evidence_reader::CachedScopedEvidenceReader::new(
+                            tx,
+                            scope.clone(),
+                            &read,
+                            super::versioned_domain::ScopeLiveness::ActiveOnly,
+                            read.facts().control_revision,
+                        )?;
+                    reader
+                        .message_by_id(&message.id)?
+                        .context("provider pause source disappeared")
+                },
+            )?;
+            ensure!(
+                mutation.capture_published_root()?.token == root.token,
+                "provider pause publication token changed during source lookup"
+            );
+            source
         };
-        let source = super::provider_recovery::captured_message(&inputs, &message.id)?
-            .context("provider pause source disappeared")?;
         let mut terminal = self
             .build_turn_interrupted_record("provider_dispatch_parked", None, duration_ms)
             .await;
@@ -2071,21 +2085,27 @@ impl RuntimeHandle {
             .context("cooling provider source message missing")?;
         let (state, inputs) = {
             use super::resident_input_evidence::{InputEvidenceFamily, InputEvidenceKey};
-            let mut mutation = self.begin_mutation().await?;
-            mutation
-                .prepare_owner_inputs(
-                    std::collections::BTreeSet::from([
-                        InputEvidenceKey::new(InputEvidenceFamily::Message, source_message_id),
-                        InputEvidenceKey::new(
-                            InputEvidenceFamily::Attempt,
-                            &current.attempt.attempt_id,
-                        ),
-                    ]),
+            let mutation = self.begin_mutation().await?;
+            let (mut roots, _, _) = mutation.context_input_evidence_policy()?;
+            roots.insert(InputEvidenceKey::new(
+                InputEvidenceFamily::Message,
+                source_message_id,
+            ));
+            roots.insert(InputEvidenceKey::new(
+                InputEvidenceFamily::Attempt,
+                &current.attempt.attempt_id,
+            ));
+            let inputs = mutation
+                .capture_scoped_input_roots_read(
+                    "provider_admission.reselect_cooling",
+                    roots,
                     Default::default(),
+                    true,
+                    None,
+                    None,
                 )
-                .await
                 .context("cooling provider source message not persisted in prepared evidence")?;
-            (mutation.state.clone(), mutation.capture_input_evidence()?)
+            (mutation.state.clone(), inputs)
         };
         let protocol = inputs
             .execution_state_if_initialized()?

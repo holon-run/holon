@@ -28,9 +28,8 @@ async fn run_once_poll_waits_for_original_writer_but_never_repairs_unknown() -> 
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch(
-            "ALTER TABLE messages RENAME TO messages_poll_forbidden;
-             ALTER TABLE tasks RENAME TO tasks_poll_forbidden;
-             ALTER TABLE agent_states RENAME TO states_poll_forbidden;",
+            "ALTER TABLE tasks RENAME TO tasks_poll_forbidden;
+             ALTER TABLE audit_events RENAME TO events_poll_forbidden;",
         )?;
         Ok(())
     })?;
@@ -255,10 +254,7 @@ async fn poll_task_status_union_keeps_one_cut_and_releases_the_old_root() -> Res
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch(
             "ALTER TABLE tasks RENAME TO tasks_poll_status_forbidden;
-             ALTER TABLE messages RENAME TO messages_poll_status_forbidden;
-             ALTER TABLE audit_events RENAME TO events_poll_status_forbidden;
-             ALTER TABLE agent_states RENAME TO states_poll_status_forbidden;
-             ALTER TABLE agent_identities RENAME TO identities_poll_status_forbidden;",
+             ALTER TABLE audit_events RENAME TO events_poll_status_forbidden;",
         )?;
         Ok(())
     })?;
@@ -328,11 +324,8 @@ async fn combined_birth_capture_uses_one_cut_without_history_sql_or_root_retenti
     assert_eq!(old_read.messages().count(), 1);
     runtime.runtime_db().transaction(|tx| {
         tx.execute_batch(
-            "ALTER TABLE messages RENAME TO messages_run_once_forbidden;
-             ALTER TABLE tool_executions RENAME TO tools_run_once_forbidden;
-             ALTER TABLE tasks RENAME TO tasks_run_once_forbidden;
-             ALTER TABLE agent_states RENAME TO states_run_once_forbidden;
-             ALTER TABLE agent_identities RENAME TO identities_run_once_forbidden;",
+            r#"ALTER TABLE tasks RENAME TO tasks_run_once_forbidden;
+             UPDATE messages SET payload_json='{"corrupted_schema":true}' WHERE evidence_id='before-session';"#,
         )?;
         Ok(())
     })?;
@@ -363,16 +356,14 @@ async fn repeated_pure_polls_do_not_spend_or_reset_the_original_source_phase() -
     let (_, session) = runtime.begin_task_birth_session().await?;
     runtime.enqueue(message("born-message")).await?;
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
-    let _source = root
-        .input_evidence
-        .as_ref()
-        .unwrap()
-        .original_query_source()?
-        .unwrap();
     for _ in 0..64 {
         let read = runtime.capture_run_once(&session)?;
         assert_eq!(read.messages().count(), 1);
         assert!(read.task_ids()?.next().is_none());
+        assert!(Arc::ptr_eq(
+            &root,
+            &runtime.inner.mutation_owner.capture()?.unwrap()
+        ));
         drop(read);
     }
     Ok(())

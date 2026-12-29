@@ -4706,12 +4706,6 @@ impl<'a> SchedulerDecisionExecutor<'a> {
         interrupted.status = status.clone();
         interrupted.updated_at = self.runtime.now();
         let mut guard = self.runtime.begin_mutation().await?;
-        guard
-            .prepare_owner_inputs(
-                self.planner_preparation_roots(message)?,
-                std::collections::BTreeSet::from([message.id.clone()]),
-            )
-            .await?;
         if !self
             .queue_candidate_is_selected(&mut guard, candidate)
             .await?

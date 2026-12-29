@@ -2678,7 +2678,21 @@ impl RuntimeHandle {
             return Ok(false);
         }
         let guard = self.begin_mutation().await?;
-        let inputs = guard.capture_input_evidence()?;
+        if !guard
+            .queue
+            .selections()
+            .any(|item| item.may_interject() && !observed.contains(&item.id))
+        {
+            return Ok(false);
+        }
+        let inputs = guard.capture_scoped_input_roots_read(
+            "turn.cooling_interjection_inputs",
+            guard.context_input_evidence_policy()?.0,
+            Default::default(),
+            true,
+            None,
+            None,
+        )?;
         while let Some(item) = guard
             .queue
             .selections()
@@ -2805,7 +2819,14 @@ impl RuntimeHandle {
                     };
                     let message = source.message.as_ref();
                     let expected_state = guard.state.clone();
-                    let inputs = guard.capture_input_evidence()?;
+                    let inputs = guard.capture_scoped_input_roots_read(
+                        "turn.operator_interjection_inputs",
+                        guard.context_input_evidence_policy()?.0,
+                        Default::default(),
+                        true,
+                        None,
+                        None,
+                    )?;
                     match self.operator_interjection_plan(
                         agent_id,
                         &inputs,

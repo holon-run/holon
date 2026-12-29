@@ -284,40 +284,35 @@ impl RecoveryRead {
 }
 
 impl RuntimeMutation {
-    fn capture_recovery_domains(
+    fn capture_recovery_work_and_tasks(
         &self,
         work_request: &WorkCaptureRequest,
         task_request: &TaskCaptureRequest,
-        input_request: &InputEvidenceLoadRequest,
-        queue: QueueObservation,
-        due: Vec<String>,
-    ) -> Result<RecoveryRead> {
-        let root = self.capture_published_root()?;
+    ) -> Result<(
+        Arc<crate::types::AgentState>,
+        super::super::mutation_owner::PublicationToken,
+        crate::runtime::resident_task::CapturedTasks,
+        crate::runtime::resident_work::CapturedWork,
+    )> {
+        let root = self.capture_non_candidate_published_root(
+            "recovery read cannot consume a private candidate",
+        )?;
         let scope = self.input_evidence_scope();
         let tasks = root
             .tasks
             .as_ref()
             .ok_or(TaskReadError::IncompleteResults)?;
         let work = root.work.as_ref().ok_or(WorkReadError::IncompleteLive)?;
-        let inputs = root
-            .input_evidence
-            .as_ref()
-            .context("recovery Input domain was not prepared")?;
         anyhow::ensure!(
-            tasks.scope() == &scope && work.scope() == &scope && inputs.scope() == &scope,
+            tasks.scope() == &scope && work.scope() == &scope,
             "recovery domains differ"
         );
-        Ok(RecoveryRead {
-            state: root.state.clone(),
-            tasks: tasks.capture(task_request)?,
-            due,
-            work: work.capture(work_request)?,
-            inputs: inputs.capture_for_request(input_request)?,
-            queue,
-            processed_replies: Default::default(),
-            dropped_replies: Default::default(),
-            recoverable_replies: Default::default(),
-        })
+        Ok((
+            root.state.clone(),
+            root.token,
+            tasks.capture(task_request)?,
+            work.capture(work_request)?,
+        ))
     }
 
     /// Same boundary discipline as `capture_owner_work_prepared_once`: a
@@ -325,25 +320,21 @@ impl RuntimeMutation {
     /// mutation's named preparation and the recovery read (#5044). Re-run the
     /// same named Work preparation once and re-read; never retry other
     /// errors.
-    async fn capture_recovery_domains_prepared_once(
+    async fn capture_recovery_work_and_tasks_prepared_once(
         &mut self,
         work_request: &WorkCaptureRequest,
         task_request: &TaskCaptureRequest,
-        input_request: &InputEvidenceLoadRequest,
-        queue: QueueObservation,
-        due: Vec<String>,
-    ) -> Result<RecoveryRead> {
-        match self.capture_recovery_domains(
-            work_request,
-            task_request,
-            input_request,
-            queue.clone(),
-            due.clone(),
-        ) {
-            Ok(read) => Ok(read),
+    ) -> Result<(
+        Arc<crate::types::AgentState>,
+        super::super::mutation_owner::PublicationToken,
+        crate::runtime::resident_task::CapturedTasks,
+        crate::runtime::resident_work::CapturedWork,
+    )> {
+        match self.capture_recovery_work_and_tasks(work_request, task_request) {
+            Ok(captured) => Ok(captured),
             Err(error) if super::super::state_mutation::work_read_incomplete(&error) => {
                 self.reload_owner_work_request(work_request).await?;
-                self.capture_recovery_domains(work_request, task_request, input_request, queue, due)
+                self.capture_recovery_work_and_tasks(work_request, task_request)
             }
             Err(error) => Err(error),
         }
@@ -484,7 +475,10 @@ impl RuntimeMutation {
             }
         }
         drop(work);
-        let mut input_request = InputEvidenceLoadRequest {
+        let (state, token, tasks, work) = self
+            .capture_recovery_work_and_tasks_prepared_once(&work_request, &task_request)
+            .await?;
+        let input_request = InputEvidenceLoadRequest {
             query: None,
             windows: Vec::new(),
             mandatory_roots: roots,
@@ -493,43 +487,98 @@ impl RuntimeMutation {
             record_limit,
             byte_limit,
         };
-        // The run loop can proceed directly to its ordinary Idle closure after
-        // an ineligible probe. Preserve that actor's existing Brief policy.
-        super::super::scheduler::include_scheduler_brief_window(&mut input_request.windows);
-        let episode_limit = runtime
+        let scope = self.input_evidence_scope();
+        let (inputs, processed_replies, dropped_replies) = runtime
             .inner
-            .config_snapshot
-            .load_full()
-            .base_context_config
-            .recent_episode_candidates;
-        self.prepare_owner_input_request(&input_request, episode_limit)
-            .await?;
-        let mut capture_request = input_request.clone();
-        capture_request.windows.clear();
-        let mut read = self
-            .capture_recovery_domains_prepared_once(
-                &work_request,
-                &task_request,
-                &capture_request,
-                queue,
-                due_ids,
-            )
-            .await?;
-        runtime.inner.runtime_db.read_for_preparation(|tx| {
-            let verified=queue_observation_tx(tx,&read.tasks.scope,&read.state,Some(read.work.revision),Some(read.tasks.revision))?;
-            anyhow::ensure!(verified.ids==read.queue.ids,"recovery Queue observation changed during named preparation");
-            for result_id in &read.due {
-                if let Some(id)=read.tasks.coverage.result_metadata.get(result_id).and_then(|row| row.reply_message_id.as_ref()) {
-                    let status:Option<(bool,bool,bool,bool)>=tx.query_row("SELECT agent_id=?1,status='processed',status='dropped',CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.message_id') IS message_id AND json_extract(payload_json,'$.agent_id') IS agent_id AND json_extract(payload_json,'$.status') IS status ELSE 0 END FROM queue_entries WHERE message_id=?2",params![read.state.id,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-                    if let Some((same,processed,dropped,canonical))=status {
-                        anyhow::ensure!(same && canonical,"recovery reply Queue scope/projection differs");
-                        if processed {read.processed_replies.insert(id.clone());}
-                        if dropped {read.dropped_replies.insert(id.clone());}
+            .runtime_db
+            .read_for_preparation_labelled("task_result_recovery.prepare_read", |tx| {
+                let scope_read =
+                    crate::runtime_db::context_inputs::ContextDurableRead::new(tx, &scope.agent_id)
+                        .scope_read()?;
+                anyhow::ensure!(
+                    scope_read.facts().state.as_deref() == Some(state.as_ref())
+                        && scope_read.facts().control_revision.is_some(),
+                    "recovery canonical State changed during input read"
+                );
+                let _fenced_reader =
+                    crate::runtime_db::cached_scoped_evidence_reader::CachedScopedEvidenceReader::new(
+                        tx,
+                        scope.clone(),
+                        &scope_read,
+                        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+                        scope_read.facts().control_revision,
+                    )?
+                    .with_work_revision(&work.scope, work.revision)?
+                    .with_task_revision(&tasks.scope, tasks.revision)?;
+                let verified = queue_observation_tx(
+                    tx,
+                    &tasks.scope,
+                    &state,
+                    Some(work.revision),
+                    Some(tasks.revision),
+                )?;
+                anyhow::ensure!(
+                    verified.ids == queue.ids,
+                    "recovery Queue observation changed during named preparation"
+                );
+                let inputs =
+                    crate::runtime_db::input_evidence_snapshot::prepare_scoped_input_roots_tx(
+                        tx,
+                        &scope,
+                        &input_request,
+                        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+                        &scope_read,
+                        true,
+                        &runtime.inner.input_evidence_budget,
+                    )?;
+                let mut processed_replies = BTreeSet::new();
+                let mut dropped_replies = BTreeSet::new();
+                for result_id in &due_ids {
+                    if let Some(id) = tasks
+                        .coverage
+                        .result_metadata
+                        .get(result_id)
+                        .and_then(|row| row.reply_message_id.as_ref())
+                    {
+                        let status: Option<(bool, bool, bool, bool)> = tx
+                            .query_row(
+                                "SELECT agent_id=?1,status='processed',status='dropped',CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.message_id') IS message_id AND json_extract(payload_json,'$.agent_id') IS agent_id AND json_extract(payload_json,'$.status') IS status ELSE 0 END FROM queue_entries WHERE message_id=?2",
+                                params![state.id, id],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                            )
+                            .optional()?;
+                        if let Some((same, processed, dropped, canonical)) = status {
+                            anyhow::ensure!(
+                                same && canonical,
+                                "recovery reply Queue scope/projection differs"
+                            );
+                            if processed {
+                                processed_replies.insert(id.clone());
+                            }
+                            if dropped {
+                                dropped_replies.insert(id.clone());
+                            }
+                        }
                     }
                 }
-            }
-            Ok(())
-        })?;
+                Ok((inputs, processed_replies, dropped_replies))
+            })?;
+        let post_root = self.capture_published_root()?;
+        anyhow::ensure!(
+            post_root.token == token && post_root.token.owner_epoch == self.primary_owner_epoch(),
+            "recovery publication token changed during input read"
+        );
+        let mut read = RecoveryRead {
+            state,
+            tasks,
+            due: due_ids,
+            work,
+            inputs,
+            queue,
+            processed_replies,
+            dropped_replies,
+            recoverable_replies: Default::default(),
+        };
         let recoverable = runtime.observe_idle_read(&read.state, |idle| {
             let mut recoverable = BTreeSet::new();
             idle.validate_task_observation(read.tasks.revision)?;
@@ -583,60 +632,60 @@ pub(in crate::runtime) async fn prepare_outstanding_recovery_message_id(
     work_item_id: Option<&str>,
     owner_key: &str,
 ) -> Result<Option<OutstandingRecoveryMessage>> {
+    let root = mutation.capture_non_candidate_published_root(
+        "recovery admission read cannot consume a private candidate",
+    )?;
     let scope = mutation.input_evidence_scope();
     let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
-    let queue = runtime
-        .inner
-        .runtime_db
-        .transaction(|tx| queue_observation_tx(tx, &scope, &mutation.state, None, None))?;
-    if queue.ids.is_empty() {
-        return Ok(None);
-    }
-    let mut request = InputEvidenceLoadRequest {
-        query: None,
-        windows: Vec::new(),
-        mandatory_roots: queue
-            .ids
-            .iter()
-            .map(|id| Key::new(Family::Message, id))
-            .collect(),
-        interrupted_sources: Default::default(),
-        selected_completion_brief_ids: Default::default(),
-        record_limit,
-        byte_limit,
-    };
-    super::super::scheduler::include_scheduler_brief_window(&mut request.windows);
-    let episode_limit = runtime
-        .inner
-        .config_snapshot
-        .load_full()
-        .base_context_config
-        .recent_episode_candidates;
-    mutation
-        .prepare_owner_input_request(&request, episode_limit)
-        .await?;
-    let mut capture_request = request.clone();
-    capture_request.windows.clear();
-    let inputs = {
-        let root = mutation.capture_published_root()?;
-        let inputs = root
-            .input_evidence
-            .as_ref()
-            .context("recovery admission Input domain was not prepared")?;
-        anyhow::ensure!(
-            inputs.scope() == &scope,
-            "recovery admission Input scope differs"
-        );
-        inputs.capture_for_request(&capture_request)?
-    };
-    let verified = runtime
-        .inner
-        .runtime_db
-        .transaction(|tx| queue_observation_tx(tx, &scope, &mutation.state, None, None))?;
+    let observed = runtime.inner.runtime_db.read_for_preparation_labelled(
+        "task_result_recovery.outstanding_message",
+        |tx| {
+            let queue = queue_observation_tx(tx, &scope, root.state.as_ref(), None, None)?;
+            if queue.ids.is_empty() {
+                return Ok(None);
+            }
+            let scope_read =
+                crate::runtime_db::context_inputs::ContextDurableRead::new(tx, &scope.agent_id)
+                    .scope_read()?;
+            anyhow::ensure!(
+                scope_read.facts().state.as_deref() == Some(root.state.as_ref())
+                    && scope_read.facts().control_revision.is_some(),
+                "recovery admission canonical State changed during queue read"
+            );
+            let request = InputEvidenceLoadRequest {
+                query: None,
+                windows: Vec::new(),
+                mandatory_roots: queue
+                    .ids
+                    .iter()
+                    .map(|id| Key::new(Family::Message, id))
+                    .collect(),
+                interrupted_sources: Default::default(),
+                selected_completion_brief_ids: Default::default(),
+                record_limit,
+                byte_limit,
+            };
+            let inputs = crate::runtime_db::input_evidence_snapshot::prepare_scoped_input_roots_tx(
+                tx,
+                &scope,
+                &request,
+                crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+                &scope_read,
+                false,
+                &runtime.inner.input_evidence_budget,
+            )?;
+            Ok(Some((queue, inputs)))
+        },
+    )?;
+    let post_root = mutation.capture_published_root()?;
     anyhow::ensure!(
-        verified.ids == queue.ids,
-        "recovery admission Queue observation changed"
+        post_root.token == root.token
+            && post_root.token.owner_epoch == mutation.primary_owner_epoch(),
+        "recovery admission publication token changed during queue read"
     );
+    let Some((queue, inputs)) = observed else {
+        return Ok(None);
+    };
     let id = outstanding(&inputs, &queue, work_item_id, owner_key)?.map(str::to_owned);
     let Some(id) = id else {
         return Ok(None);

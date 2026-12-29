@@ -2,10 +2,7 @@ use super::*;
 use crate::runtime::resident_input_evidence::{
     InputEvidenceFamily as Family, InputEvidenceKey as Key, PreparedInputEvidence as Fact,
 };
-use crate::runtime_db::{
-    input_evidence_snapshot::InputEvidenceLoadRequest,
-    prepared_input_evidence::PreparedInputEvidence,
-};
+use crate::runtime_db::prepared_input_evidence::PreparedInputEvidence;
 
 impl RuntimeMutation {
     pub(super) async fn tool_result_barrier(
@@ -30,29 +27,16 @@ impl RuntimeMutation {
                 && record.turn_index == self.state.turn_index,
             "Tool result does not belong to the current Turn"
         );
-        let (_, record_limit, byte_limit) = self.context_input_evidence_policy()?;
-        let request = InputEvidenceLoadRequest {
-            query: None,
-            windows: Vec::new(),
-            mandatory_roots: std::collections::BTreeSet::from([Key::new(Family::Turn, turn_id)]),
-            interrupted_sources: Default::default(),
-            selected_completion_brief_ids: Default::default(),
-            record_limit,
-            byte_limit,
-        };
-        self.prepare_owner_input_request(&request, 0).await?;
-        let inputs = self
-            .input_evidence
-            .as_ref()
-            .context("Tool result has no prepared Input")?
-            .capture_for_request(&request)?;
-        let Some(prior) = inputs.lookup(
-            request
-                .mandatory_roots
-                .first()
-                .context("Tool result Turn selector missing")?,
-        )?
-        else {
+        let key = Key::new(Family::Turn, turn_id);
+        let inputs = self.capture_scoped_input_roots_read(
+            "turn_barrier.tool_result",
+            std::collections::BTreeSet::from([key.clone()]),
+            Default::default(),
+            false,
+            None,
+            None,
+        )?;
+        let Some(prior) = inputs.lookup(&key)? else {
             return Ok(None);
         };
         let Fact::Turn(prior) = &prior.record else {
@@ -94,23 +78,16 @@ impl RuntimeMutation {
             return Ok(());
         };
         let tool_call_id = turn_tool_call.map(|(_, tool_call_id)| tool_call_id);
-        let (_, record_limit, byte_limit) = self.context_input_evidence_policy()?;
-        let request = InputEvidenceLoadRequest {
-            query: None,
-            windows: Vec::new(),
-            mandatory_roots: std::collections::BTreeSet::from([Key::new(Family::Turn, &turn_id)]),
-            interrupted_sources: Default::default(),
-            selected_completion_brief_ids: Default::default(),
-            record_limit,
-            byte_limit,
-        };
-        self.prepare_owner_input_request(&request, 0).await?;
-        let inputs = self
-            .input_evidence
-            .as_ref()
-            .context("Turn barrier has no prepared Input")?
-            .capture_for_request(&request)?;
-        let Some(prior) = inputs.lookup(&Key::new(Family::Turn, &turn_id))? else {
+        let key = Key::new(Family::Turn, &turn_id);
+        let inputs = self.capture_scoped_input_roots_read(
+            "turn_barrier.external_side_effect",
+            std::collections::BTreeSet::from([key.clone()]),
+            Default::default(),
+            false,
+            None,
+            None,
+        )?;
+        let Some(prior) = inputs.lookup(&key)? else {
             anyhow::ensure!(
                 tool_call_id.is_none(),
                 "external tool call has no qualified Turn"

@@ -1025,14 +1025,14 @@ impl RuntimeMutation {
     ) -> Result<Option<super::resident_input_evidence::OriginalInputQuerySource>> {
         let roles = self.owner_input_query_roles()?;
         if let Some(inputs) = &self.input_evidence {
-            inputs.original_query_source_for_roles(roles)
-        } else {
-            anyhow::ensure!(
-                roles.selection == super::resident_input_evidence::InputQuerySelection::default(),
-                super::resident_input_evidence::InputQueryError::NeedsPreparation
-            );
-            Ok(None)
+            if inputs.original_query_source()?.is_some() {
+                return inputs.original_query_source_for_roles(roles);
+            }
         }
+        // Stage 5 (#6049): `TaskBirthSession` / `RunOnceRead` acquires `birth_after`
+        // directly from SQLite `BIRTH_ROWS` + `VersionedEvidenceCache` without
+        // installing or requiring `ResidentInputEvidence.query`.
+        Ok(None)
     }
 
     fn owner_current_query_source(
