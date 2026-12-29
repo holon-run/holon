@@ -702,6 +702,44 @@ impl RuntimeMutation {
         Ok(())
     }
 
+    /// Stage 6 (#6049): Hydrate only the narrow observer/turn-start slice
+    /// (`RecentBriefs(SCHEDULER_BRIEF_LIMIT)` + live execution protocol and
+    /// active turn roots) without loading historical Transcripts, Turns, Tools,
+    /// or Messages onto `AgentSnapshot.input_evidence`. This keeps memory-only
+    /// observer projections (`operator_state`, `capture_observer_scheduler_from_root`)
+    /// coherent until Stage 7 retires `AgentSnapshot.input_evidence`.
+    pub(super) async fn prepare_narrow_observer_inputs(
+        &mut self,
+        extra_mandatory_roots: std::collections::BTreeSet<
+            super::resident_input_evidence::InputEvidenceKey,
+        >,
+    ) -> Result<()> {
+        let version = self.runtime.inner.config_snapshot.load_full();
+        let config = if version.provider_reconfig.is_some() {
+            version.model_catalog.resolved_context_config(
+                &version.base_context_config,
+                self.candidate.state.model_override.as_ref(),
+            )
+        } else {
+            version.base_context_config.clone()
+        };
+        let (mut roots, record_limit, byte_limit) = self.context_input_evidence_policy()?;
+        roots.extend(extra_mandatory_roots);
+        let mut windows = Vec::new();
+        super::scheduler::include_scheduler_brief_window(&mut windows);
+        let request = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
+            query: None,
+            windows,
+            mandatory_roots: roots,
+            interrupted_sources: Default::default(),
+            selected_completion_brief_ids: Default::default(),
+            record_limit,
+            byte_limit,
+        };
+        self.prepare_owner_input_request(&request, config.recent_episode_candidates)
+            .await
+    }
+
     /// Non-context planners derive their default policy once at this explicit
     /// boundary. Loaded context supplies its already frozen request directly.
     pub(super) async fn prepare_owner_inputs(

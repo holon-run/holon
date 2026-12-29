@@ -5058,6 +5058,7 @@ impl RuntimeHandle {
                 }
             }
         }
+        guard.prepare_narrow_observer_inputs(roots.clone()).await?;
         let inputs = guard.capture_scoped_input_roots_read(
             "turn.begin_interactive_inputs",
             roots,
@@ -5270,6 +5271,18 @@ impl RuntimeHandle {
         } else {
             None
         };
+        if canonical_execution_binding.is_none() {
+            if let Some(work_item_id) = &binding_work_item_id {
+                // Earlier Audit ACKs trim roots to the old posture; ensure the
+                // narrow observer slice keeps the active WorkExecution root.
+                guard
+                    .prepare_narrow_observer_inputs(std::collections::BTreeSet::from([Key::new(
+                        Family::WorkExecution,
+                        work_item_id,
+                    )]))
+                    .await?;
+            }
+        }
         // A payload hint reserves no historical Turn. Observe only occupancy;
         // loading its body here would turn an unrelated hint into replay proof.
         let hinted_turn_occupied = if assigned_source_turn.is_none()

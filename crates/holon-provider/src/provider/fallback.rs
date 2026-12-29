@@ -288,7 +288,11 @@ impl AgentProvider for FallbackProvider {
                     }
                     let classification = classify_provider_error(&error);
                     let retry_after = provider_error_retry_after(&error);
-                    if request.dispatch_guard.is_none()
+                    let has_shared_recovery_guard = request
+                        .dispatch_guard
+                        .as_ref()
+                        .is_some_and(|guard| guard.manages_shared_recovery());
+                    if !has_shared_recovery_guard
                         && classification.kind == super::retry::ProviderFailureKind::RateLimited
                     {
                         if let Some(permit) = quota_permit.as_ref() {
@@ -306,7 +310,7 @@ impl AgentProvider for FallbackProvider {
                     let rate_limit_retry_available = classification.kind
                         == super::retry::ProviderFailureKind::RateLimited
                         && rate_limit_retries < PROVIDER_RATE_LIMIT_MAX_RETRIES;
-                    let shared_recovery = request.dispatch_guard.is_some()
+                    let shared_recovery = has_shared_recovery_guard
                         && matches!(
                             classification.kind,
                             super::retry::ProviderFailureKind::Timeout

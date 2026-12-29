@@ -332,6 +332,11 @@ pub struct RuntimeDb {
     preview_before_return_checkpoint: std::sync::Arc<PreviewBeforeReturnCheckpoint>,
     #[cfg(test)]
     provider_before_send_checkpoint: std::sync::Arc<PreviewBeforeReturnCheckpoint>,
+    #[cfg(test)]
+    transport_before_dispatch_hook:
+        std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>>>,
+    #[cfg(test)]
+    transport_before_dispatch_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(test)]
@@ -554,6 +559,10 @@ impl RuntimeDb {
             preview_before_return_checkpoint: std::sync::Arc::default(),
             #[cfg(test)]
             provider_before_send_checkpoint: std::sync::Arc::default(),
+            #[cfg(test)]
+            transport_before_dispatch_hook: std::sync::Arc::default(),
+            #[cfg(test)]
+            transport_before_dispatch_calls: std::sync::Arc::default(),
         })
     }
 
@@ -610,6 +619,10 @@ impl RuntimeDb {
             preview_before_return_checkpoint: std::sync::Arc::default(),
             #[cfg(test)]
             provider_before_send_checkpoint: std::sync::Arc::default(),
+            #[cfg(test)]
+            transport_before_dispatch_hook: std::sync::Arc::default(),
+            #[cfg(test)]
+            transport_before_dispatch_calls: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         let current_version: i64 = db.connection()?.query_row(
@@ -669,6 +682,10 @@ impl RuntimeDb {
             preview_before_return_checkpoint: std::sync::Arc::default(),
             #[cfg(test)]
             provider_before_send_checkpoint: std::sync::Arc::default(),
+            #[cfg(test)]
+            transport_before_dispatch_hook: std::sync::Arc::default(),
+            #[cfg(test)]
+            transport_before_dispatch_calls: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         let current_version = db.current_schema_version()?;
@@ -740,6 +757,10 @@ impl RuntimeDb {
             preview_before_return_checkpoint: std::sync::Arc::default(),
             #[cfg(test)]
             provider_before_send_checkpoint: std::sync::Arc::default(),
+            #[cfg(test)]
+            transport_before_dispatch_hook: std::sync::Arc::default(),
+            #[cfg(test)]
+            transport_before_dispatch_calls: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         db.writer.activate_sidecar_protection()?;
@@ -812,6 +833,10 @@ impl RuntimeDb {
             preview_before_return_checkpoint: std::sync::Arc::default(),
             #[cfg(test)]
             provider_before_send_checkpoint: std::sync::Arc::default(),
+            #[cfg(test)]
+            transport_before_dispatch_hook: std::sync::Arc::default(),
+            #[cfg(test)]
+            transport_before_dispatch_calls: std::sync::Arc::default(),
             lock_path: lock_path.into(),
         };
         db.writer.activate_sidecar_protection()?;
@@ -1094,6 +1119,49 @@ impl RuntimeDb {
                 .release
                 .notified()
                 .await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_transport_before_dispatch_hook_for_tests(
+        &self,
+        hook: impl Fn(usize) + Send + Sync + 'static,
+    ) {
+        self.transport_before_dispatch_calls
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        *self
+            .transport_before_dispatch_hook
+            .lock()
+            .expect("transport before_dispatch test hook poisoned") =
+            Some(std::sync::Arc::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_transport_before_dispatch_hook_for_tests(&self) {
+        *self
+            .transport_before_dispatch_hook
+            .lock()
+            .expect("transport before_dispatch test hook poisoned") = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transport_before_dispatch_calls_for_tests(&self) -> usize {
+        self.transport_before_dispatch_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_transport_before_dispatch_hook_for_tests(&self) {
+        let hook = self
+            .transport_before_dispatch_hook
+            .lock()
+            .expect("transport before_dispatch test hook poisoned")
+            .clone();
+        if let Some(hook) = hook {
+            let call_index = self
+                .transport_before_dispatch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            hook(call_index);
         }
     }
 

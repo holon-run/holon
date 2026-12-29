@@ -175,32 +175,47 @@ async fn hot_admission_and_execution_complete_turns_without_resident_input_evide
     }
 
     let _turn1 = run_operator_turn(&runtime, &agent_id, "STAGE6_USER_ONE_111").await?;
-    assert!(
-        runtime
-            .inner
-            .mutation_owner
-            .capture()?
-            .unwrap()
-            .input_evidence
-            .is_none(),
-        "full turn execution must leave AgentSnapshot.input_evidence == None"
-    );
     let _turn2 = run_operator_turn(&runtime, &agent_id, "STAGE6_USER_TWO_222").await?;
-    assert!(
-        runtime
-            .inner
-            .mutation_owner
-            .capture()?
-            .unwrap()
-            .input_evidence
-            .is_none(),
-        "second turn execution must leave AgentSnapshot.input_evidence == None"
-    );
     assert_eq!(provider.call_count(), 2);
+    // Stage 6 preserves only the narrow observer slice (`RecentBriefs(17)` + active
+    // frontier) so memory-only observers (`operator_state`, `agent_summary`)
+    // succeed without hydrating historical Transcript, Turn, Tool, or Operator windows.
+    let post_turn_state = runtime.operator_state_read_projection(10, 10).await?;
+    assert_eq!(post_turn_state.agent.agent.id, agent_id);
+    if let Some(observer_inputs) = runtime
+        .inner
+        .mutation_owner
+        .capture()?
+        .unwrap()
+        .input_evidence
+        .as_ref()
+    {
+        use crate::runtime::resident_input_evidence::InputWindowSelector;
+        let captured = observer_inputs.capture()?;
+        assert!(captured
+            .window(
+                &InputWindowSelector::RecentBriefs,
+                crate::runtime::scheduler::SCHEDULER_BRIEF_LIMIT,
+            )
+            .is_ok());
+        for unhydrated_window in [
+            InputWindowSelector::RecentTranscript,
+            InputWindowSelector::GlobalTurns,
+            InputWindowSelector::RecentTools,
+            InputWindowSelector::TrustedOperator,
+        ] {
+            assert!(
+                captured.window(&unhydrated_window, 1).is_err(),
+                "context history window {unhydrated_window:?} must not be hydrated onto AgentSnapshot.input_evidence in Stage 6"
+            );
+        }
+    }
 
-    // Pause the run loop to verify Admission + Execution directly across warm
-    // cache, freshly evicted cache, and concurrent unclaimed queue appends.
+    // Pause the run loop and strip `AgentSnapshot.input_evidence` to verify
+    // Ready Admission + Execution directly with `input_evidence == None` across
+    // warm cache, freshly evicted cache, and concurrent unclaimed queue appends.
     let run_loop = runtime.pause_run_loop_for_monitor_test().await;
+    strip_resident_input_evidence(&runtime).await?;
     let refresh = runtime.hold_resource_refresh_for_test().await?;
     let accepted = runtime
         .enqueue(MessageEnvelope::new(
@@ -250,16 +265,20 @@ async fn hot_admission_and_execution_complete_turns_without_resident_input_evide
             &scheduled.dispatch_plan.prior_closure,
         )
         .await?;
-    assert!(
+    // In-turn memory-only observer (`GetAgent` / `operator_state`) succeeds right
+    // after `begin_dispatch_turn` without hydrating historical turns; stripping
+    // `AgentSnapshot.input_evidence` afterward proves Execution prompt capture
+    // never depends on `AgentSnapshot.input_evidence`.
+    assert_eq!(
         runtime
-            .inner
-            .mutation_owner
-            .capture()?
-            .unwrap()
-            .input_evidence
-            .is_none(),
-        "begin_dispatch_turn must not populate AgentSnapshot.input_evidence"
+            .operator_state_read_projection(10, 10)
+            .await?
+            .agent
+            .agent
+            .id,
+        agent_id
     );
+    strip_resident_input_evidence(&runtime).await?;
 
     let warm_exec = runtime
         .prepare_loaded_context_prompt(&scheduled.message, continuation, None, &turn_id, None)
@@ -1040,5 +1059,465 @@ async fn long_history_2000_turn_stage6_execution_cut_meets_o1_watermark_page_rea
 
     drop((refresh, scheduled, run_loop));
     host.shutdown().await?;
+    Ok(())
+}
+
+async fn stage6_http_loopback_host() -> Result<(
+    tempfile::TempDir,
+    RuntimeHost,
+    RuntimeHandle,
+    Arc<AtomicUsize>,
+    Arc<std::sync::atomic::AtomicBool>,
+    tokio::task::JoinHandle<()>,
+)> {
+    use axum::{
+        http::{header, StatusCode},
+        response::IntoResponse,
+        routing::post,
+        Json, Router,
+    };
+
+    let http_hits = Arc::new(AtomicUsize::new(0));
+    let rate_limit_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hits_for_srv = Arc::clone(&http_hits);
+    let rate_limit_for_srv = Arc::clone(&rate_limit_once);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(_body): Json<serde_json::Value>| {
+            let hits = Arc::clone(&hits_for_srv);
+            let rate_limit = Arc::clone(&rate_limit_for_srv);
+            async move {
+                let call_no = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                if rate_limit.swap(false, Ordering::SeqCst) {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(header::RETRY_AFTER, "0")],
+                        Json(serde_json::json!({
+                            "error": {
+                                "message": "rate limit simulated for retry window test",
+                                "type": "rate_limit_error"
+                            }
+                        })),
+                    )
+                        .into_response();
+                }
+                Json(serde_json::json!({
+                    "id": format!("stage6-http-{call_no}"),
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "stage6-loopback-model",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": format!("STAGE6_HTTP_REPLY_{call_no}")
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16}
+                }))
+                .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let home = tempfile::tempdir()?;
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "model": {"default": "openai/gpt-5.4"},
+            "runtime": {"disable_provider_fallback": true},
+            "providers": {
+                "openai": {
+                    "transport": "openai_chat_completions",
+                    "base_url": format!("http://{addr}/v1"),
+                    "auth": {"source": "none", "kind": "none"}
+                }
+            }
+        }))?,
+    )?;
+    let mut config = crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    config.user_home_dir = None;
+    config.fallback_models.clear();
+    if let Some(endpoint) = config
+        .providers
+        .get_mut(&crate::config::ProviderId::openai())
+    {
+        endpoint.credential = None;
+        endpoint.auth.kind = crate::config::CredentialKind::None;
+        endpoint.auth.source = crate::config::CredentialSource::None;
+        endpoint.transport = crate::config::ProviderTransportKind::OpenAiChatCompletions;
+    }
+    let host = RuntimeHost::new(config)?;
+    let runtime = host.default_runtime().await?;
+    runtime.wait_for_bootstrap().await?;
+    runtime.await_initial_resources().await;
+    Ok((home, host, runtime, http_hits, rate_limit_once, server))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transport_dispatch_guard_blocks_http_send_and_retries_after_outer_check_passes(
+) -> Result<()> {
+    // Subcase 1 (`admission == None`): outer pre-check in
+    // `complete_turn_with_cooling_recovery_inner` passes (`Valid`), then inside
+    // `transports/http.rs` (`PromptDeletionDispatchGuard::before_dispatch`) a
+    // concurrent turn-content deletion commits before `client.execute`.
+    // Zero HTTP requests may be transmitted (`http_hits` unchanged) and no
+    // retry may fire with invalidated prompt content.
+    {
+        let (_home, host, runtime, http_hits, _rate_limit_once, server) =
+            stage6_http_loopback_host().await?;
+        let agent_id = runtime.agent_id().await?;
+        let _turn0_id =
+            run_operator_turn(&runtime, &agent_id, "STAGE6_TRANSPORT_HISTORY_0").await?;
+        let turn1_id = run_operator_turn(&runtime, &agent_id, "STAGE6_TRANSPORT_HISTORY_1").await?;
+        let hits_before = http_hits.load(Ordering::SeqCst);
+        assert_eq!(hits_before, 2);
+
+        let run_loop = runtime.pause_run_loop_for_monitor_test().await;
+        let db = host.runtime_db();
+        let outer_checkpoint = Arc::clone(db.provider_before_send_checkpoint_for_tests());
+        outer_checkpoint.armed.store(true, Ordering::SeqCst);
+
+        let (hook_reached_tx, mut hook_reached_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (hook_release_tx, hook_release_rx) = std::sync::mpsc::channel::<()>();
+        let hook_release_rx = Mutex::new(Some(hook_release_rx));
+        db.set_transport_before_dispatch_hook_for_tests(move |call_index| {
+            let _ = hook_reached_tx.send(call_index);
+            if call_index == 0 {
+                if let Some(rx) = hook_release_rx.lock().unwrap().take() {
+                    rx.recv().expect("release transport before_dispatch hook");
+                }
+            }
+        });
+
+        let accepted = runtime
+            .enqueue(MessageEnvelope::new(
+                &agent_id,
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: Some("stage6-transport-no-admission".into()),
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: "STAGE6_TRANSPORT_POST_OUTER_CHECK_1".into(),
+                },
+            ))
+            .await?;
+        let RunLoopPoll::Message(mut scheduled) =
+            SchedulerDecisionExecutor::new(&runtime).poll().await?
+        else {
+            anyhow::bail!("scheduler did not claim post-outer-check turn");
+        };
+        assert_eq!(scheduled.message.id, accepted.id);
+        // Exercise the `admission == None` path on the real HTTP transport.
+        scheduled.dispatch_plan.provider_admission = None;
+        let turn_task = tokio::spawn(execute_claimed_turn_to_settlement(
+            runtime.clone(),
+            scheduled,
+        ));
+
+        // 1) Let the outer checkpoint reach and release BEFORE any deletion so
+        //    the outer `verify_prompt_deletion_fence_for_dispatch` check passes!
+        tokio::time::timeout(Duration::from_secs(5), outer_checkpoint.reached.notified()).await?;
+        outer_checkpoint.release.notify_one();
+
+        // 2) Wait until `transports/http.rs` enters `guard.before_dispatch()`
+        //    after `FallbackProvider` and `RequestBuilder::build_split()`.
+        let call_index = tokio::time::timeout(Duration::from_secs(5), hook_reached_rx.recv())
+            .await?
+            .context("transport before_dispatch hook did not fire")?;
+        assert_eq!(call_index, 0);
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            hits_before,
+            "HTTP request must not be transmitted before PromptDeletionDispatchGuard::before_dispatch completes"
+        );
+
+        // 3) Commit turn-content deletion watermark advance after outer check passed.
+        let agent_id_for_del = agent_id.clone();
+        let turn1_for_del = turn1_id.clone();
+        let deleted_at = holon_storage::codec::timestamp(Utc::now());
+        db.transaction(|tx| {
+            let _ = holon_storage::sequences::allocate_runtime_sequence_tx(
+                tx,
+                crate::runtime_db::cached_scoped_evidence_reader::TURN_CONTENT_DELETION_SEQUENCE_DOMAIN,
+                &holon_storage::sequences::agent_sequence_scope(&agent_id_for_del),
+            )?;
+            tx.execute(
+                "UPDATE turn_records SET content_deleted_at = ?3
+                  WHERE agent_id = ?1 AND turn_id = ?2",
+                rusqlite::params![agent_id_for_del, turn1_for_del, deleted_at],
+            )?;
+            Ok(())
+        })?;
+
+        hook_release_tx
+            .send(())
+            .expect("signal transport hook release");
+        tokio::time::timeout(Duration::from_secs(10), turn_task).await???;
+        db.clear_transport_before_dispatch_hook_for_tests();
+
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            hits_before,
+            "zero HTTP requests may be sent when deletion commits before transport guard"
+        );
+        assert_eq!(
+            db.transport_before_dispatch_calls_for_tests(),
+            1,
+            "deletion rejection in transport guard must not retry stale prompt content"
+        );
+        let settled = db
+            .queue_entries()
+            .latest(&accepted.id)?
+            .context("expected queue entry")?;
+        assert_eq!(settled.status, QueueEntryStatus::Aborted);
+        drop(run_loop);
+        host.shutdown().await?;
+        server.abort();
+    }
+
+    // Subcase 2 (`admission == None`, multi-attempt quota/retry window inside
+    // one `FallbackProvider::complete_turn_with_diagnostics` call):
+    // Attempt 1 passes `before_dispatch` and receives HTTP 429 (`Retry-After: 0`),
+    // causing `FallbackProvider` to acquire `ProviderQuotaCoordinator` and loop
+    // to Attempt 2 without returning to the outer check. Deletion commits right
+    // before Attempt 2's `before_dispatch`; Attempt 2 must NOT be sent (`+1`
+    // total HTTP hit, never `+2`) and must abort without further retries.
+    {
+        let (_home, host, runtime, http_hits, rate_limit_once, server) =
+            stage6_http_loopback_host().await?;
+        let agent_id = runtime.agent_id().await?;
+        let _turn0_id = run_operator_turn(&runtime, &agent_id, "STAGE6_RETRY_HISTORY_0").await?;
+        let hits_before = http_hits.load(Ordering::SeqCst);
+        assert_eq!(hits_before, 1);
+
+        let run_loop = runtime.pause_run_loop_for_monitor_test().await;
+        let db = host.runtime_db();
+        rate_limit_once.store(true, Ordering::SeqCst);
+
+        let (hook_reached_tx, mut hook_reached_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (hook_release_tx, hook_release_rx) = std::sync::mpsc::channel::<()>();
+        let hook_release_rx = Mutex::new(Some(hook_release_rx));
+        db.set_transport_before_dispatch_hook_for_tests(move |call_index| {
+            let _ = hook_reached_tx.send(call_index);
+            if call_index == 1 {
+                if let Some(rx) = hook_release_rx.lock().unwrap().take() {
+                    rx.recv()
+                        .expect("release attempt-2 transport before_dispatch hook");
+                }
+            }
+        });
+
+        let accepted = runtime
+            .enqueue(MessageEnvelope::new(
+                &agent_id,
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: Some("stage6-transport-retry-window".into()),
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: "STAGE6_TRANSPORT_RETRY_WINDOW_2".into(),
+                },
+            ))
+            .await?;
+        let RunLoopPoll::Message(mut scheduled) =
+            SchedulerDecisionExecutor::new(&runtime).poll().await?
+        else {
+            anyhow::bail!("scheduler did not claim retry-window turn");
+        };
+        scheduled.dispatch_plan.provider_admission = None;
+        let turn_task = tokio::spawn(execute_claimed_turn_to_settlement(
+            runtime.clone(),
+            scheduled,
+        ));
+
+        let first_attempt = tokio::time::timeout(Duration::from_secs(5), hook_reached_rx.recv())
+            .await?
+            .context("attempt 1 hook missing")?;
+        assert_eq!(first_attempt, 0);
+        let second_attempt = tokio::time::timeout(Duration::from_secs(5), hook_reached_rx.recv())
+            .await?
+            .context("attempt 2 hook missing after HTTP 429 quota wait")?;
+        assert_eq!(second_attempt, 1);
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            hits_before + 1,
+            "attempt 1 hit HTTP 429, attempt 2 is paused before send"
+        );
+
+        let incarnation = i64::try_from(runtime.inner.identity_incarnation)?;
+        let agent_id_for_prune = agent_id.clone();
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO input_evidence_prune_tombstones
+                   (agent_id, identity_incarnation, family, record_id, prune_revision)
+                 VALUES (?1, ?2, 'brief', 'pruned-between-attempts', 1)",
+                rusqlite::params![agent_id_for_prune, incarnation],
+            )?;
+            Ok(())
+        })?;
+
+        hook_release_tx
+            .send(())
+            .expect("signal attempt 2 hook release");
+        tokio::time::timeout(Duration::from_secs(10), turn_task).await???;
+        db.clear_transport_before_dispatch_hook_for_tests();
+
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            hits_before + 1,
+            "attempt 2 must NOT be sent over HTTP after prune tombstone commit"
+        );
+        assert_eq!(
+            db.transport_before_dispatch_calls_for_tests(),
+            2,
+            "rejection on attempt 2 must terminate without attempt 3"
+        );
+        let settled = db
+            .queue_entries()
+            .latest(&accepted.id)?
+            .context("expected queue entry")?;
+        assert_eq!(settled.status, QueueEntryStatus::Aborted);
+        drop(run_loop);
+        host.shutdown().await?;
+        server.abort();
+    }
+
+    // Subcase 3 (`admission == Some(ProviderTurnAdmission)`): preserves
+    // `ProviderAdmission` composition while checking `deletion_fence` BEFORE
+    // charging an admission dispatch lease when deletion commits after the
+    // outer check passes.
+    {
+        let (_home, host, runtime, http_hits, _rate_limit_once, server) =
+            stage6_http_loopback_host().await?;
+        let agent_id = runtime.agent_id().await?;
+        let turn0_id = run_operator_turn(&runtime, &agent_id, "STAGE6_ADMISSION_HISTORY_0").await?;
+        let hits_before = http_hits.load(Ordering::SeqCst);
+        assert_eq!(hits_before, 1);
+
+        let run_loop = runtime.pause_run_loop_for_monitor_test().await;
+        let db = host.runtime_db();
+        let outer_checkpoint = Arc::clone(db.provider_before_send_checkpoint_for_tests());
+        outer_checkpoint.armed.store(true, Ordering::SeqCst);
+
+        let (hook_reached_tx, mut hook_reached_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (hook_release_tx, hook_release_rx) = std::sync::mpsc::channel::<()>();
+        let hook_release_rx = Mutex::new(Some(hook_release_rx));
+        db.set_transport_before_dispatch_hook_for_tests(move |call_index| {
+            let _ = hook_reached_tx.send(call_index);
+            if call_index == 0 {
+                if let Some(rx) = hook_release_rx.lock().unwrap().take() {
+                    rx.recv().expect("release admission transport hook");
+                }
+            }
+        });
+
+        let accepted = runtime
+            .enqueue(MessageEnvelope::new(
+                &agent_id,
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: Some("stage6-transport-with-admission".into()),
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: "STAGE6_TRANSPORT_WITH_ADMISSION_1".into(),
+                },
+            ))
+            .await?;
+        let RunLoopPoll::Message(scheduled) =
+            SchedulerDecisionExecutor::new(&runtime).poll().await?
+        else {
+            anyhow::bail!("scheduler did not claim admission turn");
+        };
+        assert!(
+            scheduled.dispatch_plan.provider_admission.is_some(),
+            "expected active ProviderTurnAdmission on configured HTTP host"
+        );
+        let requests_before: i64 = db.with_read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM provider_recovery_requests",
+                [],
+                |row| row.get(0),
+            )?)
+        })?;
+
+        let turn_task = tokio::spawn(execute_claimed_turn_to_settlement(
+            runtime.clone(),
+            scheduled,
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), outer_checkpoint.reached.notified()).await?;
+        outer_checkpoint.release.notify_one();
+
+        let call_index = tokio::time::timeout(Duration::from_secs(5), hook_reached_rx.recv())
+            .await?
+            .context("admission transport before_dispatch hook did not fire")?;
+        assert_eq!(call_index, 0);
+        assert_eq!(http_hits.load(Ordering::SeqCst), hits_before);
+
+        let agent_id_for_del = agent_id.clone();
+        let turn0_for_del = turn0_id.clone();
+        let deleted_at = holon_storage::codec::timestamp(Utc::now());
+        db.transaction(|tx| {
+            let _ = holon_storage::sequences::allocate_runtime_sequence_tx(
+                tx,
+                crate::runtime_db::cached_scoped_evidence_reader::TURN_CONTENT_DELETION_SEQUENCE_DOMAIN,
+                &holon_storage::sequences::agent_sequence_scope(&agent_id_for_del),
+            )?;
+            tx.execute(
+                "UPDATE turn_records SET content_deleted_at = ?3
+                  WHERE agent_id = ?1 AND turn_id = ?2",
+                rusqlite::params![agent_id_for_del, turn0_for_del, deleted_at],
+            )?;
+            Ok(())
+        })?;
+
+        hook_release_tx
+            .send(())
+            .expect("signal admission transport hook release");
+        tokio::time::timeout(Duration::from_secs(10), turn_task).await???;
+        db.clear_transport_before_dispatch_hook_for_tests();
+
+        assert_eq!(
+            http_hits.load(Ordering::SeqCst),
+            hits_before,
+            "zero HTTP requests may be sent when deletion commits before admission+deletion transport guard"
+        );
+        let requests_after: i64 = db.with_read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM provider_recovery_requests",
+                [],
+                |row| row.get(0),
+            )?)
+        })?;
+        assert_eq!(
+            requests_after, requests_before,
+            "PromptDeletionDispatchGuard must reject before charging a ProviderAdmission dispatch lease"
+        );
+        let settled = db
+            .queue_entries()
+            .latest(&accepted.id)?
+            .context("expected queue entry")?;
+        assert_eq!(settled.status, QueueEntryStatus::Aborted);
+        drop(run_loop);
+        host.shutdown().await?;
+        server.abort();
+    }
+
     Ok(())
 }
