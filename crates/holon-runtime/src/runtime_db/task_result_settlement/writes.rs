@@ -1574,7 +1574,7 @@ pub(crate) fn select_suppressed_tx<'tx, 'connection>(
     limits: TaskResultWriteLimits,
 ) -> Result<TaskResultSelection<'tx, 'connection>> {
     let source = suppressed_trigger(turn).context("missing suppressed result trigger")?;
-    inventory(
+    let mut selection = inventory(
         tx,
         Operation::SettleSuppressed {
             turn_id: turn.turn_id.clone(),
@@ -1588,9 +1588,15 @@ pub(crate) fn select_suppressed_tx<'tx, 'connection>(
         WHERE agent_id=?1 AND message_id=?2 AND state='persisted_pending' AND activation_id IS NULL
         ORDER BY rejoin_generation DESC LIMIT 1",
         params![turn.agent_id, source],
-        Some(source),
+        None,
         limits,
-    )
+    )?;
+    // A filtered miss can be an already admitted or settled result. Only
+    // guard the message address when there is a pending row to update.
+    if !selection.addresses.is_empty() {
+        selection.message = Some(source.to_owned());
+    }
+    Ok(selection)
 }
 
 pub(crate) fn select_settle_activation_tx<'tx, 'connection>(

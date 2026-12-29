@@ -1874,6 +1874,23 @@ async fn suppressed_child_settles_without_an_activation() {
             runtime,
             &identity,
             move |tx| {
+                // A repeated terminal observation must leave an already settled
+                // source untouched, not report a conflicting message address.
+                use crate::runtime_db::task_result_settlement as results;
+                let raw: String = tx.query_row(
+                    "SELECT payload_json FROM turn_records WHERE trigger_message_id=?1",
+                    [&row.message_id],
+                    |r| r.get(0),
+                )?;
+                let turn = serde_json::from_str(&raw)?;
+                let limits = results::TaskResultWriteLimits::default();
+                let changes = || tx.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0));
+                let before = changes()?;
+                let ack = results::select_suppressed_tx(tx, &turn, limits)?
+                    .materialize(limits)?
+                    .execute()?;
+                assert!(ack.actual_result_ids.is_empty());
+                assert_eq!(changes()?, before);
                 holon_storage::task_result_settlement::update_tx(tx, &row)?;
                 Ok(())
             },
