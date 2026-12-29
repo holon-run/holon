@@ -16,6 +16,100 @@ use crate::{
     },
 };
 
+pub(crate) fn suppressed_trigger(turn: &crate::types::TurnRecord) -> Option<&str> {
+    let terminal = turn.terminal.as_ref()?;
+    let trigger = turn.trigger.as_ref()?;
+    if terminal.kind != crate::types::TurnTerminalKind::Completed
+        || terminal.reason.as_deref() != Some("reducer_only/parent_turn_already_delivered")
+        || trigger.kind != MessageKind::TaskResult
+        || trigger.authority_class != AuthorityClass::RuntimeInstruction
+        || !matches!(&trigger.origin, MessageOrigin::Task { task_id } if Some(task_id) == trigger.task_id.as_ref())
+    {
+        return None;
+    }
+    trigger.message_id.as_deref()
+}
+
+/// Unlike ordinary admission, suppression has no waiter of its own to exempt.
+pub(super) fn priority_consumer_tx(
+    tx: &Transaction<'_>,
+    record: &TaskResultSettlementRecord,
+) -> Result<bool> {
+    let mut statement = tx.prepare(
+        "SELECT payload_json FROM wait_conditions
+         WHERE agent_id=?1 AND status IN ('active','triggered','resolved')
+           AND EXISTS (SELECT 1 FROM json_each(payload_json,'$.wake_sources') AS wake
+                       WHERE json_extract(wake.value,'$.task_id')=?2)",
+    )?;
+    let rows = statement.query_map(params![record.agent_id, record.task_id], |r| {
+        r.get::<_, String>(0)
+    })?;
+    for row in rows {
+        let wait: WaitConditionRecord = serde_json::from_str(&row?)?;
+        if wait.kind == WaitConditionKind::Task
+            && (wait.status == WaitConditionStatus::Active
+                || wait.trigger_message_id() == Some(&record.message_id)
+                || super::exact_waiter::wait_claims_result_tx(tx, &wait, record)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn suppressed_pending_tx(
+    tx: &Transaction<'_>,
+    record: &TaskResultSettlementRecord,
+    expected_turn: Option<&str>,
+) -> Result<bool> {
+    if record.state != TaskResultSettlementState::PersistedPending
+        || record.activation_id.is_some()
+        || record.source.parent_turn_id().is_none()
+    {
+        return Ok(false);
+    }
+    // Match the partial startup index, never search history or brief text.
+    let payload: Option<String> = tx
+        .query_row(
+            "SELECT payload_json FROM turn_records
+         WHERE agent_id=?1 AND trigger_message_id=?2 AND terminal_kind IS NOT NULL
+           AND terminal_kind <> 'interrupted' AND terminal_kind='completed'
+           AND completed_at IS NOT NULL
+         ORDER BY completed_at DESC LIMIT 1",
+            params![record.agent_id, record.message_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(payload) = payload else {
+        return Ok(false);
+    };
+    let turn: crate::types::TurnRecord = serde_json::from_str(&payload)?;
+    if turn.agent_id != record.agent_id
+        || expected_turn.is_some_and(|id| id != turn.turn_id)
+        || suppressed_trigger(&turn) != Some(&record.message_id)
+        || turn.trigger.as_ref().and_then(|t| t.task_id.as_ref()) != Some(&record.task_id)
+        || priority_consumer_tx(tx, record)?
+    {
+        return Ok(false);
+    }
+    let read = super::TaskResultSourceRead::new(tx, &record.agent_id);
+    let Some(task) = super::matching_durable_task_read(&read, record)? else {
+        return Ok(false);
+    };
+    let Some(message) = read.message(&record.message_id)? else {
+        return Ok(false);
+    };
+    Ok(super::non_reply_task_matches(&task, record)?
+        && message.id == record.message_id
+        && crate::wake_contract::agent_message_reply_reference(&message).is_none()
+        && TaskResultSettlementRecord::pending(&task, &message, record.created_at)?.is_some_and(
+            |pending| {
+                pending.result_identity == record.result_identity
+                    && pending.task_status == record.task_status
+            },
+        ))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskResultObligation {
     AlreadyAdmitted {

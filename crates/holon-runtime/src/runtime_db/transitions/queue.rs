@@ -1186,9 +1186,25 @@ impl RuntimeTransitionRepository<'_> {
             || completion_applied
             || terminal_tool_execution_applied;
         let mut task_write_keys = BTreeSet::new();
-        if let Some(prepared) = prepared_task_results {
+        let suppressed = command.operation == QueueOperation::Settle
+            && task_result_settlement.is_none()
+            && command
+                .turn_record
+                .as_ref()
+                .and_then(db::task_result_settlement::suppressed_trigger)
+                .is_some();
+        if suppressed && applied {
+            writer.upsert_turn_record(
+                tx,
+                command
+                    .turn_record
+                    .as_ref()
+                    .context("missing suppressed turn")?,
+            )?;
+        }
+        if let Some(prepared) = prepared_task_results.filter(|_| !suppressed || applied) {
             anyhow::ensure!(
-                task_result_settlement.is_some(),
+                task_result_settlement.is_some() || suppressed,
                 "Queue omitted frozen Result settlement"
             );
             let ack = prepared.execute()?;
@@ -1238,7 +1254,9 @@ impl RuntimeTransitionRepository<'_> {
             return Ok(TransitionCommit::default());
         }
         if let Some(turn_record) = command.turn_record.as_ref() {
-            writer.upsert_turn_record(tx, turn_record)?;
+            if !suppressed {
+                writer.upsert_turn_record(tx, turn_record)?;
+            }
             if command.operation == QueueOperation::Settle {
                 // Turn settlement consumes injection requests that targeted
                 // this turn without admitting them (#5859 RFC §4: one

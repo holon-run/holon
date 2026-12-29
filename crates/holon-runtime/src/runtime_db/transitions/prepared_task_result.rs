@@ -50,8 +50,8 @@ pub(crate) enum TaskResultOperation {
         at: chrono::DateTime<Utc>,
     },
     ConvergeRecovery {
-        result_identity: String,
-        message_id: String,
+        expected: Box<results::TaskResultSettlementRecord>,
+        rejected_non_reply: bool,
         at: chrono::DateTime<Utc>,
     },
     Defer {
@@ -163,13 +163,9 @@ impl PreparedTaskResultTransition {
             TaskResultOperation::SettleInvalidOnly { message_id, .. }
             | TaskResultOperation::SettleOwnerUnavailable { message_id, .. }
             | TaskResultOperation::Defer { message_id, .. } => required(message_id)?,
-            TaskResultOperation::ConvergeRecovery {
-                result_identity,
-                message_id,
-                ..
-            } => {
-                required(result_identity)?;
-                required(message_id)?;
+            TaskResultOperation::ConvergeRecovery { expected, .. } => {
+                required(&expected.result_identity)?;
+                required(&expected.message_id)?;
             }
             TaskResultOperation::MarkRecoveryDiagnostic {
                 result_identity, ..
@@ -270,14 +266,14 @@ impl PreparedTaskResultTransition {
                 limits,
             ),
             TaskResultOperation::ConvergeRecovery {
-                result_identity,
-                message_id,
+                expected,
+                rejected_non_reply,
                 at,
             } => results::select_converge_recovery_tx(
                 tx,
                 &self.agent_id,
-                result_identity,
-                message_id,
+                expected,
+                *rejected_non_reply,
                 *at,
                 limits,
             ),

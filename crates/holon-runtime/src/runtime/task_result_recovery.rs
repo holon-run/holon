@@ -674,12 +674,14 @@ impl RuntimeHandle {
         &self,
         record: &crate::runtime_db::TaskResultSettlementRecord,
         now: ProbeTime,
+        rejected_non_reply: bool,
     ) -> Result<bool> {
-        if !self
-            .inner
-            .runtime_db
-            .task_result_settlements()
-            .recovery_can_converge(record, now)?
+        if !rejected_non_reply
+            && !self
+                .inner
+                .runtime_db
+                .task_result_settlements()
+                .recovery_can_converge(record, now)?
         {
             return Ok(false);
         }
@@ -687,8 +689,8 @@ impl RuntimeHandle {
         self.apply_task_result_operation(
             (&record.result_identity, "converge_recovery", now),
             || crate::runtime_db::transitions::TaskResultOperation::ConvergeRecovery {
-                result_identity: record.result_identity.clone(),
-                message_id: record.message_id.clone(),
+                expected: Box::new(record.clone()),
+                rejected_non_reply,
                 at: now,
             },
         )
@@ -773,8 +775,11 @@ impl RuntimeHandle {
                 TaskResultObligation::InvalidOrStale => (Some("invalid_or_stale_obligation"), None),
                 TaskResultObligation::Settled { .. } | TaskResultObligation::Paused => continue,
             };
-            if deferred_reason == Some("invalid_or_stale_obligation")
-                && self.converge_task_result(record, now).await?
+            if (deferred_reason == Some("invalid_or_stale_obligation")
+                || (deferred_reason.is_none()
+                    && exact_continuation.is_none()
+                    && metadata.reply_message_id.is_none()))
+                && self.converge_task_result(record, now, false).await?
             {
                 continue;
             }
@@ -799,7 +804,7 @@ impl RuntimeHandle {
             {
                 // Recheck the Dropped status, owner and open attempt in the
                 // same transaction; an ordinary wait cannot consume this reply.
-                if !self.converge_task_result(record, now).await? {
+                if !self.converge_task_result(record, now,false).await? {
                     self.defer_task_result_probe(
                         record,
                         consuming_owner,
@@ -923,6 +928,20 @@ impl RuntimeHandle {
                     } else {
                         "awaiting_original_agent_reply_admission"
                     };
+                }
+            }
+            if eligible && metadata.reply_message_id.is_none() {
+                let task = super::task_reads::dispatch_task_record(&read.tasks, &record.task_id)?
+                    .context("qualified recovery task missing")?;
+                if !crate::runtime_db::task_result_settlement::non_reply_task_matches(task, record)?
+                {
+                    if exact_continuation.is_none()
+                        && self.converge_task_result(record, now, true).await?
+                    {
+                        continue;
+                    }
+                    eligible = false;
+                    reason = "non_reply_source_not_admissible";
                 }
             }
             if !eligible {

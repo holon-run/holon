@@ -436,7 +436,14 @@ fn dispatch_task_result_with_source_id<'a>(
         if let Some(id) = source_id {
             message.id = id;
         }
-        let admitted = runtime.enqueue(message).await?;
+        let admitted = if task.parent_message_id.as_deref() == Some(&message.id) {
+            runtime
+                .commit_terminal_task_result(&task, "task_completed", &message)
+                .await?;
+            message
+        } else {
+            runtime.enqueue(message).await?
+        };
         let scheduler_executor::RunLoopPoll::Message(scheduled) =
             scheduler_executor::SchedulerDecisionExecutor::new(runtime)
                 .poll()
@@ -1806,6 +1813,145 @@ async fn non_model_reentry_task_results_emit_a_result_brief_without_reopening_tu
     }));
     let transcript = runtime.storage().read_recent_transcript(10).unwrap();
     assert!(transcript.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn suppressed_child_settles_without_an_activation() {
+    use crate::runtime::tests::support::LifecycleHarness;
+    use crate::runtime_db::task_result_settlement::{
+        TaskResultSettlementDisposition, TaskResultSettlementState,
+    };
+    let mut harness = LifecycleHarness::new();
+    let runtime = harness.runtime();
+    let mut delivered = BriefRecord::new(
+        "default",
+        BriefKind::Result,
+        "Done.",
+        Some("operator-message".into()),
+        None,
+    );
+    delivered.turn_id = Some("turn-parent".into());
+    let delivered = persist_delivered_parent_fixture(runtime, delivered).await;
+    let mut legacy = Vec::new();
+    for index in 0..3 {
+        let id = format!("child-{index}");
+        let source = format!("result-{id}");
+        let mut child = task_with_kind(&id, TaskStatus::Running, false, TaskKind::ActorInvocation);
+        child.detail = Some(json!({"parent_turn_id":"turn-parent", "task_rejoin":true,
+        "created_new_subagent":true, "child_agent_id":"new-child"}));
+        runtime
+            .persist_task_transition(&child, "task_created")
+            .await
+            .unwrap();
+        child.status = TaskStatus::Completed;
+        child.parent_message_id = Some(source.clone());
+        dispatch_task_result_with_source_id(runtime, child, true, Some(source.clone()))
+            .await
+            .unwrap();
+        let mut result = runtime
+            .inner
+            .runtime_db
+            .task_result_settlements()
+            .latest_for_message(&source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.activation_id, None);
+        assert_eq!(
+            result.disposition,
+            Some(TaskResultSettlementDisposition::InvalidOrStale)
+        );
+        assert_eq!(result.next_recheck_at, None);
+        // Restore only the pre-fix settlement, preserving authentic turn and source.
+        result.state = TaskResultSettlementState::PersistedPending;
+        result.disposition = None;
+        result.settled_at = None;
+        result.next_recheck_at = Some(harness.now());
+        legacy.push(result);
+    }
+    for row in legacy.clone() {
+        let identity = row.result_identity.clone();
+        crate::runtime::task_result_recovery::budget_tests::owned_settlement_write(
+            runtime,
+            &identity,
+            move |tx| {
+                holon_storage::task_result_settlement::update_tx(tx, &row)?;
+                Ok(())
+            },
+        )
+        .await;
+    }
+    harness.advance(std::time::Duration::from_secs(31)).await;
+    assert!(runtime
+        .runtime_db()
+        .task_result_settlements()
+        .recovery_can_converge(&legacy[0], harness.now())
+        .unwrap());
+    // Prepared Result writes don't use Queue's transition fault hook.
+    let fault = |install| {
+        crate::runtime::task_result_recovery::budget_tests::owned_settlement_write(
+            runtime,
+            &legacy[0].result_identity,
+            move |tx| {
+                tx.execute_batch(if install {
+                    "CREATE TRIGGER fail_settlement AFTER UPDATE ON task_result_settlements
+                     BEGIN SELECT RAISE(ABORT, 'fixture settlement fault'); END;"
+                } else {
+                    "DROP TRIGGER fail_settlement;"
+                })?;
+                Ok(())
+            },
+        )
+    };
+    fault(true).await;
+    let error = runtime.emit_due_task_result_recovery().await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("fixture settlement fault"),
+        "{error:#}"
+    );
+    fault(false).await;
+    for row in &legacy {
+        assert_eq!(
+            runtime
+                .runtime_db()
+                .task_result_settlements()
+                .latest_for_message(&row.message_id)
+                .unwrap()
+                .as_ref(),
+            Some(row)
+        );
+    }
+    let mut settled = Vec::new();
+    for cycle in 0..4 {
+        if cycle == 1 {
+            harness.restart();
+        }
+        harness.advance(std::time::Duration::from_secs(31)).await;
+        let runtime = harness.runtime();
+        assert!(!runtime.emit_due_task_result_recovery().await.unwrap());
+        for (index, row) in legacy.iter().enumerate() {
+            let after = runtime
+                .runtime_db()
+                .task_result_settlements()
+                .latest_for_message(&row.message_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                after.disposition,
+                Some(TaskResultSettlementDisposition::InvalidOrStale)
+            );
+            assert_eq!(after.next_recheck_at, None);
+            assert_eq!(after.recovery_attempts, 0);
+            if cycle == 0 {
+                settled.push(after);
+            } else {
+                assert_eq!(after, settled[index]);
+            }
+        }
+        assert_eq!(
+            runtime.storage().read_recent_briefs(10).unwrap(),
+            vec![delivered.clone()]
+        );
+    }
 }
 
 #[tokio::test]

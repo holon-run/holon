@@ -264,6 +264,10 @@ enum Operation {
         disposition: TaskResultSettlementDisposition,
         now: DateTime<Utc>,
     },
+    SettleSuppressed {
+        turn_id: String,
+        now: DateTime<Utc>,
+    },
     SettleInvalidOnly {
         now: DateTime<Utc>,
     },
@@ -272,6 +276,8 @@ enum Operation {
         now: DateTime<Utc>,
     },
     ConvergeRecovery {
+        expected: Box<TaskResultSettlementRecord>,
+        rejected_non_reply: bool,
         now: DateTime<Utc>,
     },
     Defer {
@@ -1006,6 +1012,30 @@ impl PreparedTaskResultMutation<'_, '_> {
                     TaskResultWriteOutcome::Changed(false)
                 }
             }
+            Operation::SettleSuppressed { turn_id, now } => {
+                let mut changed = 0;
+                if let Some(selected) = self.selected.into_iter().next() {
+                    let mut record = selected.record;
+                    if obligation::classify_obligation_tx(
+                        tx,
+                        &record,
+                        None,
+                        record.work_item_id.as_deref(),
+                    )? == TaskResultObligation::Recoverable
+                        && obligation::suppressed_pending_tx(tx, &record, Some(&turn_id))?
+                    {
+                        settle(
+                            &mut record,
+                            TaskResultSettlementDisposition::InvalidOrStale,
+                            now,
+                        );
+                        record.next_recheck_at = None;
+                        write_ack(tx, &record, false, &mut actual)?;
+                        changed = 1;
+                    }
+                }
+                TaskResultWriteOutcome::Count(changed)
+            }
             Operation::SettleActivation { disposition, now } => {
                 let mut count = 0;
                 for selected in self.selected {
@@ -1044,15 +1074,33 @@ impl PreparedTaskResultMutation<'_, '_> {
                     TaskResultWriteOutcome::Changed(false)
                 }
             }
-            Operation::ConvergeRecovery { now } => {
+            Operation::ConvergeRecovery {
+                expected,
+                rejected_non_reply,
+                now,
+            } => {
                 let mut changed = false;
                 if let Some(selected) = self.selected.into_iter().next() {
                     let mut record = selected.record;
-                    if let Some(disposition) = recovery_convergence_tx(tx, &record, now)? {
-                        settle(&mut record, disposition, now);
-                        record.next_recheck_at = None;
-                        write_ack(tx, &record, false, &mut actual)?;
-                        changed = true;
+                    if *expected == record {
+                        if let Some(action) =
+                            recovery_convergence_tx(tx, &record, now, rejected_non_reply)?
+                        {
+                            match action {
+                                RecoveryConvergence::Settle(disposition) => {
+                                    settle(&mut record, disposition, now)
+                                }
+                                RecoveryConvergence::Pause => {
+                                    record.recovery_paused_at = Some(now);
+                                    record.updated_at = now;
+                                    record.deferred_reason =
+                                        Some("non_reply_source_not_admissible".into());
+                                }
+                            }
+                            record.next_recheck_at = None;
+                            write_ack(tx, &record, false, &mut actual)?;
+                            changed = true;
+                        }
                     }
                 }
                 TaskResultWriteOutcome::Changed(changed)
@@ -1520,6 +1568,31 @@ pub(crate) fn select_admit_message_tx<'tx, 'connection>(
         limits,
     )
 }
+pub(crate) fn select_suppressed_tx<'tx, 'connection>(
+    tx: &'tx Transaction<'connection>,
+    turn: &TurnRecord,
+    limits: TaskResultWriteLimits,
+) -> Result<TaskResultSelection<'tx, 'connection>> {
+    let source = suppressed_trigger(turn).context("missing suppressed result trigger")?;
+    inventory(
+        tx,
+        Operation::SettleSuppressed {
+            turn_id: turn.turn_id.clone(),
+            now: turn
+                .terminal
+                .as_ref()
+                .context("missing terminal")?
+                .completed_at,
+        },
+        "SELECT payload_json FROM task_result_settlements
+        WHERE agent_id=?1 AND message_id=?2 AND state='persisted_pending' AND activation_id IS NULL
+        ORDER BY rejoin_generation DESC LIMIT 1",
+        params![turn.agent_id, source],
+        Some(source),
+        limits,
+    )
+}
+
 pub(crate) fn select_settle_activation_tx<'tx, 'connection>(
     tx: &'tx Transaction<'connection>,
     agent: &str,
@@ -1615,17 +1688,17 @@ pub(crate) fn select_settle_owner_unavailable_tx<'tx, 'connection>(
 pub(crate) fn select_converge_recovery_tx<'tx, 'connection>(
     tx: &'tx Transaction<'connection>,
     agent: &str,
-    identity: &str,
-    message: &str,
+    expected: &TaskResultSettlementRecord,
+    rejected_non_reply: bool,
     now: DateTime<Utc>,
     limits: TaskResultWriteLimits,
 ) -> Result<TaskResultSelection<'tx, 'connection>> {
     inventory(
         tx,
-        Operation::ConvergeRecovery { now },
+        Operation::ConvergeRecovery { expected:Box::new(expected.clone()),rejected_non_reply, now },
         "SELECT payload_json FROM task_result_settlements WHERE result_identity=?1 AND agent_id=?2 AND message_id=?3",
-        params![identity, agent, message],
-        Some(message),
+        params![expected.result_identity, agent, expected.message_id],
+        Some(&expected.message_id),
         limits,
     )
 }

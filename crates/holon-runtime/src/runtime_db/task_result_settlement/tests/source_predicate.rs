@@ -1093,6 +1093,11 @@ fn non_reply_projection_preserves_full_task_and_fence_decode_semantics() -> Resu
         "cancelled",
         "interrupted",
         "child",
+        "new-actor",
+        "new-actor-compact",
+        "mixed-actor",
+        "peer-actor",
+        "missing-child",
         "recovery",
         "generation-u64-max",
         "missing-id",
@@ -1183,6 +1188,21 @@ fn non_reply_projection_preserves_full_task_and_fence_decode_semantics() -> Resu
                 record.task_status = case.into();
             }
             "child" => value["kind"] = serde_json::json!("child_agent_task"),
+            "new-actor" | "new-actor-compact" | "mixed-actor" | "peer-actor" | "missing-child" => {
+                value["kind"] = serde_json::to_value(TaskKind::ActorInvocation)?;
+                let detail = value["detail"].as_object_mut().unwrap();
+                if case == "new-actor-compact" {
+                    detail.remove("rejoin_obligation_id");
+                    detail.remove("rejoin_generation");
+                }
+                if matches!(case, "new-actor-compact" | "mixed-actor") {
+                    detail.insert("task_rejoin".into(), true.into());
+                }
+                detail.insert("created_new_subagent".into(), (case != "peer-actor").into());
+                if case != "missing-child" {
+                    detail.insert("child_agent_id".into(), "child".into());
+                }
+            }
             "recovery" => {
                 value["recovery"] = serde_json::json!({
                     "kind": "subagent_task", "summary": "summary", "prompt": "prompt",
@@ -1286,6 +1306,8 @@ fn non_reply_projection_preserves_full_task_and_fence_decode_semantics() -> Resu
                 | "cancelled"
                 | "interrupted"
                 | "child"
+                | "new-actor"
+                | "new-actor-compact"
                 | "recovery"
                 | "generation-u64-max"
         ) {
