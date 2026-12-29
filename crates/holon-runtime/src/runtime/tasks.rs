@@ -171,14 +171,24 @@ enum DiagnosticPersistDecision {
     RetryBudgetExhausted { attempts: u32, max_attempts: u32 },
 }
 
-#[derive(Debug)]
-struct DiagnosticPersistTracker {
-    persisted: Option<(ChildInvocationRecoveryState, ChildInvocationReason)>,
-    failing_target: Option<(ChildInvocationRecoveryState, ChildInvocationReason)>,
+#[derive(Debug, Clone)]
+struct DiagnosticTargetFailureState {
     failures: u32,
     next_retry_at: Option<tokio::time::Instant>,
     next_backoff: Duration,
     abandoned: bool,
+}
+
+#[derive(Debug)]
+struct DiagnosticPersistTracker {
+    persisted: Option<(ChildInvocationRecoveryState, ChildInvocationReason)>,
+    // Retained across consecutive write failures so alternating between targets
+    // cannot reset a previously seen target's backoff or retry budget. Cleared
+    // once any diagnostic write succeeds.
+    failed_targets: Vec<(
+        (ChildInvocationRecoveryState, ChildInvocationReason),
+        DiagnosticTargetFailureState,
+    )>,
     max_attempts: u32,
     initial_backoff: Duration,
     max_backoff: Duration,
@@ -196,61 +206,77 @@ impl DiagnosticPersistTracker {
     fn with_limits(max_attempts: u32, initial_backoff: Duration, max_backoff: Duration) -> Self {
         Self {
             persisted: None,
-            failing_target: None,
-            failures: 0,
-            next_retry_at: None,
-            next_backoff: initial_backoff,
-            abandoned: false,
+            failed_targets: Vec::new(),
             max_attempts: max_attempts.max(1),
             initial_backoff,
             max_backoff,
         }
     }
 
-    fn reset_failure_state(
+    fn target_failure(
+        &self,
+        target: (ChildInvocationRecoveryState, ChildInvocationReason),
+    ) -> Option<&DiagnosticTargetFailureState> {
+        self.failed_targets
+            .iter()
+            .find_map(|(seen, state)| (*seen == target).then_some(state))
+    }
+
+    fn target_failure_mut(
         &mut self,
         target: (ChildInvocationRecoveryState, ChildInvocationReason),
-    ) {
-        self.failing_target = Some(target);
-        self.failures = 0;
-        self.next_retry_at = None;
-        self.next_backoff = self.initial_backoff;
-        self.abandoned = false;
+    ) -> &mut DiagnosticTargetFailureState {
+        if let Some(index) = self
+            .failed_targets
+            .iter()
+            .position(|(seen, _)| *seen == target)
+        {
+            return &mut self.failed_targets[index].1;
+        }
+        self.failed_targets.push((
+            target,
+            DiagnosticTargetFailureState {
+                failures: 0,
+                next_retry_at: None,
+                next_backoff: self.initial_backoff,
+                abandoned: false,
+            },
+        ));
+        &mut self
+            .failed_targets
+            .last_mut()
+            .expect("inserted target failure state")
+            .1
     }
 
     fn should_attempt(
-        &mut self,
+        &self,
         target: (ChildInvocationRecoveryState, ChildInvocationReason),
         now: tokio::time::Instant,
     ) -> bool {
         if self.persisted == Some(target) {
             return false;
         }
-        if self.failing_target != Some(target) {
-            self.reset_failure_state(target);
+        let Some(state) = self.target_failure(target) else {
             return true;
-        }
-        if self.abandoned {
+        };
+        if state.abandoned {
             return false;
         }
-        self.next_retry_at.is_none_or(|deadline| now >= deadline)
+        state.next_retry_at.is_none_or(|deadline| now >= deadline)
     }
 
     fn record_success(
         &mut self,
         target: (ChildInvocationRecoveryState, ChildInvocationReason),
     ) -> u32 {
-        let prior_failures = if self.failing_target == Some(target) {
-            self.failures
-        } else {
-            0
-        };
+        let prior_failures = self
+            .failed_targets
+            .iter()
+            .map(|(_, state)| state.failures)
+            .fold(0_u32, u32::saturating_add);
         self.persisted = Some(target);
-        self.failing_target = None;
-        self.failures = 0;
-        self.next_retry_at = None;
-        self.next_backoff = self.initial_backoff;
-        self.abandoned = false;
+        self.failed_targets.clear();
         prior_failures
     }
 
@@ -260,41 +286,41 @@ impl DiagnosticPersistTracker {
         now: tokio::time::Instant,
         permanent: bool,
     ) -> DiagnosticPersistDecision {
-        if self.failing_target != Some(target) {
-            self.reset_failure_state(target);
-        }
-        self.failures = self.failures.saturating_add(1);
+        let max_attempts = self.max_attempts;
+        let max_backoff = self.max_backoff;
+        let state = self.target_failure_mut(target);
+        state.failures = state.failures.saturating_add(1);
         if permanent {
-            self.abandoned = true;
-            self.next_retry_at = None;
-            return if self.failures == 1 {
+            state.abandoned = true;
+            state.next_retry_at = None;
+            return if state.failures == 1 {
                 DiagnosticPersistDecision::PermanentFailureAbandoned { attempt: 1 }
             } else {
                 DiagnosticPersistDecision::RetryBudgetExhausted {
-                    attempts: self.failures,
-                    max_attempts: self.max_attempts,
+                    attempts: state.failures,
+                    max_attempts,
                 }
             };
         }
-        if self.failures >= self.max_attempts {
-            self.abandoned = true;
-            self.next_retry_at = None;
+        if state.failures >= max_attempts {
+            state.abandoned = true;
+            state.next_retry_at = None;
             return DiagnosticPersistDecision::RetryBudgetExhausted {
-                attempts: self.failures,
-                max_attempts: self.max_attempts,
+                attempts: state.failures,
+                max_attempts,
             };
         }
-        self.next_retry_at = Some(now + self.next_backoff);
-        self.next_backoff = (self.next_backoff * 2).min(self.max_backoff);
-        if self.failures == 1 {
+        state.next_retry_at = Some(now + state.next_backoff);
+        state.next_backoff = (state.next_backoff * 2).min(max_backoff);
+        if state.failures == 1 {
             DiagnosticPersistDecision::FirstFailureRetryScheduled {
                 attempt: 1,
-                max_attempts: self.max_attempts,
+                max_attempts,
             }
         } else {
             DiagnosticPersistDecision::RetryFailed {
-                attempt: self.failures,
-                max_attempts: self.max_attempts,
+                attempt: state.failures,
+                max_attempts,
             }
         }
     }

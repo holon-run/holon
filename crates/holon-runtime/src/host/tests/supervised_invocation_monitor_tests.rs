@@ -1764,6 +1764,231 @@ async fn supervised_invocation_diagnostic_persist_retries_are_bounded_and_retain
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
+async fn supervised_invocation_alternating_diagnostic_targets_stay_bounded_and_converge_on_ready() {
+    use tracing::instrument::WithSubscriber;
+
+    let output = Arc::new(InvocationDiagnosticLog::default());
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(output.clone())
+        .finish();
+    let (_home, host, mut task) = source_bound_invocation_fixture();
+    let parent = host.default_runtime().await.unwrap();
+    task.recovery = Some(TaskRecoverySpec::ChildAgentTask {
+        summary: "alternating diagnostic targets stay bounded".into(),
+        prompt: "must never be replayed".into(),
+        authority_class: AuthorityClass::OperatorInstruction,
+        workspace_mode: ChildAgentWorkspaceMode::Inherit,
+        lifecycle_disposition: crate::types::AgentLifecycleDisposition::Retain,
+    });
+    crate::runtime::write_child_task_for_test(&parent, &task)
+        .await
+        .unwrap();
+    let original_payload: String = host
+        .runtime_db()
+        .connection()
+        .unwrap()
+        .query_row(
+            "SELECT payload_json FROM execution_protocol_attempts WHERE agent_id = 'source-bound-child' LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut non_matching_value: serde_json::Value = serde_json::from_str(&original_payload).unwrap();
+    non_matching_value["source_message_id"] = json!("other-source-message");
+    let non_matching_payload = serde_json::to_string(&non_matching_value).unwrap();
+
+    // Start in Target A (Pending / AwaitingAdmission) while all diagnostic writes fail.
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE execution_protocol_attempts SET payload_json = ?1 WHERE agent_id = 'source-bound-child'",
+            rusqlite::params![non_matching_payload],
+        )
+        .unwrap();
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_recovery_diagnostic BEFORE INSERT ON tasks
+             WHEN NEW.task_id = 'task-source-bound'
+               AND json_extract(NEW.payload_json, '$.detail.recovery_diagnostic') IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'alternating persist storage fault'); END;",
+        )
+        .unwrap();
+    parent
+        .recover_supervised_child_tasks(vec![task.clone()])
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+
+    let logs = || output.text();
+    let persist_failed = "could not persist supervised invocation diagnostic";
+    let persist_retrying = "retrying supervised invocation diagnostic persistence";
+    let persist_exhausted = "exhausted supervised invocation diagnostic persistence retries";
+    let persist_attempt_count = |text: &str, reason: &str| {
+        text.lines()
+            .filter(|line| {
+                line.contains(reason)
+                    && (line.contains(persist_failed)
+                        || line.contains(persist_retrying)
+                        || line.contains(persist_exhausted))
+            })
+            .count()
+    };
+    let set_child_payload = |payload: &str| {
+        host.runtime_db()
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE execution_protocol_attempts SET payload_json = ?1 WHERE agent_id = 'source-bound-child'",
+                rusqlite::params![payload],
+            )
+            .unwrap();
+    };
+
+    // 1. Observe Target A's first failure (sets A's 500ms backoff).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while persist_attempt_count(&logs(), "resolution_reason=AwaitingAdmission") < 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("target A should log its first persist failure");
+
+    // 2. Switch to Target B and observe B's first failure (allowed immediately).
+    set_child_payload("{}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while persist_attempt_count(&logs(), "resolution_reason=ResolutionFailed") < 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("target B should log its first persist failure");
+
+    // 3. Switch back to Target A immediately and wait briefly (< A's 500ms backoff):
+    // returning to A must NOT reset A's failure state or bypass its backoff.
+    set_child_payload(&non_matching_payload);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        persist_attempt_count(&logs(), "resolution_reason=AwaitingAdmission"),
+        1,
+        "returning to target A within its backoff window must not bypass backoff: {}",
+        logs()
+    );
+
+    // 4. Continue alternating between A and B until both exhaust their 4-attempt budgets.
+    let mut use_target_b = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let captured = logs();
+        let exhausted_a = captured
+            .lines()
+            .filter(|line| {
+                line.contains(persist_exhausted)
+                    && line.contains("resolution_reason=AwaitingAdmission")
+            })
+            .count();
+        let exhausted_b = captured
+            .lines()
+            .filter(|line| {
+                line.contains(persist_exhausted)
+                    && line.contains("resolution_reason=ResolutionFailed")
+            })
+            .count();
+        if exhausted_a >= 1 && exhausted_b >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "both alternating targets must exhaust within budget: {captured}"
+        );
+        // Only spend polls on a target that still has remaining retry budget,
+        // while alternating whenever both remain active.
+        use_target_b = match (exhausted_a >= 1, exhausted_b >= 1) {
+            (false, false) => !use_target_b,
+            (true, false) => true,
+            (false, true) => false,
+            (true, true) => break,
+        };
+        if use_target_b {
+            set_child_payload("{}");
+        } else {
+            set_child_payload(&non_matching_payload);
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
+
+    // 5. Continue alternating A and B after exhaustion; no further writes or logs may fire.
+    for step in 0..4 {
+        if step % 2 == 0 {
+            set_child_payload(&non_matching_payload);
+        } else {
+            set_child_payload("{}");
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    let captured = logs();
+    for reason in [
+        "resolution_reason=AwaitingAdmission",
+        "resolution_reason=ResolutionFailed",
+    ] {
+        assert_eq!(
+            captured
+                .lines()
+                .filter(|line| line.contains(persist_failed) && line.contains(reason))
+                .count(),
+            1,
+            "first-failure error must be logged exactly once for {reason}: {captured}"
+        );
+        assert_eq!(
+            captured
+                .lines()
+                .filter(|line| line.contains(persist_exhausted) && line.contains(reason))
+                .count(),
+            1,
+            "exhaustion must be logged exactly once for {reason}: {captured}"
+        );
+        assert_eq!(
+            persist_attempt_count(&captured, reason),
+            4,
+            "total diagnostic persist attempts must stay strictly bounded to 4 for {reason}: {captured}"
+        );
+    }
+
+    // Even while reject_recovery_diagnostic stays installed, restoring valid
+    // child resolution lets the retained monitor settle Ready -> Completed once.
+    host.runtime_db()
+        .connection()
+        .unwrap()
+        .execute(
+            "UPDATE execution_protocol_attempts SET payload_json = ?1 WHERE agent_id = 'source-bound-child'",
+            rusqlite::params![original_payload],
+        )
+        .unwrap();
+    let terminal = wait_for_terminal_task(&parent, &task.id).await;
+    assert_eq!(terminal.status, TaskStatus::Completed);
+    let results = host
+        .runtime_db()
+        .messages()
+        .all(Some(&task.agent_id))
+        .unwrap()
+        .into_iter()
+        .filter(|message| {
+            message.kind == crate::types::MessageKind::TaskResult
+                && matches!(&message.origin, crate::types::MessageOrigin::Task { task_id } if task_id == &task.id)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 1);
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
 async fn supervised_invocation_monitor_retains_responsibility_after_commit_retry_exhaustion() {
     let (_home, host, mut task) = source_bound_invocation_fixture();
     let parent = host.default_runtime().await.unwrap();

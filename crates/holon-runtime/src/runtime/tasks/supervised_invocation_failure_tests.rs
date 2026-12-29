@@ -263,7 +263,9 @@ fn supervised_invocation_diagnostic_persist_tracker_is_bounded_idempotent_and_ob
     // Once exhausted, the unchanged diagnostic is not retried indefinitely.
     assert!(!tracker.should_attempt(target, t0 + Duration::from_secs(60)));
 
-    // A different diagnostic reason resets the retry budget and can recover cleanly.
+    // A different diagnostic reason that has not been seen yet gets a first
+    // attempt while retaining previously seen targets' budgets until a write
+    // succeeds.
     let next_target = (
         ChildInvocationRecoveryState::RecoveryBlocked,
         ChildInvocationReason::MissingInvocationBinding,
@@ -276,9 +278,14 @@ fn supervised_invocation_diagnostic_persist_tracker_is_bounded_idempotent_and_ob
             max_attempts: 3,
         }
     );
-    assert_eq!(tracker.record_success(next_target), 1);
+    // Returning to the previously exhausted target before any write succeeds
+    // stays abandoned.
+    assert!(!tracker.should_attempt(target, t0 + Duration::from_secs(60)));
+    // Once any diagnostic write succeeds, failure budgets reset cleanly.
+    assert_eq!(tracker.record_success(next_target), 4);
     // Idempotent after persistence.
     assert!(!tracker.should_attempt(next_target, t0 + Duration::from_secs(120)));
+    assert!(tracker.should_attempt(target, t0 + Duration::from_secs(120)));
 
     // Permanent failures stop immediately on attempt 1.
     let permanent_target = (
@@ -325,6 +332,107 @@ fn supervised_invocation_diagnostic_persist_tracker_is_bounded_idempotent_and_ob
             "missing {field}: {recovered_logs}"
         );
     }
+}
+
+#[test]
+fn supervised_invocation_alternating_targets_preserve_backoff_and_budget_until_success() {
+    let mut tracker = DiagnosticPersistTracker::with_limits(
+        3,
+        Duration::from_millis(500),
+        Duration::from_secs(2),
+    );
+    let target_a = (
+        ChildInvocationRecoveryState::Pending,
+        ChildInvocationReason::AwaitingAdmission,
+    );
+    let target_b = (
+        ChildInvocationRecoveryState::RecoveryBlocked,
+        ChildInvocationReason::ResolutionFailed,
+    );
+    let t0 = tokio::time::Instant::now();
+
+    // First failure on A sets A's backoff to 500ms.
+    assert!(tracker.should_attempt(target_a, t0));
+    assert_eq!(
+        tracker.record_failure(target_a, t0, false),
+        DiagnosticPersistDecision::FirstFailureRetryScheduled {
+            attempt: 1,
+            max_attempts: 3,
+        }
+    );
+    // First appearance of B is allowed immediately.
+    let t1 = t0 + Duration::from_millis(100);
+    assert!(tracker.should_attempt(target_b, t1));
+    assert_eq!(
+        tracker.record_failure(target_b, t1, false),
+        DiagnosticPersistDecision::FirstFailureRetryScheduled {
+            attempt: 1,
+            max_attempts: 3,
+        }
+    );
+    // Returning to A before A's backoff deadline must NOT bypass A's backoff.
+    let t2 = t0 + Duration::from_millis(200);
+    assert!(!tracker.should_attempt(target_a, t2));
+    // Returning to B before B's backoff deadline must NOT bypass B's backoff.
+    assert!(!tracker.should_attempt(target_b, t0 + Duration::from_millis(599)));
+
+    // Once A's backoff elapses, A increments to attempt 2 (not reset to 1).
+    let t3 = t0 + Duration::from_millis(500);
+    assert!(tracker.should_attempt(target_a, t3));
+    assert_eq!(
+        tracker.record_failure(target_a, t3, false),
+        DiagnosticPersistDecision::RetryFailed {
+            attempt: 2,
+            max_attempts: 3,
+        }
+    );
+    // B also increments to attempt 2 after its backoff elapses.
+    let t4 = t0 + Duration::from_millis(600);
+    assert!(tracker.should_attempt(target_b, t4));
+    assert_eq!(
+        tracker.record_failure(target_b, t4, false),
+        DiagnosticPersistDecision::RetryFailed {
+            attempt: 2,
+            max_attempts: 3,
+        }
+    );
+
+    // Exhaust both A and B on attempt 3.
+    let t5 = t0 + Duration::from_millis(1500);
+    assert!(tracker.should_attempt(target_a, t5));
+    assert_eq!(
+        tracker.record_failure(target_a, t5, false),
+        DiagnosticPersistDecision::RetryBudgetExhausted {
+            attempts: 3,
+            max_attempts: 3,
+        }
+    );
+    let t6 = t0 + Duration::from_millis(1600);
+    assert!(tracker.should_attempt(target_b, t6));
+    assert_eq!(
+        tracker.record_failure(target_b, t6, false),
+        DiagnosticPersistDecision::RetryBudgetExhausted {
+            attempts: 3,
+            max_attempts: 3,
+        }
+    );
+
+    // Repeated A/B alternations after exhaustion must never retry either target.
+    for step in 1..=10 {
+        let later = t6 + Duration::from_secs(step * 10);
+        assert!(!tracker.should_attempt(target_a, later));
+        assert!(!tracker.should_attempt(target_b, later));
+    }
+
+    // A write success resets budgets for future failures.
+    let target_c = (
+        ChildInvocationRecoveryState::RecoveryBlocked,
+        ChildInvocationReason::MissingInvocationBinding,
+    );
+    assert!(tracker.should_attempt(target_c, t6 + Duration::from_secs(120)));
+    assert_eq!(tracker.record_success(target_c), 6);
+    assert!(tracker.should_attempt(target_a, t6 + Duration::from_secs(121)));
+    assert!(tracker.should_attempt(target_b, t6 + Duration::from_secs(121)));
 }
 
 fn capture(run: impl FnOnce()) -> String {
