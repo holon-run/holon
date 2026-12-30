@@ -313,6 +313,7 @@ holon --profile lab tail --agent worker --include-progress --follow
 holon --profile lab prompt --agent worker "Summarize status"
 holon --profile lab agent send --from peer-a peer-b "Check status"
 holon --profile lab agent invoke --from peer-a --agent peer-b "Audit PR"
+holon --profile lab agent invocation <INVOCATION_ID> --wait-ms 10000
 holon --profile lab agent enqueue --agent peer-b "Continue verification"
 ```
 
@@ -349,10 +350,31 @@ holon --profile lab agent enqueue --agent peer-b "Continue verification"
 - **远程目标与兼容性规则：**
   - 单 Agent 远程命令必须显式指定目标（`--agent`、`<AGENT_ID>` 或
     `--from`），且拒绝 `self`。
-  - 远程 `prompt` 仅限 operator 使用；携带 Agent 调用方上下文
-    （`HOLON_CALLER_AGENT_ID`）时在任何网络请求之前即以退出码 `2` 拒绝。
-  - 远程 `agent send` 与 `agent invoke` 即使本地设置了调用方环境变量，
-    也必须显式 `--from`。
+  - 远程 `prompt` 以当前配置文件认证的 operator 主体执行。携带本地调用方
+    声明（`HOLON_CALLER_AGENT_ID`）时，它只作为溯源元数据记录，既不用于
+    认证，也不会切换身份。携带该声明时，CLI 会先确认远端 daemon 能确认
+    prompt 来源（匹配的干净 Git 构建，或稳定版远端 daemon `>= 0.66.0`）；否则
+    不会发出该 prompt。
+  - 远程 `agent send` 与 `agent invoke` 接受显式 `--from <ID>`，表示在远端
+    daemon 上解析的发送方或委派方，认证所用的配置文件主体会单独审计。
+    对已存在的目标省略 `--from` 时，命令会以认证主体发送跨节点消息或调用，
+    不会回退到本地调用方：
+
+    ```bash
+    holon --profile lab agent send peer-b "Record this"
+    holon --profile lab agent invoke --agent peer-b "Reply with the status"
+    holon --profile lab agent invocation <INVOCATION_ID>
+    ```
+
+    跨节点 `send` 拒绝 `--from self` 以及 peer 路由、关联或幂等选项。不带
+    `--from` 的跨节点 `invoke` 只接受已有目标并返回 `invocation_id`；带显式
+    `--from` 时沿用 Agent 间调用路径并返回任务句柄。对于绑定主体的调用，需要另用
+    `holon --profile lab agent invocation <INVOCATION_ID> --wait-ms <MS>` 等待。
+    `--new-subagent` 与 `--reply-timeout-ms` 仍必须配合显式 `--from`。
+    `agent invocation` 只支持非本地 `--profile`，且仅同一认证主体可用：未知、
+    无权访问、已删除或重建的目标都没有可用句柄。`--wait-ms` 在前台按预算
+    轮询，超时后 `status` 保留为 `pending`，绝不重发或取消工作；`replied`
+    表示收到回复，不代表所请求的工作已经完成。
   - 远程 `agent enqueue` 必须显式 `--agent`，并在发送任何写入前检查
     `GET /api/control/runtime/status`：远端 daemon 必须上报
     `control_protocol_version >= 1`，且产品兼容
@@ -463,25 +485,30 @@ holon agent delete reviewer --yes
 清理前导出私有历史与 AgentHome，传入 `--wait` 会阻塞直到删除任务完成。非交互
 模式下需要 `--yes`（`--dry-run` 时不需要）。
 
-传入 `--force` 可通过控制面准入强制删除当前受监管的私有临时子 Agent（已提升、独立、
-持久、默认以及监督关系已关闭的 Agent 会被拒绝）。强制删除会取消未到期的 sleep、定时器、
-已排队的唤醒或输入以及打开的等待，默认归档用户交付物（`--no-archive` 可跳过；不能与
-`--archive` 同用），若存在活跃运行、活跃命令任务或无法证明的正在运行状态则直接拒绝
-且不做部分删除，并写入一条可通过
+传入 `--force` 可通过控制面准入强制删除任意非默认 Agent；配置的默认 Agent 及
+默认类型目标仍被禁止。在终止任何活跃轮次之前，运行时会校验目标资格、级联要求、
+已有作业的策略冲突、确认范围以及不可中止的活跃阻塞项，因此被拒绝的请求不会停止工作。
+强制删除会取消未到期的 sleep、定时器、已排队的唤醒或输入以及打开的等待，默认归档
+用户交付物（`--no-archive` 可跳过；不能与 `--archive` 同用），并写入一条可通过
 `holon agent deletions --deletion-id <JOB>` 查询的持久化
 `agent_force_delete_requested` 审计记录。先用
 `holon agent delete <AGENT_ID> --force --dry-run` 预览影响并获取绑定范围的
 `confirmation_token`，再以
 `--force --expected-incarnation <N> --yes --reason <REASON>` 及可选的
 `--confirmation-token <TOKEN>` 执行（交互式运行会自动预览并绑定确认；子 Agent 范围扩大
-或待处理影响变化会使令牌失效，需重新预览）。
+或待处理影响变化会使令牌失效，需重新预览）。非交互的 `--force --yes` 必须提供
+`--expected-incarnation <N>`。
 
 强制删除作业如果已到逻辑终态但无法证明物理清理完成（例如保留残留或某个阶段被阻塞），会
 停入 `quarantined`，而不是自动重新调度。与 `needs_attention`（删除已停止，等待操作者
 做出归属或清理决策后继续）不同，`quarantined` 作业在逻辑上已经终结：身份不再被准入，
-并从常规名册中隐藏，但阻塞证据会持久保留，供操作者恢复使用。对已停在 `needs_attention`
-或 `quarantined` 的目标再次执行 `--force` 不会绕过或替换原作业，而是以
-`force_delete_existing_job_conflict` 拒绝。
+并从常规名册中隐藏，但阻塞证据会持久保留，供操作者恢复使用。对已停止或卡住的删除
+作业（`needs_attention`、`quarantined`、`retryable_failed`），以及孤立的
+`Deleting`/`Deleted` 状态，`--force` 会在原 `deletion_id` 上原地接管已有作业，并记录
+`force_delete_takeover` 审计条目。它仍会拒绝策略不同的运行中作业、已停止且启用归档的
+`Archive` 作业，以及针对启用归档作业的 `--no-archive`。冲突的 Workspace 根注册会被
+隔离为保留资源；包含已关联 Git 检出目录的 AgentHome 会被保留而非删除；若释放 ID 重建
+时该保留目录仍存在，运行时会先把它移入 Agent 隔离目录再引导新 incarnation。
 
 如果删除作业停在 `needs_attention` 或 `quarantined`，用
 `--resolve <DECISION>` 显式解决：
@@ -579,6 +606,23 @@ holon agent deletion-repair planner \
   --confirmation-token repair_...
 ```
 
+`--all-stopped` 会一次性检查所有已停止的删除作业（`needs_attention` 与
+`quarantined`），而不是只检查单个 Agent。可选的 `--reason-filter <SUBSTR>` 会对作业
+的最近错误、阶段或所需输入做大小写不敏感的子串过滤。只读输出会分类列出可修复、被阻塞
+和已漂移的条目，并打印绑定快照的 `batch_deletion_repair:<count>:<sha256>` 令牌：
+
+```bash
+holon agent deletion-repair --all-stopped --reason-filter repair_reconcile
+holon agent deletion-repair --all-stopped --apply \
+  --reason-filter repair_reconcile \
+  --confirmation-token batch_deletion_repair:<count>:<sha256>
+```
+
+应用批量修复需要来自匹配快照的令牌，并使用与只读检查相同的 `--reason-filter`（过滤
+器本身会计入令牌），每个可修复条目会在各自独立的短事务中执行。快照过期会
+fail-closed；被阻塞的条目只报告而不应用。`--all-stopped` 不能与 Agent ID 或单
+Agent 证据字段组合。
+
 `--observed-phase` 接受 `fence`、`quiesce`、`ingress`、`scheduler`、`workspace`、`archive`、`index`、`home` 或 `finalize`。应用修复会将身份设为 `Deleting`，并把删除作业以当前阶段回到 `pending`，不会让阶段后退。修复永远不会恢复 `Active`，也不会绕过 Workspace 移交。证据发生变化（`stale_repair_evidence`）或仍有阻塞项（`deletion_repair_blocked`，例如存在活跃运行时、未结算的 Workspace 移交、残留任务或队列条目）时，修复会 fail-closed。在运行时存在状态不变的前提下，使用相同证据和令牌重复 `--apply` 是幂等的（`idempotent: true`）。
 
 传入 `--expected-incarnation <N>` 会走共享的 incarnation 围栏安全清理路径，其入口、
@@ -639,7 +683,8 @@ holon agent enqueue "Verify follow-up checks" --priority next
 - `holon agent send <TARGET_AGENT_ID> [<MESSAGE>] [--stdin] [--from <AGENT_ID>] [--forward] [--reply-context-id <ID>] [--correlation-id <ID>] [--idempotency-key <KEY>] [--output auto|json|text]` 通过 `POST /api/control/agents/{agent_id}/send-message` 发送 Agent 间直接消息（对齐 `SendAgentMessage`），保留发送方 Agent 身份与继承权限，不伪装为 Operator 提示词。
 - `holon agent invoke` 通过 `POST /api/control/agents/{agent_id}/invoke` 发起受监管调用（对齐 `InvokeAgent`），在 `--agent <TARGET_AGENT_ID>`（可选 `--reply-timeout-ms <MS>`）与 `--new-subagent`（可选 `--template` / `--name` / `--workspace-mode inherit|worktree` / `--model` / `--driver native|acp` / `--acp-profile` / `--acp-role` / `--acp-model`）间二选一，返回含 `task_handle.task_id` 的 `AgentInvocationReceipt`，可通过 `holon task status` 观测。
 - `holon agent enqueue [<TEXT>] [--stdin] [--agent <AGENT_ID>] [--priority interject|next|normal|background] [--output auto|json|text]` 通过 `POST /api/control/agents/{agent_id}/enqueue` 入队内部 `InternalFollowup` 续办（对齐 `Enqueue`，默认优先级 `next`），遵循 `for_self_enqueue()` 权限上限、挂接当前活跃 `work_item_id` 并记录控制面入队溯源。`holon agent enqueue` 仅用于排入内部续办（在 Agent 模式下省略 `--agent` 即投递给自身），跨 Agent 消息请使用 `SendAgentMessage` / `holon agent send`。
-- 在 Agent 模式（包括无 `HOLON_CALLER_SOURCE_*` 的 ACP 环境）下，`holon agent send` / `holon agent invoke` 默认将 `--from` 指向 `HOLON_CALLER_AGENT_ID`，`holon agent enqueue` 默认将 `--agent` 指向 `HOLON_CALLER_AGENT_ID`。在非 Agent 模式下，`holon agent send` 与 `holon agent invoke` **必须**显式传入 `--from <AGENT_ID>`（不再回退到默认 Agent，缺省直接以退出码 `2` 报错；若要从终端发送人类操作员指令，请改用 `holon prompt [--agent <target>]`），而 `holon agent enqueue` 省略 `--agent` 时保持默认 Agent 解析不变。以上命令对畸形 `HOLON_CALLER_*` 均 fail-closed，且不允许通过参数或请求头提权。
+- 在 Agent 模式（包括无 `HOLON_CALLER_SOURCE_*` 的 ACP 环境）下，`holon agent send` / `holon agent invoke` 默认将 `--from` 指向 `HOLON_CALLER_AGENT_ID`，`holon agent enqueue` 默认将 `--agent` 指向 `HOLON_CALLER_AGENT_ID`。在非 Agent 模式下，`holon agent send` 与 `holon agent invoke` **必须**显式传入 `--from <AGENT_ID>`（不再回退到默认 Agent，缺省直接以退出码 `2` 报错；若要从终端发送人类操作员指令，请改用 `holon prompt [--agent <target>]`）；使用非本地 profile 向既有 Agent 发送时可省略 `--from`，以已认证主体执行。`holon agent enqueue` 省略 `--agent` 时保持默认 Agent 解析不变。以上命令对畸形 `HOLON_CALLER_*` 均 fail-closed，且不允许通过参数或请求头提权。
+- 在非本地 `--profile` 下，不带 `--from` 的 `holon agent send <TARGET> <TEXT>` 与 `holon agent invoke --agent <TARGET> <TEXT>` 以已认证 operator 主体执行，返回投递回执或可轮询的 `invocation_id`；可用 `holon agent invocation <INVOCATION_ID> [--wait-ms <MS>]` 查询回复。本地调用方声明只作为溯源元数据，显式 `--from` 仍走 Agent 间路径。
 
 ```bash
 holon inbox webhook --agent reviewer list

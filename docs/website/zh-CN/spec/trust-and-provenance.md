@@ -184,6 +184,10 @@ Holon 的来源契约：
 - Agent 间投递（`SendAgentMessage`、面向已有 Agent 的 `InvokeAgent`、回复与转发）
   会为投递出的消息派生 `RuntimeInstruction`，同时单独保留调用方的原始权威；这类
   投递不授予操作者队列准入权限。
+- 跨节点远程消息和调用由所选 daemon 根据认证的配置文件主体解析收发两端。
+  本地 `HOLON_CALLER_*` 声明只是溯源元数据，绝不用作认证；远程 `prompt` 仍
+  携带操作者指令，跨节点消息投递则携带 `RuntimeInstruction`，并单独记录
+  操作者主体以用于审计和回复授权。
 - 当 Agent 通过 `InvokeAgent` 委派工作时，被调用的 Agent 会按照监督运行时表面的
   规则，把委派任务作为有界的操作者/运行时上下文接收；它不得把后续外部渠道内容
   静默合并进操作者指令。

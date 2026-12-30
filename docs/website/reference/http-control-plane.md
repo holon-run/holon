@@ -515,6 +515,56 @@ or `{ "kind": "new_subagent", ... }` with optional `template`, `name`,
 `execution_driver`. Optional top-level fields are `authority_class` and
 `invocation_context`.
 
+**`POST /api/control/remote-messages`** — Send a principal-bound cross-node message or invocation
+
+Delivers one message to an existing agent as the authenticated operator
+principal. A local caller declaration (`HOLON_CALLER_AGENT_ID`) sent with the
+request is trace metadata only and never authenticates the call or changes the
+principal.
+
+```json
+{
+  "target_agent_id": "worker",
+  "message": "Record this update",
+  "invoke": false
+}
+```
+
+All three fields are required. The message carries `RuntimeInstruction` and
+records the operator principal separately for audit and reply authorization.
+`target_agent_id` must name an existing agent other than `self`, `message`
+must not be blank, and unavailable or disallowed targets return `404`.
+
+The response contains the flattened `AgentMessageDeliveryReceipt`
+(`delivery_id`, `target_agent_id`, `outcome`, `state`, and related fields).
+When `invoke` is `true`, it also includes an `invocation_id` for reply polling
+through `GET /api/control/remote-invocations/:id`. Peer routing, correlation,
+and idempotency fields are not accepted.
+
+**`GET /api/control/remote-invocations/:id`** — Query a principal-bound cross-node invocation
+
+Returns the reply handle for a principal-bound invocation created by
+`POST /api/control/remote-messages` with `invoke: true`. The handle is visible
+only to the same authenticated operator principal while the target remains
+active at the original incarnation and policy allows the operator control
+route; unknown handles, other principals' handles, and deleted or recreated
+targets return `404`.
+
+```json
+{
+  "invocation_id": "...",
+  "target_agent_id": "worker",
+  "message_id": "...",
+  "status": "pending",
+  "reply": null
+}
+```
+
+`status` is `pending`, `replied`, or `failed`. `reply` contains the agent's
+reply text once available. A `replied` status means the agent answered, not
+that the requested work finished. Reading the handle is side-effect free: it
+never resends or cancels the invocation.
+
 **`POST /api/control/agents/:id/enqueue`** — Enqueue internal follow-up
 
 Enqueues an internal follow-up message using the `Enqueue` tool contract,
@@ -626,8 +676,8 @@ AgentHome before cleanup. Supplying `expected_incarnation` without `force`
 selects the generation-fenced safe cleanup path shared with the `DeleteAgent`
 tool and may return an advisory `caller_supervision_warning`.
 
-Supplying `force: true` targets a currently supervised private ephemeral child
-via control-plane admission:
+Supplying `force: true` targets any non-default agent via control-plane
+admission; the configured default and default-kind targets remain forbidden:
 
 - **Preview** (`"force": true, "dry_run": true`, with optional
   `expected_incarnation`, `cascade_supervised_children`, and `no_archive`):
@@ -635,13 +685,21 @@ via control-plane admission:
   `ForceDeletePreviewResponse`, including a scope-bound `confirmation_token`.
 - **Execution** (`"force": true, "confirm": true, "expected_incarnation": <N>, "reason": "..."`,
   with optional `confirmation_token`, `cascade_supervised_children`, and
-  `no_archive`): archives user deliverables by default (`no_archive: true` opts
-  out), refuses active runs, active command tasks, or unproven running state
-  with zero partial deletion, and records a durable
-  `agent_force_delete_requested` audit. Re-running `force: true` against a
-  target with an existing parked `needs_attention` or `quarantined` job does
-  not bypass or replace it and is rejected with
-  `force_delete_existing_job_conflict`.
+  `no_archive`): validates target eligibility, cascade requirements,
+  existing-job policy conflicts, confirmation scope, and non-abortable live
+  blockers before aborting any live turn, so a rejected request never stops
+  work; archives user deliverables by default (`no_archive: true` opts out;
+  cannot combine with `archive`); and records a durable
+  `agent_force_delete_requested` audit. For a stopped or stuck job
+  (`needs_attention`, `quarantined`, `retryable_failed`) or orphaned
+  `Deleting`/`Deleted` state, `force: true` takes over the existing job in
+  place on its original `deletion_id` and records `force_delete_takeover`; it
+  still rejects an in-flight different-policy job, a stopped archive-enabled
+  `Archive` job, and `no_archive` against an archive-enabled job. Conflicting
+  workspace-root registrations are isolated as retained resources, and an
+  AgentHome containing linked Git checkouts is retained; if it still exists
+  when the released ID is recreated, the runtime moves it into the agent
+  quarantine directory before bootstrapping.
 
 **`GET /api/control/agents/:id/delete-status`** — Query deletion job status
 
@@ -660,9 +718,10 @@ needed.
 
 Resolves an agent deletion job parked in `needs_attention` or `quarantined`
 (or post-deletion residue for `quarantine_worktree`). Existing decisions apply
-to both parked statuses where valid for the blocked phase; re-running
-`DELETE /api/control/agents/:id` with `force: true` never bypasses or replaces
-a parked job (`force_delete_existing_job_conflict`). Supported `decision`
+to both parked statuses where valid for the blocked phase. A stopped job can
+also be taken over in place by `DELETE /api/control/agents/:id` with
+`force: true`; `force_delete_takeover` records that transition while
+in-flight different-policy exclusion remains enforced. Supported `decision`
 values:
 
 - `"abandon"`: gives up on the deletion, marks the job `abandoned`, returns the

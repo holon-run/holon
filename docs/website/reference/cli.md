@@ -320,6 +320,7 @@ holon --profile lab tail --agent worker --include-progress --follow
 holon --profile lab prompt --agent worker "Summarize status"
 holon --profile lab agent send --from peer-a peer-b "Check status"
 holon --profile lab agent invoke --from peer-a --agent peer-b "Audit PR"
+holon --profile lab agent invocation <INVOCATION_ID> --wait-ms 10000
 holon --profile lab agent enqueue --agent peer-b "Continue verification"
 ```
 
@@ -359,10 +360,37 @@ holon --profile lab agent enqueue --agent peer-b "Continue verification"
 - **Remote targeting and compatibility rules:**
   - Single-agent remote commands require an explicit target (`--agent`,
     `<AGENT_ID>`, or `--from`) and reject `self`.
-  - Remote `prompt` is operator-only and rejects agent caller context
-    (`HOLON_CALLER_AGENT_ID`) with exit code `2` before any network request.
-  - Remote `agent send` and `agent invoke` require explicit `--from` even when
-    local caller environment variables are set.
+  - Remote `prompt` runs as the profile's authenticated operator principal.
+    When a local caller declaration (`HOLON_CALLER_AGENT_ID`) is present, it is
+    recorded only as trace metadata and never authenticates the prompt or
+    switches identity. With such a declaration, the CLI first verifies that the
+    daemon can confirm prompt provenance (matching clean Git build, or stable remote
+    daemon `>= 0.66.0`); otherwise the prompt is not sent.
+  - Remote `agent send` and `agent invoke` accept an explicit `--from <ID>`,
+    which names the sender or delegator resolved on the remote daemon while the
+    authenticated profile principal is audited separately. For an existing
+    target, omitting `--from` sends a cross-node message or invocation from the
+    authenticated profile principal instead of falling back to a local caller:
+
+    ```bash
+    holon --profile lab agent send peer-b "Record this"
+    holon --profile lab agent invoke --agent peer-b "Reply with the status"
+    holon --profile lab agent invocation <INVOCATION_ID>
+    ```
+
+    Cross-node send rejects `--from self` and peer routing, correlation, or
+    idempotency options. Cross-node invoke without `--from` accepts only an
+    existing target and returns an `invocation_id`; an invoke with explicit
+    `--from` keeps the agent-to-agent path and returns a task handle. For a
+    principal-bound invocation, wait separately with
+    `holon --profile lab agent invocation <INVOCATION_ID> --wait-ms <MS>`.
+    `--new-subagent` and `--reply-timeout-ms` still require explicit `--from`.
+    `agent invocation` works only with a nonlocal `--profile` and the same
+    authenticated principal: unknown, unauthorized, deleted, or recreated
+    targets have no available handle. `--wait-ms` polls in the foreground up to
+    the budget, leaves `status` as `pending` on timeout, and never resends work
+    or cancels it; a `replied` result is a response, not proof that the
+    requested work finished.
   - Remote `agent enqueue` requires explicit `--agent` and checks
     `GET /api/control/runtime/status` before sending any write: the remote
     daemon must report `control_protocol_version >= 1` and product compatibility
@@ -481,13 +509,14 @@ cascaded even if they retain lineage),
 to block until the deletion job completes. It requires `--yes` in
 non-interactive mode (unnecessary with `--dry-run`).
 
-Pass `--force` to explicitly force-delete a currently supervised private
-ephemeral child via control-plane admission (promoted, independent, persistent,
-default, and supervision-closed agents are rejected). Force delete cancels
-unexpired sleep, timers, queued wakes or inputs, and open waits, archives user
-deliverables by default (`--no-archive` opts out; cannot combine with
-`--archive`), refuses active runs, active command tasks, or unproven running
-state with zero partial deletion, and writes a durable
+Pass `--force` to explicitly force-delete any non-default agent through
+control-plane admission; the configured default agent and default-kind targets
+remain forbidden. Before aborting any live turn, the runtime validates target
+eligibility, cascade requirements, existing-job policy conflicts, confirmation
+scope, and non-abortable live blockers, so a rejected request never stops work.
+Force delete cancels unexpired sleep, timers, queued wakes or inputs, and open
+waits, archives user deliverables by default (`--no-archive` opts out; cannot
+combine with `--archive`), and writes a durable
 `agent_force_delete_requested` audit record queryable via
 `holon agent deletions --deletion-id <JOB>`. Preview first with
 `holon agent delete <AGENT_ID> --force --dry-run` to inspect impact and obtain
@@ -495,7 +524,8 @@ a scope-bound `confirmation_token`, then execute with
 `--force --expected-incarnation <N> --yes --reason <REASON>` and optional
 `--confirmation-token <TOKEN>` (interactive runs preview and bind confirmation
 automatically; widened descendants or pending impact invalidate the token and
-require a fresh preview).
+require a fresh preview). Non-interactive `--force --yes` requires
+`--expected-incarnation <N>`.
 
 If a force-delete job reaches its logical terminal state while physical cleanup
 cannot be proven (for example, retained residue or a blocked phase), it parks in
@@ -503,9 +533,17 @@ cannot be proven (for example, retained residue or a blocked phase), it parks in
 `needs_attention` (a stopped deletion waiting on an operator ownership or
 cleanup decision before continuing), a `quarantined` job is logically terminal:
 the identity is no longer admitted and is hidden from the normal roster, while
-blocker evidence stays durable for operator recovery. Re-running `--force`
-against an existing parked `needs_attention` or `quarantined` job does not
-bypass or replace it and is rejected with `force_delete_existing_job_conflict`.
+blocker evidence stays durable for operator recovery. For stopped or stuck
+deletion jobs (`needs_attention`, `quarantined`, `retryable_failed`) or
+orphaned `Deleting`/`Deleted` state, `--force` takes over the existing job in
+place on its original `deletion_id` and records a `force_delete_takeover` audit
+entry. It still rejects an in-flight job with a different policy, a stopped
+archive-enabled `Archive` job, and `--no-archive` against an archive-enabled
+job. Conflicting workspace-root registrations are isolated as retained
+resources, and an AgentHome containing linked Git checkouts is retained rather
+than deleted; if that retained directory still exists when the released ID is
+recreated, the runtime moves it into the agent quarantine directory before
+bootstrapping the new incarnation.
 
 If a deletion job stops in `needs_attention` or `quarantined`, resolve it
 explicitly with `--resolve <DECISION>`:
@@ -633,6 +671,27 @@ holon agent deletion-repair <AGENT_ID> --apply \
   --confirmation-token <TOKEN>
 ```
 
+`--all-stopped` inspects every stopped deletion job (`needs_attention` and
+`quarantined`) instead of one agent. An optional `--reason-filter <SUBSTR>`
+limits the set with a case-insensitive substring match over the job's last
+error, phase, or required input. Dry-run output classifies eligible, blocked,
+and drifted entries and prints a snapshot-bound
+`batch_deletion_repair:<count>:<sha256>` token:
+
+```bash
+holon agent deletion-repair --all-stopped --reason-filter repair_reconcile
+holon agent deletion-repair --all-stopped --apply \
+  --reason-filter repair_reconcile \
+  --confirmation-token batch_deletion_repair:<count>:<sha256>
+```
+
+Applying a batch requires the token from a matching snapshot and the same
+`--reason-filter` value used for the dry run, because the filter is part of the
+token; each eligible repair runs in its own short transaction. A stale snapshot
+fails closed; blocked entries are reported without being applied.
+`--all-stopped` cannot be combined with an agent ID or single-agent evidence
+fields.
+
 `--observed-phase` accepts `fence`, `quiesce`, `ingress`, `scheduler`,
 `workspace`, `archive`, `index`, `home`, or `finalize`. Applying a repair sets
 the identity to `Deleting` and returns the deletion job to `pending` at its
@@ -716,7 +775,8 @@ holon agent enqueue "Verify follow-up checks" --priority next
 - `holon agent send <TARGET_AGENT_ID> [<MESSAGE>] [--stdin] [--from <AGENT_ID>] [--forward] [--reply-context-id <ID>] [--correlation-id <ID>] [--idempotency-key <KEY>] [--output auto|json|text]` sends a direct agent-to-agent message via `POST /api/control/agents/{agent_id}/send-message` (matching `SendAgentMessage`), preserving the caller agent identity and inherited authority class instead of submitting an operator prompt.
 - `holon agent invoke` calls `POST /api/control/agents/{agent_id}/invoke` (matching `InvokeAgent`) with either `--agent <TARGET_AGENT_ID>` (`[--reply-timeout-ms <MS>]`) or `--new-subagent` (`[--template <ID>] [--name <NAME>] [--workspace-mode inherit|worktree] [--model <SPEC>] [--driver native|acp] [--acp-profile <PROFILE>] [--acp-role <ROLE>] [--acp-model <MODEL>]`), returning an `AgentInvocationReceipt` whose `task_handle.task_id` can be observed with `holon task status`.
 - `holon agent enqueue [<TEXT>] [--stdin] [--agent <AGENT_ID>] [--priority interject|next|normal|background] [--output auto|json|text]` calls `POST /api/control/agents/{agent_id}/enqueue` (matching `Enqueue`) to enqueue an `InternalFollowup` continuation subject to the `for_self_enqueue()` authority cap and control-plane provenance tracking. Use `holon agent enqueue` only for internal follow-up continuations (omit `--agent` in agent mode to target self); use `SendAgentMessage` / `holon agent send` for cross-agent messaging.
-- In agent mode (including ACP subagents without `HOLON_CALLER_SOURCE_*`), `holon agent send` / `holon agent invoke` default `--from` to `HOLON_CALLER_AGENT_ID` and `holon agent enqueue` defaults `--agent` to `HOLON_CALLER_AGENT_ID`. Outside agent mode, `holon agent send` and `holon agent invoke` **require** explicit `--from <AGENT_ID>` (exiting `2` rather than falling back to the configured default agent; use `holon prompt [--agent <target>]` for human operator instructions), while `holon agent enqueue` keeps the configured default-agent fallback when `--agent` is omitted. All three commands fail closed on malformed `HOLON_CALLER_*` contexts and never allow privilege escalation via flags or headers.
+- In agent mode (including ACP subagents without `HOLON_CALLER_SOURCE_*`), `holon agent send` / `holon agent invoke` default `--from` to `HOLON_CALLER_AGENT_ID` and `holon agent enqueue` defaults `--agent` to `HOLON_CALLER_AGENT_ID`. Outside agent mode, `holon agent send` and `holon agent invoke` **require** explicit `--from <AGENT_ID>` (exiting `2` rather than falling back to the configured default agent; use `holon prompt [--agent <target>]` for human operator instructions); over a non-local profile, targeting an existing agent as the authenticated principal does not require `--from`. `holon agent enqueue` keeps the configured default-agent fallback when `--agent` is omitted. All three commands fail closed on malformed `HOLON_CALLER_*` contexts and never allow privilege escalation via flags or headers.
+- Over a nonlocal `--profile`, `holon agent send <TARGET> <TEXT>` and `holon agent invoke --agent <TARGET> <TEXT>` without `--from` run as the authenticated operator principal and return a delivery receipt or a pollable `invocation_id`; query it with `holon agent invocation <INVOCATION_ID> [--wait-ms <MS>]`. Local caller declarations are trace metadata only, and explicit `--from` keeps the agent-to-agent path.
 
 ```bash
 holon inbox webhook --agent reviewer list

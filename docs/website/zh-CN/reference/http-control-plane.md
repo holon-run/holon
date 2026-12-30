@@ -448,6 +448,50 @@ operator 提示词。幂等冲突返回 `409 idempotency_conflict`。
 `workspace_mode`（`"inherit"` 或 `"worktree"`）、`model` 与 `execution_driver`。
 顶层可选字段为 `authority_class` 与 `invocation_context`。
 
+**`POST /api/control/remote-messages`** — 发送绑定主体的跨节点消息或调用
+
+以已认证的 operator 主体向一个已有 Agent 投递一条消息。随请求携带的本地调用方
+声明（`HOLON_CALLER_AGENT_ID`）只作为溯源元数据，绝不用于认证，也不会改变主体
+身份。
+
+```json
+{
+  "target_agent_id": "worker",
+  "message": "Record this update",
+  "invoke": false
+}
+```
+
+三个字段均必填。消息携带 `RuntimeInstruction`，并单独记录 operator 主体以用于
+审计和回复授权。`target_agent_id` 必须是除 `self` 之外的已有 Agent，`message`
+不能为空；目标不可用或不被允许时返回 `404`。
+
+响应包含扁平化的 `AgentMessageDeliveryReceipt`（`delivery_id`、`target_agent_id`、
+`outcome`、`state` 等字段）。当 `invoke` 为 `true` 时，响应还会包含
+`invocation_id`，可通过 `GET /api/control/remote-invocations/:id` 查询回复。
+该接口不接受 peer 路由、关联或幂等字段。
+
+**`GET /api/control/remote-invocations/:id`** — 查询绑定主体的跨节点调用
+
+返回由 `POST /api/control/remote-messages`（`invoke: true`）创建的绑定主体调用的
+回复句柄。只有同一已认证 operator 主体、且目标仍在原 incarnation 上活跃并允许
+operator 控制路由时才能读取；未知句柄、其他主体的句柄以及已删除或重建的目标都会
+返回 `404`。
+
+```json
+{
+  "invocation_id": "...",
+  "target_agent_id": "worker",
+  "message_id": "...",
+  "status": "pending",
+  "reply": null
+}
+```
+
+`status` 取值为 `pending`、`replied` 或 `failed`。`reply` 在收到回复后包含 Agent
+的回复文本。状态为 `replied` 只表示 Agent 作出了回复，不代表所请求的工作已经完成。
+读取句柄没有副作用：绝不会重发或取消该调用。
+
 **`POST /api/control/agents/:id/enqueue`** — 入队内部后续消息
 
 按照 `Enqueue` 工具契约入队一条内部后续消息，受 self-enqueue 权限上限约束。
@@ -550,18 +594,23 @@ operator 提示词。幂等冲突返回 `409 idempotency_conflict`。
 历史与 AgentHome。未加 `force` 时传入 `expected_incarnation` 会走与 `DeleteAgent` 工具
 统一的代际围栏安全清理路径，并可能返回提示性的 `caller_supervision_warning`。
 
-传入 `force: true` 可通过控制面准入指定当前受监管的私有临时子 Agent：
+传入 `force: true` 可通过控制面准入指定任意非默认 Agent；配置的默认 Agent 及
+默认类型目标仍被禁止：
 
 - **预览**（`"force": true, "dry_run": true`，可选 `expected_incarnation`、
   `cascade_supervised_children` 与 `no_archive`）：执行只读影响预览，零副作用，返回
   `ForceDeletePreviewResponse`，其中包含绑定范围的 `confirmation_token`。
 - **执行**（`"force": true, "confirm": true, "expected_incarnation": <N>, "reason": "..."`
   以及可选的 `confirmation_token`、`cascade_supervised_children` 与 `no_archive`）：默认
-  归档用户交付物（`no_archive: true` 可跳过），若存在活跃运行、活跃命令任务或无法证明的
-  正在运行状态则直接拒绝且不做部分删除，并记录一条持久化
-  `agent_force_delete_requested` 审计。
-  对存在已停住 `needs_attention` 或 `quarantined` 作业的目标再次执行
-  `force: true` 不会绕过或替换该作业，而是以 `force_delete_existing_job_conflict` 拒绝。
+  归档用户交付物（`no_archive: true` 可跳过；不能与 `archive` 同用），并记录一条持久化
+  `agent_force_delete_requested` 审计。在终止任何活跃轮次之前，运行时会校验目标资格、
+  级联要求、已有作业的策略冲突、确认范围以及不可中止的活跃阻塞项，因此被拒绝的请求不会
+  停止工作。对已停止或卡住的作业（`needs_attention`、`quarantined`、`retryable_failed`）
+  或孤立的 `Deleting`/`Deleted` 状态，`force: true` 会在原 `deletion_id` 上原地接管该
+  作业并记录 `force_delete_takeover`；它仍会拒绝策略不同的运行中作业、已停止且启用归档的
+  `Archive` 作业，以及针对启用归档作业的 `no_archive`。冲突的 Workspace 根注册会被隔离
+  为保留资源；包含已关联 Git 检出目录的 AgentHome 会被保留；若释放 ID 重建时该目录仍
+  存在，运行时会先把它移入 Agent 隔离目录再引导新 incarnation。
 
 **`GET /api/control/agents/:id/delete-status`** — 查询删除作业状态
 
@@ -576,10 +625,11 @@ operator 提示词。幂等冲突返回 `409 idempotency_conflict`。
 **`POST /api/control/agents/:id/deletion/resolve`** — 处理已暂停的删除作业
 
 处理停在 `needs_attention` 或 `quarantined` 的 Agent 删除作业（针对 `quarantine_worktree`
-还可处理删除完成后的残留）。对存在已停住作业的目标重跑
-`DELETE /api/control/agents/:id`（`force: true`）绝不会绕过或替换该作业
-（`force_delete_existing_job_conflict`）。在阻塞阶段有效的前提下，既有决策对两种停住
-状态都适用。支持的 `decision` 取值：
+还可处理删除完成后的残留）。在阻塞阶段有效的前提下，既有决策对两种停住状态都适用。
+对已停止的作业，也可用
+`DELETE /api/control/agents/:id`（`force: true`）原地接管；
+`force_delete_takeover` 会记录这次转换，策略不同的运行中作业仍会被互斥拒绝。支持的
+`decision` 取值：
 
 - `"abandon"`：放弃本次删除，将作业标记为 `abandoned`，把 Agent 身份恢复为 `Active`，
   并返回仍需手动清理的 `cleanup` 范围。仅在**跨越不可逆清理边界之前**有效。一旦作业
