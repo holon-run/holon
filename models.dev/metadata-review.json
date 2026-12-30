@@ -21424,7 +21424,7 @@
           "agent_turn": true,
           "parallel_tool_calls": false,
           "image_input": true,
-          "image_generation": false,
+          "image_generation": true,
           "supports_reasoning": true,
           "interactive_exec": false
         },
@@ -21449,7 +21449,7 @@
           "tool_output_truncation_estimated_tokens": 2500,
           "capabilities": {
             "agent_turn": true,
-            "image_generation": false,
+            "image_generation": true,
             "image_input": true,
             "interactive_exec": false,
             "parallel_tool_calls": false,
