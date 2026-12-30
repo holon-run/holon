@@ -10594,6 +10594,8 @@
                 "enum": [
                   "persistent_independent_peer_invocation",
                   "persistent_independent_peer_message",
+                  "local_peer_invocation",
+                  "local_peer_message",
                   null
                 ],
                 "type": [
@@ -10824,7 +10826,9 @@
       "AgentMessageDerivedGrant": {
         "enum": [
           "persistent_independent_peer_invocation",
-          "persistent_independent_peer_message"
+          "persistent_independent_peer_message",
+          "local_peer_invocation",
+          "local_peer_message"
         ],
         "type": "string"
       },
