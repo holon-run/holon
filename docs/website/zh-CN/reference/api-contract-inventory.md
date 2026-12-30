@@ -97,18 +97,24 @@ order: 25
 ```
 
 对这些处理器产生的错误，`ok` 始终为 `false`；`error` 是人类可读消息。`code`
-和 `hint` 是可选共享字段。路由可以在共享字段之外添加有文档的路由专属扩展字段。
-在处理器运行前产生的框架级拒绝，例如 Axum 针对畸形 JSON 的 extractor 失败，或
-被 `DefaultBodyLimit` 拒绝的请求体，尚未纳入该信封。
+和 `hint` 是可选共享字段，响应还可能包含 `retryable` 等可选的分类字段。路由可以在
+共享字段之外添加有文档的路由专属扩展字段。经由 `extract_json`（`ApiJson` 所使用）
+处理的 JSON 请求体拒绝会使用这一共享信封，其中包含稳定的 `code`、对应的 HTTP
+状态码，并仅在结果确定时给出 `retryable`；省略 `retryable` 表示结果未知，不代表
+可以重发。不经过 `extract_json` 的框架级拒绝（例如查询参数或路径提取，或使用 Axum
+原生 `Json` extractor 的路由）尚未纳入该信封。
 
 状态码映射：
 
 | 状态 | 类别 | 当前映射 |
 |--------|-------|-----------------|
-| `400 Bad Request` | 校验 | 畸形或不支持的请求字段、必填空字符串、无效的回调 body、不支持的 operator 投递认证。 |
+| `400 Bad Request` | 校验 | 畸形或不支持的请求字段、畸形 JSON 语法、无法读取的请求体（例如读取超时或连接中断）、必填空字符串、无效的回调 body、不支持的 operator 投递认证。 |
 | `403 Forbidden` | 认证/授权 | 缺失、畸形或无效的 bearer token；私有 agent 访问；无效的回调能力令牌；入口策略拒绝。 |
 | `404 Not Found` | 资源/游标缺失 | 未知的公共 agent、已归档的公共 agent、未知的兼容路由，或事件游标落在重放窗口之外。 |
 | `409 Conflict` | 状态冲突 | agent 已停止、abort 的当前 run 过期或缺失、重复安装 skill、以冲突形式出现的活跃工作区 detach 冲突。 |
+| `413 Payload Too Large` | 载荷限制 | 请求体超过大小限制。 |
+| `415 Unsupported Media Type` | 媒体类型 | 请求没有使用 `Content-Type: application/json`。 |
+| `422 Unprocessable Entity` | 校验 | 合法的 JSON 请求体与期望的结构或字段类型不匹配。 |
 | `424 Failed Dependency` | 依赖不可用 | skill manager 不可用。 |
 | `502 Bad Gateway` | 上游失败 | 远程 skill 安装器失败。 |
 | `504 Gateway Timeout` | 上游超时 | 远程 skill 安装器超时。 |
@@ -141,6 +147,11 @@ order: 25
 | `skill_manager_unavailable` | `424` | 所需的 skill manager 可执行文件不可用。 |
 | `remote_skill_install_failed` | `502` | 远程 skill 安装器以失败状态退出。 |
 | `remote_skill_install_timeout` | `504` | 远程 skill 安装器超时。 |
+| `request_body_too_large` | `413` | 请求体超过大小限制（`retryable: false`）。 |
+| `request_body_read_failed` | `400` | 请求体无法读取，例如读取超时或连接中断（省略 `retryable`；结果未知）。 |
+| `invalid_json` | `400` / `422` | JSON 语法错误（`400`），或 JSON 数据与期望结构不匹配（`422`）；`retryable: false`。 |
+| `missing_json_content_type` | `415` | 请求没有使用 `Content-Type: application/json`（`retryable: false`）。 |
+| `request_body_rejected` | 视拒绝类型而定 | 其他任何 `extract_json` 请求体拒绝的通用兜底；保留 Axum 状态码（省略 `retryable`）。 |
 
 `crates/holon-client/src/lib.rs` 以兼容方式解码该信封：显示时只要求 `error`，并在
 `LocalHttpError` 中保留可选的 `code` 和 `hint`。未知的顶层扩展字段会原样保留在
