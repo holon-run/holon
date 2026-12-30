@@ -1069,10 +1069,17 @@ async fn legacy_poll_scope_configs_round_trip_and_restart_preserve_per_agent_iso
         let id_a = add_github_subscription(&client, &base, AGENT_A, REPO_A).await?;
         let id_b = add_github_subscription(&client, &base, AGENT_B, REPO_A).await?;
         wait_for_heads(&host, &[AGENT_A, AGENT_B], 11).await?;
-        let before_restart = poll_entries(&log)?.len();
         server.abort();
         host.shutdown().await?;
         drop(host);
+        let pre_restart_entries = poll_entries(&log)?;
+        let pre_restart_pids = distinct_pids(&entries_for(&pre_restart_entries, REPO_A));
+        assert_eq!(
+            pre_restart_pids.len(),
+            expected_pids,
+            "pre-restart must preserve legacy poll_scope={legacy_scope:?} behavior (pre_restart_pids={pre_restart_pids:?})"
+        );
+        let before_restart = pre_restart_entries.len();
 
         // Daemon restart must preserve exact isolation/coalescing behavior.
         write_pages(&pages, big_page_pages())?;
@@ -1090,10 +1097,11 @@ async fn legacy_poll_scope_configs_round_trip_and_restart_preserve_per_agent_iso
 
         let entries = poll_entries(&log)?;
         let after = entries_for(&entries[before_restart..], REPO_A);
+        let post_restart_pids = distinct_pids(&after);
         assert_eq!(
-            distinct_pids(&after).len(),
+            post_restart_pids.len(),
             expected_pids,
-            "restart must preserve legacy poll_scope={legacy_scope:?} behavior"
+            "restart must preserve legacy poll_scope={legacy_scope:?} behavior (pre_restart_pids={pre_restart_pids:?}, post_restart_pids={post_restart_pids:?})"
         );
     }
     Ok(())
