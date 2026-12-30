@@ -302,7 +302,9 @@ impl RuntimeHost {
                         .is_none_or(|policy| policy.allows(family))
                 },
                 actual_identity.ownership != Some(crate::types::AgentOwnership::ParentSupervised),
-                config.image_generation_model.is_some(),
+                crate::tool::dispatch::has_callable_image_generation_route(
+                    &crate::provider::resolved_model_availability(&config),
+                ),
                 x_search_configured,
                 advisory_decision_enabled,
             );

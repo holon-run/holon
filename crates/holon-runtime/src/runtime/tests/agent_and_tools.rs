@@ -431,6 +431,98 @@ async fn preview_prompt_keeps_json_apply_patch_for_generic_lineage_even_when_pro
         .contains("Current ApplyPatch surface is Codex DSL freeform"));
 }
 
+async fn with_image_generation_availability(
+    runtime: &RuntimeHandle,
+    call_selectable: bool,
+) -> Vec<String> {
+    let mut snapshot = (*runtime.inner.config_snapshot.load_full()).clone();
+    snapshot.model_availability = vec![crate::types::ResolvedModelAvailability {
+        model: "gpt-image-2".into(),
+        provider: "openai".into(),
+        provider_family: "openai".into(),
+        endpoint: "default".into(),
+        route_provider: "openai".into(),
+        display_name: "GPT Image 2".into(),
+        metadata_source: "fixture".into(),
+        provider_configured: true,
+        provider_source: None,
+        transport: None,
+        credential_source: None,
+        credential_kind: None,
+        credential_configured: call_selectable,
+        available: call_selectable,
+        unavailable_reason: (!call_selectable).then(|| "credential_missing".into()),
+        failure_kind: None,
+        failure_disposition: None,
+        policy: Default::default(),
+        advertised_metadata: None,
+        resolved_capabilities: None,
+        media: crate::types::MediaModelCapabilities {
+            generate_image: crate::types::MediaOperationAvailability {
+                call_selectable,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    }];
+    runtime.inner.config_snapshot.store(Arc::new(snapshot));
+    runtime
+        .inner
+        .resources
+        .registry
+        .invalidate(crate::runtime::resource_observation::ResourceInvalidation::ConfigurationChange)
+        .unwrap();
+    runtime.inner.resources.notify();
+    let image_tool = runtime.filtered_tool_specs().await.unwrap();
+    let visible = image_tool.iter().map(|tool| tool.name.clone()).collect();
+    let preview = runtime
+        .preview_prompt(
+            "inspect image routing".into(),
+            AuthorityClass::OperatorInstruction,
+        )
+        .await
+        .unwrap();
+    let generate_image_visible_in_preview =
+        preview.rendered_system_prompt.contains("GenerateImage");
+    assert_eq!(generate_image_visible_in_preview, call_selectable);
+    visible
+}
+
+#[tokio::test]
+async fn generate_image_visibility_uses_callable_route_for_preview_and_turns() {
+    let home = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let runtime = RuntimeHandle::new(
+        "default",
+        home.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        Arc::new(StubProvider::new("done")),
+        "default".into(),
+        context_config(),
+    )
+    .unwrap();
+
+    assert!(with_image_generation_availability(&runtime, true)
+        .await
+        .iter()
+        .any(|name| name == "GenerateImage"));
+    assert!(with_image_generation_availability(&runtime, false)
+        .await
+        .iter()
+        .all(|name| name != "GenerateImage"));
+    let visible = with_image_generation_availability(&runtime, true).await;
+    let preview = runtime
+        .preview_prompt(
+            "inspect image routing".into(),
+            AuthorityClass::OperatorInstruction,
+        )
+        .await
+        .unwrap();
+    assert!(visible.iter().any(|name| name == "GenerateImage"));
+    assert!(preview.rendered_system_prompt.contains("GenerateImage"));
+}
+
 async fn assert_tool_visibility(
     runtime: &RuntimeHandle,
     case: &str,
