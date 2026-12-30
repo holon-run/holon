@@ -85,6 +85,48 @@ fn constructor_proof_is_bound_to_the_actual_query_or_rolled_back_callback() -> R
 }
 
 #[test]
+fn query_only_missing_strict_reference_proves_non_commit_without_writer_admission() -> Result<()> {
+    use crate::runtime_db::input_evidence_snapshot::{
+        ConstructorQuarantineSource, InputEvidenceSnapshotError,
+    };
+    use crate::runtime_db::{persistence_certainty, PersistenceCertainty};
+
+    let home = tempfile::tempdir()?;
+    let db = open_derived_db(&home)?;
+    let before = write_admissions(&db);
+    for incarnation in [1, 2] {
+        let error =
+            load_derived_bootstrap_domains(&db, "agent", 2, derived_context("agent"), |_| {
+                Err::<(), _>(
+                    InputEvidenceSnapshotError::StrictReferenceMissingWithoutTombstone {
+                        agent_id: "agent".into(),
+                        incarnation,
+                        evidence_id: "message:missing".into(),
+                    }
+                    .into(),
+                )
+            })
+            .unwrap_err();
+        let claim = AgentRecoveryConstructorQuarantine::from_error(&error);
+        if incarnation == 2 {
+            assert_eq!(
+                claim.unwrap().kind,
+                ConstructorQuarantineSource::StrictInputEvidenceReferenceMissing
+            );
+            assert_eq!(
+                persistence_certainty(&error),
+                Some(PersistenceCertainty::DefinitelyNotCommitted)
+            );
+        } else {
+            assert!(claim.is_none());
+            assert_eq!(persistence_certainty(&error), None);
+        }
+    }
+    assert_eq!(write_admissions(&db), before);
+    Ok(())
+}
+
+#[test]
 fn query_only_constructor_proof_must_survive_reader_cleanup() {
     use crate::runtime_db::input_evidence_snapshot::{
         ConstructorQuarantineSource, ScopedConstructorFailure,

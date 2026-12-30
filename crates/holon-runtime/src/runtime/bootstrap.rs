@@ -2744,6 +2744,7 @@ fn certify_derived_constructor_failure(
     attempt: DerivedAttempt,
     evidence: Option<crate::runtime_db::input_evidence_snapshot::ConstructorQuarantineSource>,
 ) -> anyhow::Error {
+    use crate::runtime_db::input_evidence_snapshot::ConstructorQuarantineSource;
     use crate::runtime_db::{PersistenceCertainty, PersistenceFailure, PersistenceFailurePhase};
     if constructor_failure_veto(&error) {
         return error;
@@ -2768,6 +2769,21 @@ fn certify_derived_constructor_failure(
     if !certain {
         return error;
     }
+    // Default-agent deferral requires explicit non-commit proof for a missing
+    // strict reference. The verified query-only failure preceded any writer
+    // attempt for this snapshot; do not claim a writer callback rolled back.
+    let error = if attempt == DerivedAttempt::QueryOnly
+        && kind == ConstructorQuarantineSource::StrictInputEvidenceReferenceMissing
+    {
+        crate::runtime_db::persistence::mark_persistence_failure(
+            error,
+            PersistenceCertainty::DefinitelyNotCommitted,
+            PersistenceFailurePhase::BeforeBegin,
+            None,
+        )
+    } else {
+        error
+    };
     error.context(AgentRecoveryConstructorQuarantine {
         agent_id: agent_id.into(),
         incarnation,
