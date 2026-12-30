@@ -5,6 +5,89 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2026-12-31
+
+Pinned payload: SHA-256
+`5e09c7f7c34be843f9cfa6b46c3cd9ff34e9593467281e4f93b51de5307ba9ea`,
+7,539,267 bytes, sampled December 30, 2026 20:33 UTC (December 31, 2026
+04:33 Beijing), against main `5f48647738b7`. Pinned refresh (with
+`--supplement-path`): 17 drafted / 65 retained / 1 removed / 137 deferred.
+Coverage moves 625 → 619 routes (six removals, zero additions); the
+supplement ledger remains 66 models / 17 routes. Validate at the updated
+baseline: 1087 mapped models, stale=0. `metadata-review.json` drops only the
+six removed `qianfan@default` route records generated from the builtin
+snapshot; no new capacity review entry is added.
+
+The pinned payload contains 10,895 upstream model IDs across 330 providers
+(23 mapped / 307 unmapped). All seventeen drafted candidates repeat
+previously declined classes: five Macaron V1.1 variants, seven OpenAI
+healthcare variants, `gemini-4-argon`, `stepaudio-3-chat`, and three dated
+Volcengine Ark IDs including `kimi-k3-2-flash-261221`. The
+`openai/gpt-realtime-2.1` MissingUpstream removal is rejected a twenty-first
+time; OpenAI's official model page still lists the live 128,000-context /
+32,000-output `Realtime v1` model.
+
+- Retired six expired Qianfan models and their `qianfan@default` routes:
+  `glm-5.2`, `glm-5.1`, `qwen3.5-397b-a17b`, `qwen3.5-122b-a10b`,
+  `qwen3.5-27b`, and `qwen3.5-35b-a3b`. Qianfan's
+  [retirement mechanism page](https://cloud.baidu.com/doc/qianfan/s/zmh4stou3)
+  (updated December 3, 2026) sets all six retirements to **2026-12-31**
+  (GLM models to `GLM-5.4`; Qwen models to `ERNIE-5.5-Flash-Preview`), and the
+  date is now effective in Beijing. The official
+  [model table](https://cloud.baidu.com/doc/qianfan/s/rmh4stp0j) no longer
+  lists either GLM ID; its continued Qwen rows are not a postponement notice,
+  while the dated retirement table is affirmative. This removes six builtin
+  model entries and six routes. `qianfan@default/glm-5.4` is already
+  registered and no other endpoint's same-model route changes. The Qwen
+  successors are named as `ERNIE-5.5-Flash-Preview`, but no unregistered
+  Holon route is inferred from the successor column.
+- No other capacity fact changes. Tencent Notice 2632 still sets
+  `deepseek-v4.1-flash-1017` / `deepseek-v4.1-flash` retirement for
+  **2027-01-22 00:00 Beijing**; Notice 2636 records the same-ID
+  `hy4-flash` upgrade and the sample shorthand (`1M` / `960k` / `64k`) is not
+  converted to exact integers. Tencent TokenHub keeps `kimi-k2.6`,
+  `kimi-k2.7-code`, and `kimi-k2.7-code-highspeed` until **2027-01-07
+  00:00 Beijing**. Volcengine Coding Plan keeps `glm-5.3` until **2027-01-05
+  14:00 (UTC+8)** and `kimi-k2.8-preview` / `deepseek-v4-flash` until
+  **2027-01-06 14:00 (UTC+8)**; dated general-Ark IDs are not plan aliases.
+  `glm-5.4`, `glm-5.3-flash`, `kimi-k3.2-flash`, and `kimi-k3.1-pro` retain
+  reviewed plan facts; abbreviated sample values do not establish new exact
+  ceilings.
+- Kimi Code Plan keeps K2.8 Preview / K2.7 Code Highspeed removal at
+  **2027-01-12 20:00 (UTC+8)**. Moonshot's general API retains only the
+  "planned retirement at the end of December 2026" wording with no exact
+  effective time, so its routes and facts stay. OpenCode Go's live list is
+  runtime discovery: its 42 entries confirm `kimi-k3.2-flash` and
+  `gemini-4-argon` but do not establish retirements for absent `hy3`,
+  `beam-free`, or `muse-spark-*`.
+- OpenAI Codex's model page confirms `gpt-5.6-sol` / `gpt-5.6-terra` picker
+  removal and automatic thread switching on December 23, but announces no
+  API shutdown and API-key sessions are unaffected; `openai-codex@default`
+  routes stay pending a settled recheck. `openai/gpt-image-2` has a published
+  **2027-02-10** shutdown date, and `claude-opus-4-5-20251101` retains its
+  **2027-01-22** retirement date; neither has a Holon route. Anthropic's
+  current family table confirms 1M context / 128K output for Fable 5.2,
+  Opus 5.6, Sonnet 5.6, and Haiku 5.5; Gemini's official page confirms
+  `gemini-4-argon` automatic routing to Carbon and Carbon's streaming/default
+  65,536 vs non-streaming 32,768 single-hop output distinction. Those
+  existing routes keep their reviewed facts unless separately reviewed.
+- DashScope `glm-5.2-fast-preview` stays deferred (Messages page omission and
+  unsupported `reasoning_effort`), and Macaron variants still have no official
+  endpoint specification. Zhipu Coding Plan's `glm-5.4`, DashScope Token Plan
+  memberships, and MiniMax M Plan keep existing facts without a new exact plan
+  limit table; unassociated plan providers remain unregistered. StepFun
+  `stepaudio-3-chat` remains rejected as an audio conversation model, and
+  BytePlus / Xiaomi Token Plan still expose JavaScript shells with no new
+  endpoint evidence.
+- Mistral and Venice official endpoints remain unreachable (TLS reset);
+  Fireworks (`401`) and Together (`403`) are also unreachable, and Copilot's
+  `grok-4.5` deletion is not supported by its official still-live table. Their
+  sample changes and deletions remain unconfirmed, not retirements. The
+  builtin-capacity candidates (Chutes, Fireworks, Hugging Face, NVIDIA,
+  Together, and the other reviewed rows) still lack same-endpoint exact
+  capacity evidence; no unknown capacity is guessed. OpenRouter's aggregate
+  `openrouter/auto` numbers are not copied into a fixed endpoint ceiling.
+
 ## Incremental review: 2026-12-30
 
 Pinned payload: SHA-256

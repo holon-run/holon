@@ -430,12 +430,6 @@ const REVIEWED_QIANFAN_CHAT_MODELS: &[(&str, u32, bool, bool)] = &[
     ("glm-5.4", 131_072, false, false),
     ("glm-5.3-flash", 131_072, false, false),
     ("glm-5.3", 131_072, false, false),
-    ("glm-5.2", 131_072, false, false),
-    ("glm-5.1", 131_072, false, false),
-    ("qwen3.5-397b-a17b", 65_536, true, false),
-    ("qwen3.5-122b-a10b", 65_536, true, false),
-    ("qwen3.5-27b", 65_536, true, false),
-    ("qwen3.5-35b-a3b", 65_536, true, false),
 ];
 
 pub(super) fn early_entries() -> Vec<BuiltInModelMetadata> {
@@ -2159,6 +2153,12 @@ fn retired_qianfan_ids_do_not_leave_legacy_routes_or_defaults() {
         "ernie-x1.1",
         "deepseek-v3.2",
         "deepseek-v3.2-think",
+        "glm-5.2",
+        "glm-5.1",
+        "qwen3.5-397b-a17b",
+        "qwen3.5-122b-a10b",
+        "qwen3.5-27b",
+        "qwen3.5-35b-a3b",
     ] {
         let model = ModelRef::new(provider_id("qianfan"), id);
         assert!(catalog.get(&model).is_none(), "{id}");
@@ -2188,21 +2188,9 @@ fn qianfan_reviewed_chat_ids_keep_context_and_output_defaults_unknown() {
             393_216,
         ),
         (&["ernie-5.1", "ernie-5.0-thinking-exp"], 65_536),
-        (
-            &["glm-5.4", "glm-5.3-flash", "glm-5.3", "glm-5.2", "glm-5.1"],
-            131_072,
-        ),
-        (
-            &[
-                "qwen3.5-397b-a17b",
-                "qwen3.5-122b-a10b",
-                "qwen3.5-27b",
-                "qwen3.5-35b-a3b",
-            ],
-            65_536,
-        ),
+        (&["glm-5.4", "glm-5.3-flash", "glm-5.3"], 131_072),
     ];
-    assert_eq!(REVIEWED_QIANFAN_CHAT_MODELS.len(), 15);
+    assert_eq!(REVIEWED_QIANFAN_CHAT_MODELS.len(), 9);
     for &(ids, ceiling) in groups {
         for id in ids {
             let model_ref = ModelRef::new(provider_id("qianfan"), *id);
