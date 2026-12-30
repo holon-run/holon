@@ -92,6 +92,14 @@ pub(crate) fn filter_model_tool_specs_for_policy(
         .collect()
 }
 
+pub(crate) fn has_callable_image_generation_route(
+    availability: &[crate::types::ResolvedModelAvailability],
+) -> bool {
+    availability
+        .iter()
+        .any(|entry| entry.media.generate_image.call_selectable)
+}
+
 pub(crate) fn filter_model_tool_specs_for_runtime_policy(
     specs_with_families: Vec<(ToolCapabilityFamily, ToolSpec)>,
     allows: impl Fn(ToolCapabilityFamily) -> bool,

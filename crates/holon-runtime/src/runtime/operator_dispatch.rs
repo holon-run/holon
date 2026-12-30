@@ -797,13 +797,28 @@ impl RuntimeHandle {
         allows: impl Fn(AgentCapabilityFamily) -> bool,
         allows_invoke_agent: bool,
     ) -> Result<Vec<ToolSpec>> {
-        let image_generation_configured = self
-            .inner
-            .config_snapshot
-            .load()
-            .model_catalog
-            .image_generation_model
-            .is_some();
+        let image_generation_available = crate::tool::dispatch::has_callable_image_generation_route(
+            &self.inner.config_snapshot.load().model_availability,
+        );
+        Ok(self.policy_tool_specs(
+            apply_patch_surface,
+            allows,
+            allows_invoke_agent,
+            image_generation_available,
+            self.x_search_config().is_some(),
+            self.advisory_decision_tool_config().0,
+        )?)
+    }
+
+    fn policy_tool_specs(
+        &self,
+        apply_patch_surface: ApplyPatchSurface,
+        allows: impl Fn(AgentCapabilityFamily) -> bool,
+        allows_invoke_agent: bool,
+        image_generation_available: bool,
+        x_search_configured: bool,
+        advisory_decision_enabled: bool,
+    ) -> Result<Vec<ToolSpec>> {
         Ok(
             crate::tool::dispatch::filter_model_tool_specs_for_runtime_policy(
                 self.inner
@@ -811,9 +826,9 @@ impl RuntimeHandle {
                     .tool_specs_with_families_for_apply_patch_surface(apply_patch_surface)?,
                 allows,
                 allows_invoke_agent,
-                image_generation_configured,
-                self.x_search_config().is_some(),
-                self.advisory_decision_tool_config().0,
+                image_generation_available,
+                x_search_configured,
+                advisory_decision_enabled,
             ),
         )
     }
@@ -992,21 +1007,40 @@ impl RuntimeHandle {
             &web_config.search,
         );
         let native_web_search = native_web_search_selection.request;
+        let image_generation_available = crate::tool::dispatch::has_callable_image_generation_route(
+            &self.inner.config_snapshot.load().model_availability,
+        );
+        let x_search_configured = self.x_search_config().is_some();
+        let advisory_decision_enabled = self.advisory_decision_tool_config().0;
         let (apply_patch_surface, available_tools) = if let Some((state, allowed)) = captured {
             let surface = self.apply_patch_surface_for_turn(state, fallback_model);
-            let tools = self.tool_specs_for_apply_patch_surface(
+            let tools = self.policy_tool_specs(
                 surface,
                 |family| allowed.allows(family),
                 allowed.allows(AgentCapabilityFamily::LocalEnvironment),
+                image_generation_available,
+                x_search_configured,
+                advisory_decision_enabled,
             )?;
             (surface, tools)
         } else {
             let guard = self.inner.agent.lock().await;
             let surface = self.apply_patch_surface_for_turn(&guard.state, fallback_model);
             drop(guard);
-            let tools = self
-                .filtered_tool_specs_for_apply_patch_surface(surface)
-                .await?;
+            let capability_policy = self.agent_capability_policy().await?;
+            let identity = self.agent_identity_view().await?;
+            let tools = self.policy_tool_specs(
+                surface,
+                |family| {
+                    capability_policy
+                        .as_ref()
+                        .is_none_or(|policy| policy.allows(family))
+                },
+                identity.ownership != crate::types::AgentOwnership::ParentSupervised,
+                image_generation_available,
+                x_search_configured,
+                advisory_decision_enabled,
+            )?;
             (surface, tools)
         };
         let available_tools =
