@@ -275,6 +275,30 @@ holon --profile lab prompt --agent worker "Summarize current status"
 holon --profile lab tui
 ```
 
+### Prompt and reach agents on the remote daemon
+
+`holon --profile lab prompt --agent worker "..."` runs as the profile's
+authenticated operator principal. A local `HOLON_CALLER_AGENT_ID` is recorded
+only as trace metadata, never used for authentication. To reach an existing
+agent as the authenticated principal, send a cross-node message or invocation
+and then wait for its reply:
+
+```bash
+holon --profile lab agent send worker "Record this update"
+holon --profile lab agent invoke --agent worker "Reply with the current status"
+holon --profile lab agent invocation <INVOCATION_ID> --wait-ms 10000
+```
+
+Only a principal-bound `agent invoke` (without `--from`) returns an
+`invocation_id`. Query it again as the same authenticated principal after a
+timeout, disconnect, or daemon restart. Waiting is foreground only and never
+resends or cancels the invocation. A `replied` result means the agent answered,
+not that the requested work is finished. If you need an explicit
+agent-to-agent sender, pass `--from <ID>`; on a remote profile, `--from self`,
+`--new-subagent`, and `--reply-timeout-ms` without `--from` are invalid. See
+the [CLI reference](/reference/cli.md#connection-profiles-and-remote-cli) for
+the full remote targeting rules.
+
 Manage profiles offline and sign out when finished:
 
 ```bash

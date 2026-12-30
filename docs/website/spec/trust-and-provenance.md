@@ -209,6 +209,12 @@ Holon's provenance contract:
   agent, replies, and forwards) derive `RuntimeInstruction` for the delivered
   message while preserving the caller's original authority separately; they do
   not grant operator queue admission.
+- Cross-node remote messages and invocations resolve both endpoints on the
+  selected daemon under the authenticated profile principal. Local
+  `HOLON_CALLER_*` declarations are trace metadata and never authenticate a
+  caller; a remote `prompt` still carries operator instruction, while a
+  cross-node message delivery carries `RuntimeInstruction` and records the
+  operator principal separately for audit and reply authorization.
 - When an agent delegates work via `InvokeAgent`, the invoked agent receives the
   delegated task as bounded operator/runtime context according to the supervising
   runtime surface; it must not silently merge later external channel content into

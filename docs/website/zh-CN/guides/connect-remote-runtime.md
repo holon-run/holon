@@ -213,6 +213,27 @@ holon --profile lab prompt --agent worker "Summarize current status"
 holon --profile lab tui
 ```
 
+### 向远程 daemon 发送提示并联系 Agent
+
+`holon --profile lab prompt --agent worker "..."` 以当前配置文件认证的
+operator 主体执行。本地 `HOLON_CALLER_AGENT_ID` 只作为溯源元数据记录，
+不用于认证。如果要以认证主体联系已有 Agent，可使用跨节点消息或调用，
+然后再查询回复：
+
+```bash
+holon --profile lab agent send worker "Record this update"
+holon --profile lab agent invoke --agent worker "Reply with the current status"
+holon --profile lab agent invocation <INVOCATION_ID> --wait-ms 10000
+```
+
+只有绑定主体的 `agent invoke`（不带 `--from`）会返回 `invocation_id`。
+超时、断线或 daemon 重启后，以同一认证主体再次查询即可。等待只发生在交互
+前台，绝不重发或取消调用。状态为 `replied` 只表示 Agent 作出了回复，并不
+代表所请求的工作已经完成。如需显式指定 Agent 间发送方，请传
+`--from <ID>`；在远程配置下，`--from self`、`--new-subagent` 与
+`--reply-timeout-ms` 不带 `--from` 时都无效。完整远程目标规则见
+[CLI 参考](/zh-CN/reference/cli.md#连接配置文件与远程-cli)。
+
 离线管理配置文件，用完后退出登录：
 
 ```bash
