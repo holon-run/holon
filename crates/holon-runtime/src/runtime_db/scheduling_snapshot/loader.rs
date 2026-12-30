@@ -654,7 +654,8 @@ pub(super) fn load_with_revision(
             SchedulingReadError::IncompleteLive
         );
     }
-    if matches!(mode, SchedulingLoadMode::Publish) {
+    if matches!(mode, SchedulingLoadMode::Publish) && previous.as_ref() != Some(resident.coverage())
+    {
         // Bootstrap publications own the only non-register current upsert:
         // the rebuilt coverage becomes the scope's acknowledged membership
         // record, so loads can trust it afterwards (#4708).

@@ -237,10 +237,7 @@ pub(in crate::runtime_db) fn sync_child_observers_tx(
     scope: &InputEvidenceScope,
     selected: &[Arc<QualifiedTaskFact>],
 ) -> Result<()> {
-    tx.execute(
-        "DELETE FROM task_status_child_observers WHERE agent_id=?1 AND identity_incarnation=?2",
-        params![scope.agent_id, scope.identity_incarnation],
-    )?;
+    let mut observers = BTreeMap::new();
     for record in selected {
         let CanonicalTaskFact::Task(task) = &record.fact else {
             continue;
@@ -260,10 +257,50 @@ pub(in crate::runtime_db) fn sync_child_observers_tx(
                 }),
             "TaskStatus child observer lacks its original Task publication"
         );
+        ensure!(
+            observers
+                .insert(task.id.as_str(), (child, &record.locator))
+                .is_none(),
+            "duplicate TaskStatus child observer"
+        );
+    }
+    // Validate every publication above, even when the index looks current.
+    // Stream the scoped index in primary-key order and check both ends.
+    let matches = || -> Result<bool> {
+        let mut statement = tx.prepare(
+            "SELECT task_id,child_agent_id,task_revision,content_digest,projection_digest
+             FROM task_status_child_observers WHERE agent_id=?1 AND identity_incarnation=?2
+             ORDER BY task_id",
+        )?;
+        let mut rows = statement.query(params![scope.agent_id, scope.identity_incarnation])?;
+        for (&id, &(child, locator)) in &observers {
+            let Some(row) = rows.next()? else {
+                return Ok(false);
+            };
+            if row.get_ref(0)? != id.into()
+                || row.get_ref(1)? != child.into()
+                || row.get_ref(2)?
+                    != rusqlite::types::ValueRef::Integer(locator.revision.try_into()?)
+                || row.get_ref(3)? != locator.content_digest.as_str().into()
+                || row.get_ref(4)? != locator.projection_digest.as_str().into()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(rows.next()?.is_none())
+    };
+    if matches()? {
+        return Ok(());
+    }
+    tx.execute(
+        "DELETE FROM task_status_child_observers WHERE agent_id=?1 AND identity_incarnation=?2",
+        params![scope.agent_id, scope.identity_incarnation],
+    )?;
+    for (id, (child, locator)) in observers {
         tx.execute(
             "INSERT INTO task_status_child_observers(agent_id,identity_incarnation,task_id,child_agent_id,task_revision,content_digest,projection_digest)
              VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![scope.agent_id,scope.identity_incarnation,task.id,child,record.locator.revision,record.locator.content_digest,record.locator.projection_digest],
+            params![scope.agent_id,scope.identity_incarnation,id,child,locator.revision,locator.content_digest,locator.projection_digest],
         )?;
     }
     Ok(())

@@ -390,7 +390,11 @@ fn load_with_scope_facts(
         request.byte_limit,
     )?;
     match mode {
-        WorkLoadMode::Publish => persist_coverage(tx, scope, &coverage)?,
+        WorkLoadMode::Publish => {
+            if previous.as_ref() != Some(&coverage) {
+                persist_coverage(tx, scope, &coverage)?;
+            }
+        }
         WorkLoadMode::LoadOnly => ensure!(
             previous.as_ref() == Some(&coverage),
             WorkSnapshotError::CoverageNeedsPreparation

@@ -41,6 +41,9 @@ pub(super) fn register_wait_edges_tx(
     ensure!(wait.agent_id == scope.agent_id, "Wait edge scope mismatch");
     let edges = typed_edges(wait)?;
     if !pruned {
+        if current_wait_edges(tx, scope, &wait.id, revision, &edges)? {
+            return Ok(());
+        }
         let was_pruned:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM work_domain_wait_edges WHERE agent_id=?1 AND wait_id=?2 AND availability='pruned')",params![scope.agent_id,wait.id],|row|row.get(0))?;
         ensure!(
             !was_pruned,
@@ -57,6 +60,35 @@ pub(super) fn register_wait_edges_tx(
         tx.execute("INSERT INTO work_domain_wait_edges(agent_id,edge_kind,source_id,wait_id,availability,revision) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(agent_id,edge_kind,source_id,wait_id) DO UPDATE SET availability=excluded.availability,revision=excluded.revision",params![scope.agent_id,kind,source,wait.id,if pruned {"pruned"} else {"present"},revision])?;
     }
     Ok(())
+}
+
+// Compare the whole replacement set, not just the sources requested by
+// this capture. A mismatch still takes the original anti-resurrection path.
+fn current_wait_edges(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    wait: &str,
+    revision: u64,
+    edges: &BTreeSet<(&str, String)>,
+) -> Result<bool> {
+    let mut statement = tx.prepare_cached(
+        "SELECT edge_kind,source_id,availability,revision FROM work_domain_wait_edges
+         WHERE agent_id=?1 AND wait_id=?2 ORDER BY edge_kind,source_id",
+    )?;
+    let mut rows = statement.query(params![scope.agent_id, wait])?;
+    for (kind, source) in edges {
+        let Some(row) = rows.next()? else {
+            return Ok(false);
+        };
+        if row.get_ref(0)? != (*kind).into()
+            || row.get_ref(1)? != source.as_str().into()
+            || row.get_ref(2)? != "present".into()
+            || row.get_ref(3)? != rusqlite::types::ValueRef::Integer(revision.try_into()?)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(rows.next()?.is_none())
 }
 
 /// Every matching canonical row enters the ordinary qualified body path.

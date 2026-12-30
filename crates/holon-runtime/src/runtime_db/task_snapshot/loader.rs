@@ -548,7 +548,9 @@ fn load_selected_with_scope(
         tx,
         scope,
         &records,
-        if mode != TaskLoadMode::LoadOnly {
+        // Reuse moves inert heads out of the prior publication. Publish needs
+        // that publication intact for the full equality check below.
+        if mode == TaskLoadMode::Preflight {
             previous.as_mut().map(|old| &mut old.status)
         } else {
             None
@@ -595,7 +597,7 @@ fn load_selected_with_scope(
         Some(budget) => resident.with_budget(budget.clone())?,
         None => resident,
     };
-    if mode == TaskLoadMode::Publish {
+    if mode == TaskLoadMode::Publish && previous.as_ref() != Some(&coverage) {
         persist_coverage(tx, scope, &coverage)?;
     }
     Ok(TaskBootstrapSnapshot::Current(Box::new(
