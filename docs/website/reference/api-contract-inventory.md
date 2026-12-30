@@ -101,20 +101,28 @@ Handler-produced control-plane errors use one shared JSON envelope:
 ```
 
 For those handler-produced errors, `ok` is always `false`; `error` is a
-human-readable message. `code` and `hint` are optional shared fields. Routes may
-add documented route-specific extension fields alongside the shared fields.
-Framework-level rejections produced before a handler runs, such as Axum
-extractor failures for malformed JSON or request bodies rejected by
-`DefaultBodyLimit`, are not yet normalized into this envelope.
+human-readable message. `code` and `hint` are optional shared fields, and
+responses may also include optional taxonomy fields such as `retryable`. Routes
+may add documented route-specific extension fields alongside the shared fields.
+JSON request-body rejections handled by `extract_json` (used by `ApiJson`) use
+this shared envelope with a stable `code`, the matching HTTP status, and
+`retryable` set only where the outcome is deterministic; an omitted `retryable`
+means the outcome is unknown, not permission to resend. Framework-level
+rejections outside `extract_json` (for example query or path extraction, or
+routes that use a plain Axum `Json` extractor) are not normalized into this
+envelope.
 
 Status-code mapping:
 
 | Status | Class | Current mapping |
 |--------|-------|-----------------|
-| `400 Bad Request` | Validation | Malformed or unsupported request fields, empty required strings, invalid callback body, unsupported operator delivery auth. |
+| `400 Bad Request` | Validation | Malformed or unsupported request fields, malformed JSON syntax, unreadable request body (for example read timeout or disconnect), empty required strings, invalid callback body, unsupported operator delivery auth. |
 | `403 Forbidden` | Authentication/authorization | Missing, malformed, or invalid bearer token; private agent access; invalid callback capability token; ingress policy rejection. |
 | `404 Not Found` | Missing resource/cursor | Unknown public agent, archived public agent, unknown compatibility route, or event cursor outside the replay window. |
 | `409 Conflict` | State conflict | Stopped agent, stale or missing current run for abort, duplicate skill install, active workspace detach conflict when surfaced as a conflict. |
+| `413 Payload Too Large` | Payload limit | Request body exceeds the size limit. |
+| `415 Unsupported Media Type` | Media type | Request does not use `Content-Type: application/json`. |
+| `422 Unprocessable Entity` | Validation | Valid JSON request body does not match the expected shape or field types. |
 | `424 Failed Dependency` | Dependency unavailable | Skill manager is unavailable. |
 | `502 Bad Gateway` | Upstream failure | Remote skill installer failed. |
 | `504 Gateway Timeout` | Upstream timeout | Remote skill installer timed out. |
@@ -147,6 +155,11 @@ Known stable error `code` values:
 | `skill_manager_unavailable` | `424` | Required skill manager executable is unavailable. |
 | `remote_skill_install_failed` | `502` | Remote skill installer exited unsuccessfully. |
 | `remote_skill_install_timeout` | `504` | Remote skill installer exceeded its timeout. |
+| `request_body_too_large` | `413` | Request body exceeds the size limit (`retryable: false`). |
+| `request_body_read_failed` | `400` | Request body could not be read, such as on a read timeout or disconnect (`retryable` omitted; outcome unknown). |
+| `invalid_json` | `400` / `422` | Malformed JSON syntax (`400`) or valid JSON that does not match the expected shape (`422`); `retryable: false`. |
+| `missing_json_content_type` | `415` | Request does not use `Content-Type: application/json` (`retryable: false`). |
+| `request_body_rejected` | varies | Generic fallback for any other `extract_json` request-body rejection; keeps the Axum status (`retryable` omitted). |
 
 `crates/holon-client/src/lib.rs` decodes this envelope compatibly: it requires only `error` for
 display and preserves optional `code` and `hint` in `LocalHttpError`. Unknown

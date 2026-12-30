@@ -30,6 +30,31 @@ complete.
 If the peer replies before the caller has registered its wait, the reply still
 satisfies that wait instead of being lost.
 
+## Who can contact whom
+
+By default, an agent using `SendAgentMessage` or `InvokeAgent`
+(`existing_agent`) can message any agent in the same local runtime instance
+and trust domain that can accept messages, even in another agent tree. This
+includes independent peers, siblings, agents in other branches, and a lineage
+parent whose active supervision has ended. Persistent agents and supervised
+children follow the same rules.
+
+`SendAgentMessage` confirms admission only. `InvokeAgent` (`existing_agent`)
+creates a caller-owned wait for a reply; it does not give the caller ownership
+of the target's work or change the target's configuration or supervision.
+
+An applicable explicit deny overrides this default. The default does not apply
+to external ingress bindings or cross-node declarations.
+
+Contacting another agent grants no discovery, management, or operator
+authority, and no tools, supervision, stop, or cleanup rights. The runtime
+binds sender identity and preserves message origin and trust; a claimed
+identity or message text cannot confer authority.
+
+Contacting a sleeping agent can wake it and consume compute or tokens.
+Stopped, deleting, and deleted targets reject delivery without waking.
+Idempotency, loop guards, and resource limits still apply.
+
 ## What the delegating agent stays responsible for
 
 A useful assignment states the scope, inputs, expected output, and acceptance
