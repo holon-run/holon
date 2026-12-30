@@ -2118,9 +2118,10 @@ fn assert_message_wait_receipt_owner_tx(
         }
         (AgentMessagePrincipalKind::PeerAgent, "agent_invocation") => {
             let valid_grant = match admission.derived_grant {
-                Some(AgentMessageDerivedGrant::PersistentIndependentPeerInvocation) => {
-                    admission.matched_rule_index.is_none()
-                }
+                Some(
+                    AgentMessageDerivedGrant::LocalPeerInvocation
+                    | AgentMessageDerivedGrant::PersistentIndependentPeerInvocation,
+                ) => admission.matched_rule_index.is_none(),
                 Some(_) => false,
                 None => admission.message_policy_revision.is_some(),
             };
@@ -2208,7 +2209,10 @@ fn assert_message_wait_receipt_owner_tx(
                 }
                 AgentLifecycleAttachment::SupervisionAttached => {
                     ensure!(
-                        admission.derived_grant.is_none(),
+                        matches!(
+                            admission.derived_grant,
+                            None | Some(AgentMessageDerivedGrant::LocalPeerInvocation)
+                        ),
                         "peer message wait derived grant is invalid for supervision-attached target"
                     );
                     ensure!(

@@ -1,4 +1,4 @@
-Send one durable asynchronous message to an existing authorized agent (`agent_id`).
+Send one durable asynchronous message to an existing agent (`agent_id`). Local peers, including children across trees, are reachable by default unless denied or unavailable. Delivery can wake the target and consume tokens; it grants no management rights.
 
 Only to answer an admitted remote invocation marked `remote_reply`, set
 `remote_reply: true`, omit `agent_id` and do not forward. Use the original

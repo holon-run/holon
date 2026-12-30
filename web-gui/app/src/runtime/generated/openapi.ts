@@ -7702,7 +7702,7 @@ export interface components {
             idempotent_replay: boolean;
             lifecycle_snapshot: {
                 /** @enum {string|null} */
-                derived_grant?: "persistent_independent_peer_invocation" | "persistent_independent_peer_message" | null;
+                derived_grant?: "persistent_independent_peer_invocation" | "persistent_independent_peer_message" | "local_peer_invocation" | "local_peer_message" | null;
                 /** Format: uint64 */
                 identity_revision?: number | null;
                 /** @enum {string|null} */
@@ -7750,7 +7750,7 @@ export interface components {
         /** @enum {string} */
         AgentMessageDeliveryState: "queued" | "dispatched" | "consumed" | "failed" | "cancelled_by_deletion" | "rejected";
         /** @enum {string} */
-        AgentMessageDerivedGrant: "persistent_independent_peer_invocation" | "persistent_independent_peer_message";
+        AgentMessageDerivedGrant: "persistent_independent_peer_invocation" | "persistent_independent_peer_message" | "local_peer_invocation" | "local_peer_message";
         /** @enum {string} */
         AgentMessagePrincipalKind: "operator" | "supervising_parent" | "peer_agent" | "external_ingress" | "runtime_capability";
         /**

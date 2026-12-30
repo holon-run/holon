@@ -1491,7 +1491,7 @@ async fn send_agent_message_persists_delivery_and_hides_unavailable_targets() {
     assert_eq!(delivery.target_agent_id, "message-target");
     assert_eq!(
         delivery.admission_evidence.derived_grant,
-        Some(crate::types::AgentMessageDerivedGrant::PersistentIndependentPeerMessage)
+        Some(crate::types::AgentMessageDerivedGrant::LocalPeerMessage)
     );
 
     let error = crate::tool::tools::execute_builtin_tool(

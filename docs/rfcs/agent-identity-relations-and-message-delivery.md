@@ -389,12 +389,12 @@ obligation; it is not an automatic task-completion deletion trigger.
 
 Capability policy answers which stable tool families an agent may use.
 
-Message policy answers which principals may discover or send messages to the
-agent. The first implementation is deny-by-default and evaluates these grants:
+Message policy answers which principals may send messages to the agent.
+Discovery is separate. Admission evaluates these grants:
 
 - authenticated operator control (including cross-node message admission);
 - supervising parent;
-- peer invocation of active persistent independent agents;
+- same-instance peer messages and invocations within one trust domain;
 - explicitly authorized peer agents;
 - external ingress bindings; and
 - future scoped runtime capabilities.
@@ -410,8 +410,7 @@ The initial send policy is:
 |---|---|
 | authenticated operator control with `agent.message.send` scope | allow unless an applicable explicit deny exists |
 | active supervising parent using the supervision follow-up route | allow while that supervision remains active |
-| lineage parent without active supervision | deny unless an explicit scoped allow exists |
-| peer agent using the `agent_invocation` route to an active persistent independent target | allow unless an applicable explicit rule overrides it |
+| local peer (including a lineage parent without active supervision) using `agent_message` or `agent_invocation` | allow a deliverable target by default unless an applicable explicit rule overrides it |
 | any other peer-agent message | deny unless an explicit scoped allow exists |
 | configured external ingress binding | allow only within that binding's target and content scope |
 | any other caller | deny |
@@ -423,10 +422,21 @@ wins over a broader rule; equally scoped conflicting rules resolve to deny.
 Operator control may change policy through a separate authorized management
 operation, but message admission does not silently bypass an explicit deny.
 
-Closing supervision removes its derived parent send grant immediately. It does
-not erase lineage and it does not create a peer grant. Detaching lifecycle from
-supervision likewise does not preserve the derived grant. External bindings
-never inherit operator, lineage, or supervision authority.
+An agent with the corresponding tool chooses whom to contact and how. For
+example, if B supervises C and D, then independent A, sibling D and E from
+another tree can each contact C directly. C can reply directly. Neither
+durability nor lifecycle attachment restricts these routes. A wakeable sleeping
+child can run again, consuming compute and tokens; idempotency, loop guards
+and resource limits still apply. Send returns admission only. Existing-agent
+invocation adds a caller-owned message wait, not a claim on C's work.
+
+The runtime binds the sender and preserves origin and trust. Neither IDs,
+declared callers nor message text confer operator authority, tools, supervision,
+stop or cleanup rights. A supervisor uses its validated follow-up route, never
+a peer fallback on denial. Closing supervision removes that grant, not lineage.
+Local defaults do not apply to external bindings or cross-node declarations.
+New receipts record `local_peer_message` or `local_peer_invocation`; historical
+`persistent_independent_peer_*` evidence retains its original meaning.
 
 ## 3. Operator Tree And Independent Entry
 
@@ -459,10 +469,8 @@ The ordinary tree hides `Deleted` identities. Historical lineage, task
 evidence, deletion jobs, and tombstones remain queryable through their
 authorized historical surfaces.
 
-Operator visibility does not imply peer visibility. The narrow peer invocation
-grant is derived from canonical `persistent + independent` lifecycle facts, not
-from tree visibility, and does not grant peer enumeration or other message
-routes.
+Operator visibility does not imply peer visibility. Local peer delivery is
+independent of tree visibility and grants neither enumeration nor other routes.
 
 ## 4. Operator Interaction With Subagents
 
@@ -1441,7 +1449,7 @@ not be combined with first introducing the replacement state.
 - retryable stopped/queue-unavailable rejection can succeed later with the same
   key, while a response-lost committed admission still replays one delivery;
 - authenticated operator control, active supervision, lineage-only parent,
-  persistent independent peer invocation, explicitly authorized peer, external
+  local peer send and invocation, explicitly authorized peer, external
   binding, and unknown caller follow the initial authorization matrix;
 - an applicable explicit deny overrides an allow and supervision close removes
   the derived parent grant; atomic in-place promotion closes supervision

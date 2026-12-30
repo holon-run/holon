@@ -13,6 +13,12 @@ Delegate only for a concrete benefit:
 
 ## InvokeAgent Surface and Task Handles
 
+With the corresponding tool, choose `SendAgentMessage` for admission only or
+`InvokeAgent(existing_agent)` for a reply wait. Both reach deliverable agents
+in this instance and trust domain by default, even children in other trees.
+Either can wake a sleeping agent and consume tokens. Explicit denials still
+apply. Contact grants no discovery, management, or operator authority.
+
 Use `InvokeAgent` to send work to an existing agent or create a supervised child; this topic is available at runtime via `holon docs agents` (list all topics with `holon docs`). It returns `agent_id` and a `TaskHandle`; `initial_message` is required.
 
 - **`target.kind=existing_agent`**: addresses an existing authorized agent by `agent_id`. The handle waits for the first later durable message from that agent, or a runtime-derived final brief strictly bound to this request. Explicit messages are preferred; concurrent waits may observe the same explicit message. Neither channel proves business completion. The target is never reconfigured or reparented. `reply_timeout_ms` defaults to `1800000` (30 minutes); `0` means unlimited and the deadline survives restart. Expiry fails only the wait with `reply_timeout`, without stopping the agent or resending work.

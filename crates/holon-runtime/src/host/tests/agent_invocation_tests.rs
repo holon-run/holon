@@ -238,6 +238,121 @@ async fn canonical_new_subagent_rejects_missing_model_before_task_creation() {
 
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
+async fn local_peers_reach_retained_child_across_trees_without_reparenting() {
+    use crate::types::{AgentMessageDerivedGrant, AgentMessagePrincipalKind};
+
+    async fn spawn(parent: &RuntimeHandle) -> String {
+        let created = invoke_new_subagent(
+            parent,
+            "initial work".into(),
+            AuthorityClass::OperatorInstruction,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wait_for_terminal_task(parent, &created.task_handle.task_id)
+                .await
+                .status,
+            TaskStatus::Completed
+        );
+        created.agent_id
+    }
+
+    let (_home, host) = test_host();
+    let b = host.default_runtime().await.unwrap();
+    host.create_named_agent("peer-a", None).await.unwrap();
+    let a = host.get_public_agent("peer-a").await.unwrap();
+    let c = spawn(&b).await;
+    let d = spawn(&b).await;
+    let e = spawn(&a).await;
+    let config = host.config().as_ref().clone();
+    let before = host
+        .runtime_db()
+        .agent_canonical_relations()
+        .latest(&c)
+        .unwrap()
+        .unwrap();
+    host.shutdown().await.unwrap();
+    drop((a, b, host));
+
+    // Cold target, then live retained target. No final brief can race the explicit reply.
+    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new(""))).unwrap();
+    for id in ["peer-a", &d, &e] {
+        let caller = host.get_or_create_agent(id).await.unwrap();
+        caller.wait_for_bootstrap().await.unwrap();
+        let sent = send_agent_message(&caller, &c, "peer-send", "hello C").await;
+        let replay = send_agent_message(&caller, &c, "peer-send", "hello C").await;
+        assert!(replay.idempotent_replay);
+        assert_eq!(sent.delivery_id, replay.delivery_id);
+        assert_eq!(
+            sent.lifecycle_snapshot.derived_grant,
+            Some(AgentMessageDerivedGrant::LocalPeerMessage)
+        );
+        let child = host.get_or_create_agent(&c).await.unwrap();
+        wait_for_agent_inputs_settled(&child).await;
+        let invoked = caller
+            .agent_invocation_service()
+            .invoke(InvokeAgentRequest {
+                target: InvokeAgentTarget::ExistingAgent {
+                    agent_id: c.clone(),
+                    reply_timeout_ms: None,
+                },
+                message: "please reply directly".into(),
+                authority_class: AuthorityClass::ExternalEvidence,
+            })
+            .await
+            .unwrap();
+        assert!(!invoked.created);
+        wait_for_agent_inputs_settled(&child).await;
+        let reply = send_agent_message(&child, id, &format!("response-{id}"), "ack").await;
+        let task = wait_for_terminal_task(&caller, &invoked.task_handle.task_id).await;
+        assert_eq!(task.status, TaskStatus::Completed);
+        assert_eq!(task.agent_id, id);
+        let detail = task.detail.unwrap();
+        assert_eq!(detail["response_delivery_id"], reply.delivery_id);
+        for delivery_id in [
+            &sent.delivery_id[..],
+            detail["request_delivery_id"].as_str().unwrap(),
+        ] {
+            let delivery = host
+                .runtime_db()
+                .agent_message_deliveries()
+                .latest(delivery_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(delivery.target_agent_id, c);
+            assert_eq!(delivery.caller.caller_agent_id.as_deref(), Some(id));
+            assert_eq!(
+                delivery.caller.principal_kind,
+                AgentMessagePrincipalKind::PeerAgent
+            );
+            if delivery_id != sent.delivery_id {
+                assert_eq!(
+                    delivery.caller.authority_class,
+                    AuthorityClass::ExternalEvidence
+                );
+                assert_eq!(
+                    delivery.admission_evidence.derived_grant,
+                    Some(AgentMessageDerivedGrant::LocalPeerInvocation)
+                );
+            }
+        }
+    }
+    assert_eq!(
+        host.runtime_db()
+            .agent_canonical_relations()
+            .latest(&c)
+            .unwrap()
+            .unwrap(),
+        before
+    );
+    host.shutdown().await.unwrap();
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
 async fn canonical_existing_invocation_preserves_target_configuration_and_relations() {
     let (_home, host) = test_host_with_silent_peer("canonical-existing");
     let parent = host.default_runtime().await.unwrap();

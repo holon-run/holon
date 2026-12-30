@@ -33,8 +33,8 @@
       "title": "Holon Local Apps & SDK Boundary"
     },
     {
-      "chars": 10416,
-      "estimated_tokens": 2679,
+      "chars": 10795,
+      "estimated_tokens": 2775,
       "slug": "agents",
       "title": "Multi-Agent Delegation, Observation, and Cleanup"
     },
@@ -326,8 +326,8 @@
         }
       ],
       "tool_count": 18,
-      "tool_description_chars": 12099,
-      "tool_description_estimated_tokens": 3090,
+      "tool_description_chars": 12270,
+      "tool_description_estimated_tokens": 3134,
       "tool_names": [
         "WaitFor",
         "CreateWorkItem",
@@ -841,8 +841,8 @@
         }
       ],
       "tool_count": 4,
-      "tool_description_chars": 3701,
-      "tool_description_estimated_tokens": 953,
+      "tool_description_chars": 3872,
+      "tool_description_estimated_tokens": 997,
       "tool_names": [
         "ExecCommand",
         "ApplyPatch",
@@ -1054,8 +1054,8 @@
         }
       ],
       "tool_count": 18,
-      "tool_description_chars": 13006,
-      "tool_description_estimated_tokens": 3337,
+      "tool_description_chars": 13198,
+      "tool_description_estimated_tokens": 3386,
       "tool_names": [
         "AdvisoryDecision",
         "WaitFor",

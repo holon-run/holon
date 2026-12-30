@@ -138,7 +138,7 @@ async fn setup_independent_peer_message_wait_fixture(
     );
     assert_eq!(
         original_ack.lifecycle_snapshot.derived_grant,
-        Some(AgentMessageDerivedGrant::PersistentIndependentPeerInvocation)
+        Some(AgentMessageDerivedGrant::LocalPeerInvocation)
     );
     assert!(delivery.state.is_terminal());
     assert_eq!(delivery.caller.caller_agent_id.as_deref(), Some(caller_id));

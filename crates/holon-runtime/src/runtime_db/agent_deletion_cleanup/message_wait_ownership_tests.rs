@@ -44,6 +44,7 @@ enum TargetShape {
     IndependentExplicitPolicy,
     SupervisedChildBySupervisor,
     SupervisedChildByNonSupervisorPeer,
+    SupervisedChildByDefaultPeer,
 }
 
 struct MessageWaitFixture {
@@ -221,7 +222,8 @@ fn build_fixture(shape: TargetShape) -> Result<MessageWaitFixture> {
                 true,
             )
         }
-        TargetShape::SupervisedChildByNonSupervisorPeer => {
+        TargetShape::SupervisedChildByNonSupervisorPeer
+        | TargetShape::SupervisedChildByDefaultPeer => {
             let supervisor = AgentIdentityRecord::new(
                 "real-supervisor",
                 AgentKind::Named,
@@ -251,7 +253,8 @@ fn build_fixture(shape: TargetShape) -> Result<MessageWaitFixture> {
             .with_lineage_parent_agent_id(Some("real-supervisor".into()));
             let mut records =
                 supervised_creation_records(&target, "real-supervisor", "task-spawn-child", None);
-            if let Some(policy) = records.message_policy.as_mut() {
+            if matches!(shape, TargetShape::SupervisedChildByNonSupervisorPeer) {
+                let policy = records.message_policy.as_mut().unwrap();
                 policy.revision += 1;
                 policy.rules.push(AgentMessagePolicyRule {
                     principal_kind: AgentMessagePrincipalKind::PeerAgent,
@@ -596,8 +599,20 @@ fn message_wait_target_purge_succeeds_for_peer_and_supervised_shapes() -> Result
             "supervised_child_by_non_supervisor_peer",
             TargetShape::SupervisedChildByNonSupervisorPeer,
         ),
+        (
+            "supervised_child_by_default_peer",
+            TargetShape::SupervisedChildByDefaultPeer,
+        ),
+        ("legacy_independent", TargetShape::IndependentNamed),
     ] {
-        let fixture = build_fixture(shape)?;
+        let mut fixture = build_fixture(shape)?;
+        if label == "legacy_independent" {
+            let ack = fixture.receipt.outcome.delivery_receipt.as_mut().unwrap();
+            ack.lifecycle_snapshot.derived_grant =
+                Some(AgentMessageDerivedGrant::PersistentIndependentPeerInvocation);
+            rewrite_receipt(&fixture.db, &fixture.receipt)?;
+            sync_delivery_from_receipt_ack(&fixture.db, &fixture.receipt)?;
+        }
         fence_and_settle(&fixture.db, &fixture.target_id)?;
 
         let export = export_private_history(&fixture.db, &fixture.target_id, 1)
@@ -880,6 +895,31 @@ fn message_wait_rejects_incarnation_forged_ack_nonterminal_and_relation_conflict
             &fixture.target_id,
             1,
             "conflicts with active supervision by caller",
+        )?;
+    }
+
+    // Neither an explicit rule and a grant together nor a send grant can prove a wait.
+    for (shape, grant) in [
+        (
+            TargetShape::SupervisedChildByNonSupervisorPeer,
+            AgentMessageDerivedGrant::LocalPeerInvocation,
+        ),
+        (
+            TargetShape::SupervisedChildByDefaultPeer,
+            AgentMessageDerivedGrant::LocalPeerMessage,
+        ),
+    ] {
+        let mut fixture = build_fixture(shape)?;
+        let ack = fixture.receipt.outcome.delivery_receipt.as_mut().unwrap();
+        ack.lifecycle_snapshot.derived_grant = Some(grant);
+        rewrite_receipt(&fixture.db, &fixture.receipt)?;
+        sync_delivery_from_receipt_ack(&fixture.db, &fixture.receipt)?;
+        fence_and_settle(&fixture.db, &fixture.target_id)?;
+        assert_rejected_without_partial_purge(
+            &fixture.db,
+            &fixture.target_id,
+            1,
+            "lacks valid grant or policy evidence",
         )?;
     }
 
