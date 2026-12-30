@@ -681,13 +681,16 @@ and drifted entries and prints a snapshot-bound
 ```bash
 holon agent deletion-repair --all-stopped --reason-filter repair_reconcile
 holon agent deletion-repair --all-stopped --apply \
+  --reason-filter repair_reconcile \
   --confirmation-token batch_deletion_repair:<count>:<sha256>
 ```
 
-Applying a batch requires the token from a matching snapshot and runs each
-eligible repair in its own short transaction. A stale snapshot fails closed;
-blocked entries are reported without being applied. `--all-stopped` cannot be
-combined with an agent ID or single-agent evidence fields.
+Applying a batch requires the token from a matching snapshot and the same
+`--reason-filter` value used for the dry run, because the filter is part of the
+token; each eligible repair runs in its own short transaction. A stale snapshot
+fails closed; blocked entries are reported without being applied.
+`--all-stopped` cannot be combined with an agent ID or single-agent evidence
+fields.
 
 `--observed-phase` accepts `fence`, `quiesce`, `ingress`, `scheduler`,
 `workspace`, `archive`, `index`, `home`, or `finalize`. Applying a repair sets

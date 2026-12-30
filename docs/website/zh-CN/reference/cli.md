@@ -614,12 +614,14 @@ holon agent deletion-repair planner \
 ```bash
 holon agent deletion-repair --all-stopped --reason-filter repair_reconcile
 holon agent deletion-repair --all-stopped --apply \
+  --reason-filter repair_reconcile \
   --confirmation-token batch_deletion_repair:<count>:<sha256>
 ```
 
-应用批量修复需要来自匹配快照的令牌，每个可修复条目会在各自独立的短事务中执行。快照
-过期会 fail-closed；被阻塞的条目只报告而不应用。`--all-stopped` 不能与 Agent ID 或
-单 Agent 证据字段组合。
+应用批量修复需要来自匹配快照的令牌，并使用与只读检查相同的 `--reason-filter`（过滤
+器本身会计入令牌），每个可修复条目会在各自独立的短事务中执行。快照过期会
+fail-closed；被阻塞的条目只报告而不应用。`--all-stopped` 不能与 Agent ID 或单
+Agent 证据字段组合。
 
 `--observed-phase` 接受 `fence`、`quiesce`、`ingress`、`scheduler`、`workspace`、`archive`、`index`、`home` 或 `finalize`。应用修复会将身份设为 `Deleting`，并把删除作业以当前阶段回到 `pending`，不会让阶段后退。修复永远不会恢复 `Active`，也不会绕过 Workspace 移交。证据发生变化（`stale_repair_evidence`）或仍有阻塞项（`deletion_repair_blocked`，例如存在活跃运行时、未结算的 Workspace 移交、残留任务或队列条目）时，修复会 fail-closed。在运行时存在状态不变的前提下，使用相同证据和令牌重复 `--apply` 是幂等的（`idempotent: true`）。
 
