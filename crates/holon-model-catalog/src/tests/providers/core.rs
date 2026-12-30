@@ -70,6 +70,78 @@ fn codex_62_models_keep_reviewed_defaults_separate_from_api_limits() {
 }
 
 #[test]
+fn openai_gpt_6_3_astra_enables_image_generation_while_codex_stays_gated() {
+    for catalog in [
+        BuiltInModelCatalog::from_legacy_definitions(),
+        BuiltInModelCatalog::new(),
+    ] {
+        let openai = catalog
+            .get(&ModelRef::new(ProviderId::openai(), "gpt-6.3-astra"))
+            .expect("openai/gpt-6.3-astra must exist");
+        assert_eq!(openai.source, ModelMetadataSource::BuiltInCatalog);
+        assert_eq!(openai.display_name, "GPT-6.3 Astra");
+        assert_eq!(openai.context_window_tokens, Some(1_050_000));
+        assert_eq!(openai.effective_context_window_percent, 95);
+        assert_eq!(openai.auto_compact_token_limit, Some(997_500));
+        assert_eq!(openai.default_max_output_tokens, Some(128_000));
+        assert_eq!(openai.max_output_tokens_upper_limit, Some(128_000));
+        assert_eq!(openai.default_verbosity, None);
+        assert_eq!(openai.tool_output_truncation_estimated_tokens, Some(2_500));
+        assert!(openai.capabilities.agent_turn);
+        assert!(!openai.capabilities.parallel_tool_calls);
+        assert!(openai.capabilities.image_input);
+        assert!(openai.capabilities.image_generation);
+        assert!(openai.capabilities.supports_reasoning);
+        assert!(!openai.capabilities.interactive_exec);
+        assert_eq!(
+            openai.reasoning_effort_options,
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        assert!(catalog
+            .get_route(&ModelRouteRef::new(
+                ProviderId::openai(),
+                ProviderEndpointId::default_endpoint(),
+                "gpt-6.3-astra",
+            ))
+            .is_some());
+
+        // Pending #6116: Codex route must stay non-selectable for image generation.
+        let codex = catalog
+            .get(&ModelRef::new(ProviderId::openai_codex(), "gpt-6.3-astra"))
+            .expect("openai-codex/gpt-6.3-astra must exist");
+        assert!(!codex.capabilities.image_generation);
+
+        // Existing sibling flags remain unchanged.
+        for model in ["gpt-6-astra", "gpt-6-sol"] {
+            assert!(
+                catalog
+                    .get(&ModelRef::new(ProviderId::openai_codex(), model))
+                    .unwrap()
+                    .capabilities
+                    .image_generation,
+                "openai-codex/{model}"
+            );
+        }
+    }
+
+    let catalog = BuiltInModelCatalog::new();
+    for model in ["gpt-6-astra", "gpt-6-sol"] {
+        assert!(
+            !catalog
+                .get(&ModelRef::new(ProviderId::openai(), model))
+                .unwrap()
+                .capabilities
+                .image_generation,
+            "openai/{model}"
+        );
+    }
+    assert_eq!(
+        catalog.preferred_model_for_provider(&ProviderId::openai()),
+        Some(ModelRef::new(ProviderId::openai(), "gpt-5.4"))
+    );
+}
+
+#[test]
 fn codex_daybreak_defaults_are_not_general_api_or_experimental_limits() {
     for catalog in [
         legacy_builtin_catalog().unwrap(),
@@ -421,6 +493,35 @@ pub(super) fn entries() -> Vec<BuiltInModelMetadata> {
             },
             reasoning_effort_options: Vec::new(),
             source: ModelMetadataSource::ConservativeBuiltin,
+            endpoint: None,
+        },
+        // Promoted from supplemental_catalog.json because models.dev reports text-only
+        // output while OpenAI Responses API docs list gpt-6.3-astra for image_generation.
+        // Keep placed after openai/gpt-5.4 so the provider's preferred default stays unchanged.
+        // openai-codex/gpt-6.3-astra stays false pending #6116.
+        BuiltInModelMetadata {
+            advertised_metadata: None,
+            model_ref: ModelRef::new(ProviderId::openai(), "gpt-6.3-astra"),
+            display_name: "GPT-6.3 Astra".into(),
+            description: "OpenAI's flagship reasoning model for complex coding, visual design, research and professional work, with native audio understanding.".into(),
+            context_window_tokens: Some(1_050_000),
+            effective_context_window_percent: 95,
+            auto_compact_token_limit: Some(997_500),
+            default_max_output_tokens: Some(128_000),
+            max_output_tokens_upper_limit: Some(128_000),
+            default_verbosity: None,
+            tool_output_truncation_estimated_tokens: Some(2_500),
+            capabilities: ModelCapabilityFlags {
+                image_input: true,
+                image_generation: true,
+                supports_reasoning: true,
+                ..ModelCapabilityFlags::default()
+            },
+            reasoning_effort_options: ["low", "medium", "high", "xhigh", "max"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            source: ModelMetadataSource::BuiltInCatalog,
             endpoint: None,
         },
     ]
