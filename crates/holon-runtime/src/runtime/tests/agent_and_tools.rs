@@ -901,7 +901,7 @@ async fn shell_hidden_compat_executes_allowed_hidden_tool_and_denies_disallowed_
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.user_home_dir = None;
     let host = RuntimeHost::new_with_provider(
         config,
@@ -1010,7 +1010,7 @@ async fn filtered_tool_specs_expose_x_search_only_after_xai_activation() {
         .iter()
         .any(|tool| tool.name == crate::tool::names::X_SEARCH));
 
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.user_home_dir = None;
     config
         .providers
@@ -1192,7 +1192,7 @@ async fn canonical_capability_policy_agrees_across_provider_preview_and_dispatch
             r#"{"model":{"default":"openai/gpt-5.4"}}"#,
         )
         .unwrap();
-        let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+        let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
         config.user_home_dir = None;
         let provider = Arc::new(ToolCaptureProvider {
             requests: Mutex::new(Vec::new()),

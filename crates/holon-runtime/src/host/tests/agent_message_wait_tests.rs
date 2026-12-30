@@ -1296,7 +1296,7 @@ impl SharedReplyWaiterFixture {
 async fn shared_reply_waiter_fixture() -> SharedReplyWaiterFixture {
     let _home = tempdir().unwrap();
     write_test_model_config(_home.path());
-    let mut config = AppConfig::load_with_home(Some(_home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(_home.path()).unwrap();
     config.user_home_dir = Some(_home.path().to_path_buf());
     let provider = Arc::new(SharedReplyParentGateProvider {
         started: Notify::new(),

@@ -17,7 +17,7 @@ async fn invoke_agent_new_subagent_persists_builtin_acp_profiles() {
         .to_string(),
     )
     .unwrap();
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.user_home_dir = Some(home.path().to_path_buf());
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
     host.ensure_default_agent_identity().unwrap();
@@ -903,7 +903,7 @@ async fn assert_supervised_command_consumption(
 
     let home = tempdir().unwrap();
     write_test_model_config(home.path());
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.user_home_dir = Some(home.path().to_path_buf());
     config.default_agent_id = "default".into();
     let provider = Arc::new(ReproProvider {
@@ -1627,7 +1627,7 @@ async fn recovered_actor_invocation_uses_its_original_terminal_not_later_child_o
     for load_order in ["parent-first", "child-first", "child-unloaded"] {
         let home = tempdir().unwrap();
         write_test_model_config(home.path());
-        let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+        let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
         config.user_home_dir = Some(home.path().to_path_buf());
         let provider = Arc::new(InvocationProvider {
             started: Notify::new(),

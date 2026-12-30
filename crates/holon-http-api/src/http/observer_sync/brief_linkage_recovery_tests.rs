@@ -21,7 +21,7 @@ use tower::ServiceExt;
 const BRIEF_ATOMIC_LINKAGE_VERIFIED: &str = "brief_atomic_linkage_verified";
 
 fn load_test_config(home: &std::path::Path) -> Result<AppConfig> {
-    let mut config = AppConfig::load_with_home(Some(home.to_path_buf()))?;
+    let mut config = holon_runtime::test_env::load_fixture_config(home)?;
     config.control_token = Some("secret".into());
     Ok(config)
 }

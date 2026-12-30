@@ -1,5 +1,5 @@
 use super::*;
-use crate::{config::AppConfig, host::RuntimeHost, provider::StubProvider};
+use crate::{host::RuntimeHost, provider::StubProvider};
 
 #[tokio::test]
 async fn actual_loaded_http_active_array_uses_canonical_records_with_task_state_identity_sql_forbidden(
@@ -9,7 +9,7 @@ async fn actual_loaded_http_active_array_uses_canonical_records_with_task_state_
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let config = holon_runtime::test_env::load_fixture_config(home.path())?;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
     let runtime = host.default_runtime().await?;
     runtime.wait_for_bootstrap().await?;

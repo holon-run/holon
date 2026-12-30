@@ -6,7 +6,7 @@ use super::{
     ProjectionGate, ProjectionGateError, STATE_BOOTSTRAP_WORK_ITEM_LIMIT,
 };
 use crate::{
-    config::{AppConfig, ControlAuthMode},
+    config::ControlAuthMode,
     host::RuntimeHost,
     observability::{completed_span, record_span, TraceAttributes, TraceContext, TraceSpanStatus},
     provider::StubProvider,
@@ -35,7 +35,7 @@ fn test_host() -> (tempfile::TempDir, RuntimeHost) {
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
     (home, host)
 }
@@ -152,7 +152,7 @@ fn origin_guard_accepts_configured_origins_and_native_bearer_requests() {
             }"#,
     )
     .unwrap();
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
     let state = AppState::for_tcp(host);
 
@@ -466,7 +466,7 @@ async fn pairing_issue_requires_control_admission() {
 #[tokio::test]
 async fn pairing_redeem_rejects_oidc_mode() {
     let (home, _) = test_host();
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     config.auth.mode = crate::authentication::AuthenticationMode::Oidc;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
     let response = router(AppState::for_tcp(host.clone()))
@@ -602,7 +602,7 @@ fn oidc_test_host() -> (tempfile::TempDir, RuntimeHost) {
             }"#,
     )
     .unwrap();
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
     (home, host)
 }
@@ -614,7 +614,7 @@ pub(super) fn control_token_test_host() -> (tempfile::TempDir, RuntimeHost) {
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     config.control_token = Some("secret".into());
     config.control_auth_mode = ControlAuthMode::Required;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
@@ -778,7 +778,7 @@ pub(super) fn control_token_test_host_with_origin_guard() -> (tempfile::TempDir,
             }"#,
     )
     .unwrap();
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     config.control_token = Some("secret".into());
     config.control_auth_mode = ControlAuthMode::Required;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();

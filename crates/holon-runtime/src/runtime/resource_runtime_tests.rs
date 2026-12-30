@@ -106,7 +106,7 @@ async fn fixture() -> Result<(tempfile::TempDir, RuntimeHost, RuntimeHandle)> {
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = crate::test_env::load_fixture_config(home.path())?;
     config.user_home_dir = None;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
     let runtime = host.default_runtime().await?;
@@ -199,7 +199,7 @@ async fn shared_guidance_write_invalidates_consumers_and_preserves_held_snapshot
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = crate::test_env::load_fixture_config(home.path())?;
     config.user_home_dir = Some(user);
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
     let first = host.default_runtime().await?;

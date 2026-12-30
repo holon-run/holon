@@ -113,7 +113,7 @@ async fn health_route_reports_starting_phase_then_ready_without_token() {
         r#"{"model":{"default":"openai/gpt-5.4","fallbacks":[]}}"#,
     )
     .unwrap();
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     for provider in config.providers.values_mut() {
         provider.credential = None;
         provider.codex_home = None;

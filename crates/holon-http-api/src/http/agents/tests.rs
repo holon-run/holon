@@ -8,7 +8,7 @@ fn test_state(home: &tempfile::TempDir) -> AppState {
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let config = crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     let host = RuntimeHost::new_with_provider(
         config,
         Arc::new(crate::provider::StubProvider::new("unused")),
@@ -97,8 +97,7 @@ async fn models_cache_reuses_snapshot_until_ttl_expires() {
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let other =
-        crate::config::AppConfig::load_with_home(Some(other_home.path().to_path_buf())).unwrap();
+    let other = holon_runtime::test_env::load_fixture_config(other_home.path()).unwrap();
     assert!(expired
         .cached(&Arc::new(other), snapshot.discovery_cache)
         .is_none());

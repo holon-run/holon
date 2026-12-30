@@ -10,7 +10,7 @@ fn test_sqlite_startup() -> (tempfile::TempDir, AppConfig, RuntimeDb) {
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let config = crate::test_env::load_fixture_config(home.path()).unwrap();
     let runtime_db =
         RuntimeDb::open_and_migrate(config.runtime_db_path(), config.runtime_db_lock_path())
             .unwrap();

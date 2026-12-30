@@ -890,7 +890,7 @@ async fn host_shutdown_preserves_public_agent_durable_status() {
 async fn host_shutdown_aborts_active_run_with_daemon_shutdown_reason() {
     let home = tempdir().unwrap();
     write_test_model_config(home.path());
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.user_home_dir = Some(home.path().to_path_buf());
     let agent_id = config.default_agent_id.clone();
     let started = Arc::new(Notify::new());
@@ -1843,7 +1843,7 @@ async fn restarted_agent_first_prompt_waits_for_pending_prior_mutation_reconcili
 
     // Phase 1: create named agent, complete an initial turn, then shut down host.
     let before_restart_turn = {
-        let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+        let mut config = crate::test_env::load_fixture_config(home.path())?;
         config.user_home_dir = Some(home.path().to_path_buf());
         let host =
             RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("before-restart")))?;
@@ -1891,7 +1891,7 @@ async fn restarted_agent_first_prompt_waits_for_pending_prior_mutation_reconcili
     // Phase 2: restart host on the same home, plant a pending prior mutation
     // awaiting reconciliation right before bootstrap runs, and submit the first
     // post-restart prompt.
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = crate::test_env::load_fixture_config(home.path())?;
     config.user_home_dir = Some(home.path().to_path_buf());
     let host =
         RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("after-restart")))?;

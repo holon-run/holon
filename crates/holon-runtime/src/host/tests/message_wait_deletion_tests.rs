@@ -632,7 +632,7 @@ async fn parked_index_peer_message_wait_job_stays_parked_on_restart_and_recovers
     fixture.host.shutdown().await.unwrap();
 
     // Reopen host (first restart) with parked Index job already persisted.
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.user_home_dir = Some(home.path().to_path_buf());
     config.default_agent_id = "default".into();
     let host_restarted =

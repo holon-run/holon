@@ -1,5 +1,4 @@
 use super::*;
-use crate::config::AppConfig;
 
 fn test_state(directory: &std::path::Path, address: &str) -> AppState {
     std::fs::write(
@@ -7,7 +6,7 @@ fn test_state(directory: &std::path::Path, address: &str) -> AppState {
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let mut config = AppConfig::load_with_home(Some(directory.to_path_buf())).unwrap();
+    let mut config = holon_runtime::test_env::load_fixture_config(directory).unwrap();
     config.http_addr = address.into();
     config.control_auth_mode = crate::config::ControlAuthMode::Required;
     config.control_token = Some("test-secret".into());
@@ -205,7 +204,7 @@ fn status_reports_effective_authentication_not_token_presence() {
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let config = AppConfig::load_with_home(Some(directory.path().to_path_buf())).unwrap();
+    let config = holon_runtime::test_env::load_fixture_config(directory.path()).unwrap();
     let runner = ControlMock(Mock { serve: json!({}) });
     for mode in [
         crate::config::ControlAuthMode::Disabled,

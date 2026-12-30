@@ -505,7 +505,7 @@ async fn private_child_spawn_failure_preserves_safe_cause_in_tool_and_task_diagn
 async fn legacy_child_spawn_failure_after_identity_creation_requests_deletion() {
     let home = tempdir().unwrap();
     write_test_model_config(home.path());
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.user_home_dir = Some(home.path().to_path_buf());
     config.workspace_dir = home.path().join("non-git-workspace");
     fs::create_dir_all(&config.workspace_dir).unwrap();

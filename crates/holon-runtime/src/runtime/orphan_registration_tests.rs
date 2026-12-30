@@ -272,7 +272,7 @@ async fn upgraded_orphan_queue_stays_cold_and_cannot_be_opened_or_recreated() ->
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = crate::test_env::load_fixture_config(home.path())?;
     config.user_home_dir = Some(home.path().to_path_buf());
     let path = config.runtime_db_path();
     std::fs::create_dir_all(path.parent().context("runtime DB directory")?)?;
@@ -402,7 +402,7 @@ async fn default_runtime_cannot_claim_orphan_when_no_registered_fallback_exists(
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = crate::test_env::load_fixture_config(home.path())?;
     config.user_home_dir = Some(home.path().to_path_buf());
     let path = config.runtime_db_path();
     std::fs::create_dir_all(path.parent().context("runtime DB directory")?)?;

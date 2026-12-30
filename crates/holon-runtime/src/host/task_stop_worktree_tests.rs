@@ -109,7 +109,7 @@ impl Fixture {
                 home.path().join("config.json"),
                 r#"{"model":{"default":"openai/gpt-5.4"}}"#,
             )?;
-            let mut config = crate::config::AppConfig::load_with_home(Some(home.path().into()))?;
+            let mut config = crate::test_env::load_fixture_config(home.path())?;
             config.user_home_dir = Some(home.path().into());
             let started = Arc::new(tokio::sync::Notify::new());
             let provider: Arc<dyn AgentProvider> = if matches!(target, TargetFixture::LiveRunChild)

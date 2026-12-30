@@ -832,7 +832,7 @@ async fn removal_failure_and_restart_preserve_intent_protect_new_generation_and_
     let wt_path_str = wt_path.to_str().unwrap().to_owned();
 
     let (workspace, old_root_id, old_generation) = {
-        let config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+        let config = crate::test_env::load_fixture_config(home.path())?;
         let host = RuntimeHost::new_with_provider(
             config,
             Arc::new(crate::provider::StubProvider::new("unused")),
@@ -940,7 +940,7 @@ async fn removal_failure_and_restart_preserve_intent_protect_new_generation_and_
     };
 
     // --- Restart: reopen RuntimeHost from the same home / SQLite DB ---
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let config = crate::test_env::load_fixture_config(home.path())?;
     let restarted_host = RuntimeHost::new_with_provider(
         config,
         Arc::new(crate::provider::StubProvider::new("unused")),

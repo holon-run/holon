@@ -18,7 +18,6 @@ use serde_json::json;
 use tempfile::tempdir;
 use tokio::sync::Mutex;
 
-use crate::config::AppConfig;
 use crate::host::RuntimeHost;
 use crate::memory::MemoryReadScope;
 use crate::provider::AgentProvider;
@@ -188,7 +187,7 @@ async fn exec_command_and_batch_spill_slims_db_preserves_cache_recovers_and_clea
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = crate::test_env::load_fixture_config(home.path())?;
     config.user_home_dir = Some(home.path().to_path_buf());
 
     let host = RuntimeHost::new_with_provider(config, provider.clone())?;
@@ -446,7 +445,7 @@ async fn exec_command_boundary_zero_budget_large_stream_and_multibyte_batch() ->
         dir.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let mut config = AppConfig::load_with_home(Some(dir.path().to_path_buf()))?;
+    let mut config = crate::test_env::load_fixture_config(dir.path())?;
     config.user_home_dir = Some(dir.path().to_path_buf());
     let provider = Arc::new(SpillAndTelemetryProvider {
         calls: Mutex::new(0),

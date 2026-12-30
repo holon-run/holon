@@ -25,8 +25,7 @@ async fn newly_bootstrapped_roster_keeps_runtime_admission_open() {
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let mut config =
-        crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     // Keep the benchmark-sized fixture independent of the machine's resources.
     config.user_home_dir = None;
     config.workspace_dir = home.path().join("workspace");

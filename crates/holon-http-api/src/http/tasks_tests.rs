@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    config::AppConfig,
     provider::StubProvider,
     types::{
         AgentState, AuthorityClass, TaskKind, TaskRecord, TaskStatus, TimerRecord,
@@ -41,7 +40,7 @@ async fn active_state_inventory_and_explicit_history_use_separate_identity_fence
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     let host =
         RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused"))).unwrap();
     host.create_named_agent("inventory", None).await.unwrap();
@@ -144,7 +143,7 @@ async fn terminal_work_item_history_detail_is_not_limited_by_the_queue_window() 
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     let host =
         RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused"))).unwrap();
     host.create_named_agent("history", None).await.unwrap();
@@ -214,7 +213,7 @@ async fn work_item_details_preserve_scheduling_and_mixed_list_ranking() {
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     let host =
         RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused"))).unwrap();
     host.create_named_agent("scheduling", None).await.unwrap();
@@ -334,7 +333,7 @@ async fn task_and_timer_list_http_incarnation_binding_preserves_legacy_and_recre
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
     host.create_named_agent("list-agent", None).await.unwrap();
     host.unload_runtime("list-agent").await;
@@ -455,7 +454,7 @@ async fn work_queue_http_incarnation_binding_preserves_legacy_reads_without_runt
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
     host.create_named_agent("queue-agent", None).await.unwrap();
     host.unload_runtime("queue-agent").await;
@@ -574,7 +573,7 @@ async fn task_detail_http_incarnation_binding_fences_status_output_and_tool_exec
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
     host.create_named_agent("detail-agent", None).await.unwrap();
     host.unload_runtime("detail-agent").await;

@@ -1,7 +1,6 @@
 use super::*;
 use crate::runtime::http_test_support as fixture;
 use crate::{
-    config::AppConfig,
     host::AgentStateProjectionSource,
     types::{
         AgentIdentityRecord, AgentKind, AgentListEntry, AgentStatus, AgentVisibility,

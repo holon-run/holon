@@ -163,10 +163,7 @@ async fn control_acp_model_records_requests_without_activating_agent() -> Result
 #[tokio::test]
 async fn control_acp_model_refresh_probes_without_activating_or_mutating_agent_and_shares_cache(
 ) -> Result<()> {
-    use crate::{
-        config::{AppConfig, ControlAuthMode},
-        provider::StubProvider,
-    };
+    use crate::{config::ControlAuthMode, provider::StubProvider};
     use std::os::unix::fs::PermissionsExt;
 
     let home = tempfile::tempdir()?;
@@ -285,7 +282,7 @@ for line in sys.stdin:
         home.path().join("config.json"),
         serde_json::to_string(&config_json)?,
     )?;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path())?;
     config.control_token = Some("secret".into());
     config.control_auth_mode = ControlAuthMode::Required;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
@@ -462,10 +459,7 @@ for line in sys.stdin:
 #[cfg(unix)]
 #[tokio::test]
 async fn workspace_write_acp_agent_list_projects_cached_choices() -> Result<()> {
-    use crate::{
-        config::{AppConfig, ControlAuthMode},
-        provider::StubProvider,
-    };
+    use crate::{config::ControlAuthMode, provider::StubProvider};
     use std::os::unix::fs::PermissionsExt;
 
     let home = tempfile::tempdir()?;
@@ -523,7 +517,7 @@ for line in sys.stdin:
         home.path().join("config.json"),
         serde_json::to_string(&config_json)?,
     )?;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path())?;
     config.control_token = Some("secret".into());
     config.control_auth_mode = ControlAuthMode::Required;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
@@ -914,10 +908,7 @@ async fn detail_degrades_only_on_native_model_summary_error_and_preserves_other_
 #[tokio::test]
 async fn runtime_model_covers_tree_live_overlay_profile_default_no_acp_and_multi_profile_isolation(
 ) -> Result<()> {
-    use crate::{
-        config::{AppConfig, ControlAuthMode},
-        provider::StubProvider,
-    };
+    use crate::{config::ControlAuthMode, provider::StubProvider};
     use std::os::unix::fs::PermissionsExt;
 
     let write_mock_script = |dir: &std::path::Path,
@@ -988,7 +979,7 @@ for line in sys.stdin:
         home.path().join("config.json"),
         serde_json::to_string(&config_json)?,
     )?;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path())?;
     config.control_token = Some("secret".into());
     config.control_auth_mode = ControlAuthMode::Required;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
@@ -1599,10 +1590,7 @@ async fn control_agent_model_set_rejects_unknown_endpoint_route() -> Result<()> 
 #[cfg(unix)]
 #[tokio::test]
 async fn control_acp_thinking_level_preselect_refresh_auto_clear_and_peer_matrix() -> Result<()> {
-    use crate::{
-        config::{AppConfig, ControlAuthMode},
-        provider::StubProvider,
-    };
+    use crate::{config::ControlAuthMode, provider::StubProvider};
     use std::os::unix::fs::PermissionsExt;
 
     let home = tempfile::tempdir()?;
@@ -1655,7 +1643,7 @@ done
         home.path().join("config.json"),
         serde_json::to_string(&config_json)?,
     )?;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path())?;
     config.control_token = Some("secret".into());
     config.control_auth_mode = ControlAuthMode::Required;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;

@@ -67,7 +67,7 @@ use crate::runtime::http_test_support::test_host_with_provider;
 fn empty_test_host() -> (tempfile::TempDir, RuntimeHost) {
     let home = tempdir().unwrap();
     write_test_model_config(home.path());
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.user_home_dir = Some(home.path().to_path_buf());
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
     (home, host)
@@ -106,7 +106,7 @@ use crate::runtime::http_test_support::restart_fixture_host;
 fn canonical_test_host() -> (tempfile::TempDir, RuntimeHost) {
     let home = tempdir().unwrap();
     write_test_model_config(home.path());
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.user_home_dir = Some(home.path().to_path_buf());
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
     host.ensure_default_agent_identity().unwrap();

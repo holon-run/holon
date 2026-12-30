@@ -59,7 +59,7 @@ async fn list_503_traces_member_cause_in_request_span_and_recovers() -> Result<(
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let config = crate::config::AppConfig::load_with_home(Some(home.path().to_owned()))?;
+    let config = holon_runtime::test_env::load_fixture_config(home.path())?;
     let host = RuntimeHost::new_with_provider(
         config,
         Arc::new(crate::provider::StubProvider::new("unused")),
@@ -177,7 +177,7 @@ async fn list_serves_complete_versioned_observations_during_commit_without_stale
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let config = crate::config::AppConfig::load_with_home(Some(home.path().to_owned()))?;
+    let config = holon_runtime::test_env::load_fixture_config(home.path())?;
     let host = RuntimeHost::new_with_provider(
         config,
         Arc::new(crate::provider::StubProvider::new("unused")),

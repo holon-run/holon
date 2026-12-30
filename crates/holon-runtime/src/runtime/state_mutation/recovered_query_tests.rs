@@ -160,7 +160,7 @@ async fn episode_recovery_prepares_secondary_loaded_owner_before_group_publicati
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let mut config = crate::config::AppConfig::load_with_home(Some(home.path().to_owned()))?;
+    let mut config = crate::test_env::load_fixture_config(home.path())?;
     config.user_home_dir = Some(home.path().to_owned());
     let provider = Arc::new(HeldProvider {
         started: tokio::sync::Notify::new(),

@@ -17,7 +17,7 @@ async fn operator_prompt_waits_for_preparation_reader_and_is_admitted_once() -> 
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"},"runtime":{"db_readers":{"ordinary_max_connections":3,"preparation_max_connections":1}}}"#,
     )?;
-    let mut config = crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path())?;
     config.control_token = Some("secret".into());
     config.control_auth_mode = crate::config::ControlAuthMode::Required;
     let host = crate::host::RuntimeHost::new_with_provider(
@@ -94,7 +94,7 @@ async fn operator_prompt_settles_once_after_ordinary_reader_wait() -> Result<()>
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"},"runtime":{"db_readers":{"ordinary_max_connections":1,"preparation_max_connections":1}}}"#,
     )?;
-    let mut config = crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path())?;
     config.user_home_dir = None;
     config.control_token = Some("secret".into());
     config.control_auth_mode = crate::config::ControlAuthMode::Required;

@@ -222,7 +222,7 @@ async fn upgraded_task_domain_reopens_and_prunes_without_retired_tables() -> Res
         dir.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let mut config = AppConfig::load_with_home(Some(dir.path().to_path_buf()))?;
+    let mut config = crate::test_env::load_fixture_config(dir.path())?;
     config.data_dir = dir.path().to_path_buf();
     config.user_home_dir = None;
     config.default_agent_id = scope.agent_id.clone();
