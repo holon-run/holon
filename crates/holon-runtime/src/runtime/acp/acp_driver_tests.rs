@@ -2994,7 +2994,7 @@ async fn live_acp_prompts_project_stable_roster_attention_until_settlement() -> 
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let config = crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let config = crate::test_env::load_fixture_config(home.path())?;
     let host =
         crate::host::RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
     host.ensure_default_agent_identity()?;

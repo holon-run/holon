@@ -68,7 +68,7 @@ fn auth_host_and_apps() -> (
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     config.control_token = Some("op-secret-5602".into());
     config.control_auth_mode = ControlAuthMode::Required;
     let host = crate::host::RuntimeHost::new_with_provider(

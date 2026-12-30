@@ -1,4 +1,4 @@
-use crate::{config::AppConfig, host::RuntimeHost, provider::StubProvider, types::AgentState};
+use crate::{host::RuntimeHost, provider::StubProvider, types::AgentState};
 use anyhow::Result;
 use std::sync::Arc;
 
@@ -8,7 +8,7 @@ async fn fixture() -> Result<(tempfile::TempDir, RuntimeHost)> {
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let config = holon_runtime::test_env::load_fixture_config(home.path())?;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
     host.create_named_agent("web", None).await?;
     let mut state = serde_json::to_value(AgentState::new("web"))?;

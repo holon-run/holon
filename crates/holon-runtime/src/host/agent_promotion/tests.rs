@@ -30,7 +30,7 @@ fn test_host_at(home: &std::path::Path) -> RuntimeHost {
     if !config_path.exists() {
         std::fs::write(&config_path, r#"{"model":{"default":"openai/gpt-5.4"}}"#).unwrap();
     }
-    let config = AppConfig::load_with_home(Some(home.to_path_buf())).unwrap();
+    let config = crate::test_env::load_fixture_config(home).unwrap();
     RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("promoted-ok"))).unwrap()
 }
 

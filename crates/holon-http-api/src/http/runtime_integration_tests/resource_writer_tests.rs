@@ -1,5 +1,5 @@
 use super::*;
-use crate::{config::AppConfig, host::RuntimeHost, provider::StubProvider};
+use crate::{host::RuntimeHost, provider::StubProvider};
 use std::time::Duration;
 
 async fn fixture() -> Result<(
@@ -13,7 +13,7 @@ async fn fixture() -> Result<(
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path())?;
     let user_home = home.path().join("user");
     std::fs::create_dir_all(&user_home)?;
     config.user_home_dir = Some(user_home);

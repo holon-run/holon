@@ -7,7 +7,7 @@ fn host() -> (tempfile::TempDir, RuntimeHost) {
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let mut config = crate::config::AppConfig::load_with_home(Some(home.path().into())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.user_home_dir = Some(home.path().into());
     let host = RuntimeHost::new_with_provider(
         config,

@@ -49,7 +49,7 @@ async fn loaded_context_observes_shared_worktree_registration_and_removal() -> R
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = crate::test_env::load_fixture_config(home.path())?;
     config.user_home_dir = None;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
     let writer = host.default_runtime_bootstrapped_observed(None).await?;
@@ -184,7 +184,7 @@ async fn supervised_child_worktree_cleanup_survives_task_completion_and_reload()
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let config = crate::test_env::load_fixture_config(home.path()).unwrap();
     let provider = Arc::new(WorktreeLifecycleProvider {
         steps: Mutex::new(Default::default()),
     });

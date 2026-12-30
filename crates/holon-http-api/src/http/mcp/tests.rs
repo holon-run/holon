@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     config::{
-        credential_store_path, write_credential_profile_at, AppConfig, ConnectorPackageSource,
+        credential_store_path, write_credential_profile_at, ConnectorPackageSource,
         ControlAuthMode, CredentialKind, CredentialProfileFile,
     },
     host::RuntimeHost,
@@ -342,7 +342,7 @@ async fn openapi_tool_call_http_contract_covers_direct_package_and_non_openapi_b
     )
     .unwrap();
 
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     config.default_agent_id = "default".into();
     config.control_auth_mode = ControlAuthMode::Auto;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();

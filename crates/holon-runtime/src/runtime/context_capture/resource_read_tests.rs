@@ -15,7 +15,7 @@ async fn resource_host() -> Result<(tempfile::TempDir, RuntimeHost, RuntimeHandl
 }
 
 async fn open_resource_host(home: &std::path::Path) -> Result<(RuntimeHost, RuntimeHandle)> {
-    let mut config = crate::config::AppConfig::load_with_home(Some(home.to_path_buf()))?;
+    let mut config = crate::test_env::load_fixture_config(home)?;
     config.user_home_dir = None;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("unused")))?;
     let runtime = host.default_runtime().await?;

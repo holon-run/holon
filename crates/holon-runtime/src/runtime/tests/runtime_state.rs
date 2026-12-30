@@ -109,7 +109,7 @@ async fn recover_quiescent_startup_report_fixture_at(
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let mut config = AppConfig::load_with_home(Some(host_home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(host_home.path()).unwrap();
     config.default_agent_id = agent_id.into();
     config.data_dir = home.join(".holon");
     config.workspace_dir = workspace.to_path_buf();
@@ -1367,7 +1367,7 @@ async fn observe_startup_counter_fixture(
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let mut config = AppConfig::load_with_home(Some(host_home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(host_home.path()).unwrap();
     config.default_agent_id = agent_id;
     config.data_dir = home.path().join(".holon");
     config.workspace_dir = workspace.path().to_path_buf();
@@ -5159,8 +5159,7 @@ async fn model_override_reasoning_effort_does_not_leak_into_deferred_fallback() 
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let mut config =
-        crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.workspace_dir = workspace.path().to_path_buf();
     let primary =
         crate::config::ModelRouteRef::parse_compatible("openai-codex/gpt-5.6-luna").unwrap();
@@ -15190,8 +15189,7 @@ async fn authoritative_completion_resumes_parent_canonically_and_writes_terminal
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let mut config =
-        crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     // Reopen the original canonical database; do not copy or discard its Turn,
     // Start checkpoint, queue provenance or completed child evidence.
     config.data_dir = dir.path().join(".holon");
@@ -26258,8 +26256,7 @@ async fn service_tier_override_survives_reload_but_not_fallback_or_model_switch(
         r#"{"model":{"default":"openai-codex@default/gpt-6-astra"}}"#,
     )
     .unwrap();
-    let mut config =
-        crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     let primary = config.default_model.clone();
     let fallback = crate::config::ModelRouteRef::parse("openai-codex@default/gpt-6-sol").unwrap();
     config.fallback_models = vec![fallback.clone()];

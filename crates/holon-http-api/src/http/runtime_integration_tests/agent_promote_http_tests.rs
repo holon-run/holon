@@ -186,7 +186,7 @@ async fn promote_http_peer_control_plane_matrix_and_validation() {
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let mut auth_config = AppConfig::load_with_home(Some(auth_home.path().to_path_buf())).unwrap();
+    let mut auth_config = holon_runtime::test_env::load_fixture_config(auth_home.path()).unwrap();
     auth_config.control_token = Some("secret-control-token".into());
     auth_config.control_auth_mode = ControlAuthMode::Required;
     let auth_host = crate::host::RuntimeHost::new_with_provider(

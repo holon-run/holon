@@ -439,9 +439,9 @@ fn x_search_auto_enables_with_xai_credential_and_supports_model_override() {
 
 #[test]
 fn app_config_default_agent_from_env() {
-    for (case, agent_env, expected) in [
-        ("unset", None, DEFAULT_LOCAL_AGENT_ID),
-        ("explicit", Some("release-bot"), "release-bot"),
+    for (case, agent_env, expected_id, expected_explicit) in [
+        ("unset", None, DEFAULT_LOCAL_AGENT_ID, false),
+        ("explicit", Some("release-bot"), "release-bot", true),
     ] {
         let dir = tempdir().expect(&format!("case={case}: create config home"));
         let _agent_guard = match agent_env {
@@ -461,8 +461,96 @@ fn app_config_default_agent_from_env() {
         .expect(&format!("case={case}: save config"));
         let config = AppConfig::load_with_home(Some(dir.path().to_path_buf()))
             .expect(&format!("case={case}: load config"));
-        assert_eq!(config.default_agent_id, expected, "case={case}");
+        assert_eq!(config.default_agent_id, expected_id, "case={case}");
+        assert_eq!(
+            config.default_agent_explicitly_configured, expected_explicit,
+            "case={case}"
+        );
     }
+}
+
+fn fixture_config_home() -> tempfile::TempDir {
+    let dir = tempdir().unwrap();
+    save_persisted_config_at(
+        &persisted_config_path(dir.path()),
+        &HolonConfigFile {
+            model: ModelConfigFile {
+                default: Some("openai/gpt-5.4".into()),
+                ..ModelConfigFile::default()
+            },
+            ..HolonConfigFile::default()
+        },
+    )
+    .unwrap();
+    dir
+}
+
+/// A fixture home isolates files only: a hosting runner that exports
+/// `HOLON_AGENT_ID` would otherwise make the fixture default identity explicit,
+/// so `default_runtime()` refuses to start it. The fixture loader restores
+/// the unset-environment identity pair before the first use.
+#[test]
+fn fixture_config_ignores_host_agent_id_and_starts_the_local_default() {
+    let _agent_env = EnvVarGuard::set("HOLON_AGENT_ID", "probe-agent");
+    let dir = fixture_config_home();
+    let hosted = AppConfig::load_with_home(Some(dir.path().to_path_buf())).unwrap();
+    assert_eq!(hosted.default_agent_id, "probe-agent");
+
+    let mut config = crate::test_env::load_fixture_config(dir.path()).unwrap();
+    assert_eq!(config.default_agent_id, DEFAULT_LOCAL_AGENT_ID);
+    assert!(!config.default_agent_explicitly_configured);
+    assert_eq!(config.home_dir, hosted.home_dir);
+    assert_eq!(config.data_dir, hosted.data_dir);
+    config.user_home_dir = None;
+
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let host = crate::host::RuntimeHost::new_with_provider(
+            config,
+            std::sync::Arc::new(crate::provider::StubProvider::new("done")),
+        )
+        .unwrap();
+        let runtime = host.default_runtime().await.unwrap();
+        assert_eq!(runtime.instance_agent_id(), DEFAULT_LOCAL_AGENT_ID);
+        assert!(
+            host.agent_identity_record("probe-agent").unwrap().is_none(),
+            "the fixture must not materialize the host identity"
+        );
+        host.shutdown().await.unwrap();
+    });
+}
+
+/// The fixture loader is opt-in: the real loader still marks an identity
+/// exported by the environment as explicit, and an explicit identity without
+/// an active record is refused instead of being created.
+#[test]
+fn explicit_default_agent_from_host_env_still_refuses_to_start() {
+    let _agent_env = EnvVarGuard::set("HOLON_AGENT_ID", "probe-agent");
+    let dir = fixture_config_home();
+    let mut config = AppConfig::load_with_home(Some(dir.path().to_path_buf())).unwrap();
+    assert_eq!(config.default_agent_id, "probe-agent");
+    assert!(config.default_agent_explicitly_configured);
+    config.user_home_dir = None;
+
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let host = crate::host::RuntimeHost::new_with_provider(
+            config,
+            std::sync::Arc::new(crate::provider::StubProvider::new("done")),
+        )
+        .unwrap();
+        let error = host
+            .default_runtime()
+            .await
+            .err()
+            .expect("the explicit identity is refused");
+        assert!(
+            error
+                .to_string()
+                .contains("configured default agent probe-agent is unavailable"),
+            "{error:#}"
+        );
+        assert!(host.agent_identity_record("probe-agent").unwrap().is_none());
+        host.shutdown().await.unwrap();
+    });
 }
 
 #[test]

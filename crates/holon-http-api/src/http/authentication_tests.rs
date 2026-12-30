@@ -616,7 +616,7 @@ async fn short_idle_policy_checkpoints_in_background_without_request_writes() {
         r#"{"model":{"default":"openai/gpt-5.4"},"auth":{"session":{"idle_ttl_seconds":1}}}"#,
     )
     .unwrap();
-    let config = crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     let host = RuntimeHost::new_with_provider(
         config,
         Arc::new(crate::provider::StubProvider::new("done")),

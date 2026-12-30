@@ -5,10 +5,10 @@ use tempfile::{tempdir, TempDir};
 
 use super::{resident_input_evidence::InputEvidenceScope, RuntimeHandle};
 use crate::{
-    config::AppConfig,
     host::RuntimeHost,
     provider::StubProvider,
     runtime_db::current_query::append_qualified_event_for_fixture,
+    test_env::load_fixture_config,
     types::{AgentState, AuditEvent, TaskRecord},
 };
 use anyhow::Result;
@@ -38,8 +38,7 @@ pub async fn host_backed_test_runtime() -> (TempDir, RuntimeHost, RuntimeHandle)
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let mut config =
-        crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = load_fixture_config(home.path()).unwrap();
     config.user_home_dir = None;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
     let runtime = host.default_runtime().await.unwrap();
@@ -133,7 +132,8 @@ pub async fn qualified_event_history_fixture() -> Result<(tempfile::TempDir, Run
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    // Synthetic identity: selected explicitly after the fixture pair is restored.
+    let mut config = load_fixture_config(home.path())?;
     config.user_home_dir = Some(home.path().to_path_buf());
     config.default_agent_id = "default".into();
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
@@ -166,7 +166,7 @@ pub fn test_host_with_provider(
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = load_fixture_config(home.path()).unwrap();
     config.user_home_dir = Some(home.path().to_path_buf());
     let host = RuntimeHost::new_with_provider(config, provider).unwrap();
     host.ensure_default_agent_identity().unwrap();

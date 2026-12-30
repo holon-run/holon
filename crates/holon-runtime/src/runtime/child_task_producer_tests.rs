@@ -2211,7 +2211,7 @@ async fn child_physical_retirement_hands_exact_durable_monitor_to_real_reload_wi
         _home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"},"runtime":{"state_memory":{"history_per_agent_bytes":67108864,"pending_per_agent_bytes":67108864,"record_limit":131072}}}"#,
     )?;
-    let config = crate::config::AppConfig::load_with_home(Some(_home.path().to_path_buf()))?;
+    let config = crate::test_env::load_fixture_config(_home.path())?;
     let host = crate::host::RuntimeHost::new_with_provider(
         config,
         Arc::new(crate::provider::StubProvider::new("done")),

@@ -139,7 +139,7 @@ async fn bootstrap_provider_is_cleared_before_post_onboarding_runtime_creation()
 
     let home = tempdir().unwrap();
     write_test_model_config(home.path());
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.user_home_dir = Some(home.path().to_path_buf());
     let host = RuntimeHost::new(config).unwrap();
     let bootstrap_runtime = host.default_runtime().await.unwrap();
@@ -191,7 +191,7 @@ async fn startup_recovery_defers_bootstrap_blocked_candidates_until_provider_rea
 
     let home = tempdir().unwrap();
     write_test_model_config(home.path());
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.user_home_dir = Some(home.path().to_path_buf());
 
     // Seed a non-default agent whose active timer makes it a startup
@@ -299,7 +299,7 @@ async fn runtime_creation_waits_for_bootstrap_handoff_during_reload() {
 
     let home = tempdir().unwrap();
     write_test_model_config(home.path());
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.user_home_dir = Some(home.path().to_path_buf());
     let host = RuntimeHost::new(config).unwrap();
     host.default_runtime().await.unwrap();
@@ -625,7 +625,7 @@ async fn debug_prompt_preview_uses_model_apply_patch_surface_even_when_tools_are
         r#"{"model":{"default":"openai-codex/gpt-5.3-codex-spark"}}"#,
     )
     .unwrap();
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let config = crate::test_env::load_fixture_config(home.path()).unwrap();
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
     host.ensure_default_agent_identity().unwrap();
     let agent_id = host.config().default_agent_id.clone();

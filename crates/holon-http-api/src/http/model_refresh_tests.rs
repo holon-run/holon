@@ -41,7 +41,7 @@ fn models_body(models: &[&str]) -> String {
 /// endpoint.
 fn magpie_host(home: &std::path::Path, base_url: &str) -> Result<RuntimeHost> {
     std::fs::write(home.join("config.json"), magpie_config(base_url))?;
-    let mut config = crate::config::AppConfig::load_with_home(Some(home.to_path_buf()))?;
+    let mut config = holon_runtime::test_env::load_fixture_config(home)?;
     config.control_token = Some("secret".into());
     config.control_auth_mode = crate::config::ControlAuthMode::Required;
     RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))
@@ -208,7 +208,7 @@ async fn explicit_refresh_failure_stays_scoped_to_that_provider() -> Result<()> 
     })
     .to_string();
     std::fs::write(home.path().join("config.json"), config)?;
-    let mut app_config = crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut app_config = holon_runtime::test_env::load_fixture_config(home.path())?;
     app_config.control_token = Some("secret".into());
     app_config.control_auth_mode = crate::config::ControlAuthMode::Required;
     let host = RuntimeHost::new_with_provider(app_config, Arc::new(StubProvider::new("done")))?;

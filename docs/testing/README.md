@@ -88,6 +88,14 @@ a startup, delivery, authorization or recovery contract.
 
 ## Existing fixtures and acceptance procedures
 
+Fixture configs that reach the default agent load through
+`holon_runtime::test_env::load_fixture_config` instead of
+`AppConfig::load_with_home`. A temporary home isolates files only: a hosting
+runner that exports `HOLON_AGENT_ID` would otherwise mark the fixture default
+identity as explicit, and `default_runtime()` refuses to start it. Tests that
+verify environment parsing or the explicit-identity refusal keep the real
+loader and control the environment themselves.
+
 - [Explicit task-ready fixtures](task-fixtures.md)
 - [Isolated task-result recovery](task-result-recovery-acceptance.md)
 - [Isolated fallback storms](fallback-storm-acceptance.md)

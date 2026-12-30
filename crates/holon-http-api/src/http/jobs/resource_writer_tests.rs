@@ -1,5 +1,5 @@
 use super::*;
-use crate::{config::AppConfig, provider::StubProvider};
+use crate::provider::StubProvider;
 use anyhow::Context;
 use axum::body::{to_bytes, Body};
 use axum::http::Request;
@@ -39,7 +39,7 @@ fn fixture_with_source(url: &str, enabled: bool) -> Result<(tempfile::TempDir, A
             }}
         }))?,
     )?;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path())?;
     config.user_home_dir = Some(home.path().join("user"));
     std::fs::create_dir_all(config.user_home_dir.as_ref().unwrap())?;
     config.control_token = Some("writer-fixture-token".into());

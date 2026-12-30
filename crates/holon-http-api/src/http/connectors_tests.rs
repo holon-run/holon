@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    config::{load_persisted_config_at, AppConfig, ControlAuthMode},
+    config::{load_persisted_config_at, ControlAuthMode},
     host::RuntimeHost,
     provider::StubProvider,
 };
@@ -26,7 +26,7 @@ fn connector_test_state(
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     config.control_token = token.map(str::to_owned);
     config.control_auth_mode = ControlAuthMode::Auto;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();

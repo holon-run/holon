@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    config::AppConfig,
     host::RuntimeHost,
     provider::StubProvider,
     types::{
@@ -27,7 +26,7 @@ async fn test_host() -> (tempfile::TempDir, RuntimeHost) {
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
     host.create_named_agent("web", None).await.unwrap();
     (home, host)
@@ -781,7 +780,7 @@ fn detail_coverage_serializes_all_public_states() {
 #[tokio::test]
 async fn oidc_conversation_scopes_match_roster_across_users_and_rotation() {
     let (home, _) = test_host().await;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
     config.auth.mode = crate::authentication::AuthenticationMode::Oidc;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
     seed_conversation(&host);

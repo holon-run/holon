@@ -253,7 +253,7 @@ fn supervised_invocation_two_real_results_share_one_consumer() -> anyhow::Result
 async fn assert_real_batched_invocation(result_count: usize) {
     let home = tempdir().unwrap();
     write_test_model_config(home.path());
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.user_home_dir = Some(home.path().to_path_buf());
     config.default_agent_id = "default".into();
     let provider = Arc::new(BatchedResultProvider {

@@ -53,7 +53,7 @@ fn host_config(home: &Path) -> AppConfig {
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    AppConfig::load_with_home(Some(home.to_path_buf())).unwrap()
+    crate::test_env::load_fixture_config(home).unwrap()
 }
 
 fn new_host(config: AppConfig) -> RuntimeHost {

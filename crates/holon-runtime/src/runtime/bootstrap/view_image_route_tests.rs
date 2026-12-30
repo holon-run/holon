@@ -223,7 +223,7 @@ async fn vision_runtime_for_url(base_url: &str) -> (TempDir, RuntimeHost, Runtim
     .unwrap();
     let mut config = {
         let _guard = crate::test_env::lock_env();
-        AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap()
+        crate::test_env::load_fixture_config(home.path()).unwrap()
     };
     config.default_model = ModelRouteRef::parse_compatible("ollama/vision-a").unwrap();
     config.vision_model = Some(config.default_model.clone());

@@ -1637,7 +1637,7 @@ async fn startup_recovery_recovers_prior_process_claims_and_settles_completed_so
     // Current-schema raw inserts cannot acquire the fixed historical seed.
     let home = tempdir().unwrap();
     write_test_model_config(home.path());
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.user_home_dir = Some(home.path().to_path_buf());
     std::fs::create_dir_all(config.runtime_db_path().parent().unwrap()).unwrap();
     let mut connection = rusqlite::Connection::open(config.runtime_db_path()).unwrap();

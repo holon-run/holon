@@ -7,7 +7,7 @@ pub(super) fn metadata_test_host() -> (tempfile::TempDir, RuntimeHost) {
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let config = crate::config::AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let config = crate::test_env::load_fixture_config(home.path()).unwrap();
     let host = RuntimeHost::new_with_provider(
         config,
         Arc::new(crate::provider::StubProvider::new("unused")),

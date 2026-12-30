@@ -192,7 +192,6 @@ fn assert_brief_preview_bounded(latest_brief: Option<&AgentLatestBrief>) {
 mod roster_http_tests {
     use super::super::*;
     use crate::{
-        config::AppConfig,
         host::RuntimeHost,
         provider::StubProvider,
         types::{
@@ -213,7 +212,7 @@ mod roster_http_tests {
             r#"{"model":{"default":"openai/gpt-5.4"}}"#,
         )
         .unwrap();
-        let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+        let config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
         let host =
             RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
         host.ensure_default_agent_identity().unwrap();
@@ -246,7 +245,7 @@ mod roster_http_tests {
     #[tokio::test]
     async fn oidc_login_scope_matches_read_states_and_isolates_snapshot_cache() {
         let (home, _) = roster_test_host().await;
-        let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+        let mut config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
         config.auth.mode = crate::authentication::AuthenticationMode::Oidc;
         let host =
             RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
@@ -343,7 +342,7 @@ mod roster_http_tests {
         seeded_host.shutdown().await.unwrap();
         drop(seeded_host);
         // Agent creation loads the runtime; reopen its durable identity cold.
-        let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+        let config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
         let host =
             RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
         assert!(!host.has_runtime_entry_for_fixture("web").await);
@@ -618,7 +617,6 @@ mod roster_http_tests {
 mod projection_http_tests {
     use super::super::*;
     use crate::{
-        config::AppConfig,
         host::RuntimeHost,
         provider::StubProvider,
         types::{
@@ -640,7 +638,7 @@ mod projection_http_tests {
             r#"{"model":{"default":"openai/gpt-5.4"}}"#,
         )
         .unwrap();
-        let config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+        let config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
         let host =
             RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
         host.create_named_agent("web", None).await.unwrap();

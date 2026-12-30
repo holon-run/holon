@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::{load_persisted_config_at, AppConfig, ControlAuthMode};
+use crate::config::{load_persisted_config_at, ControlAuthMode};
 use crate::host::RuntimeHost;
 use crate::http::router;
 use crate::provider::StubProvider;
@@ -176,7 +176,7 @@ pub(super) fn test_state(home: &std::path::Path) -> AppState {
     if !config_path.exists() {
         fs::write(&config_path, r#"{"model":{"default":"openai/gpt-5.4"}}"#).unwrap();
     }
-    let mut config = AppConfig::load_with_home(Some(home.to_path_buf())).unwrap();
+    let mut config = holon_runtime::test_env::load_fixture_config(home).unwrap();
     config.control_token = None;
     config.control_auth_mode = ControlAuthMode::Auto;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();

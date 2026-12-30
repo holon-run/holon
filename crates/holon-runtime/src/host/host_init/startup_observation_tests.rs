@@ -45,7 +45,7 @@ fn test_config(home: &tempfile::TempDir) -> Result<AppConfig> {
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = crate::test_env::load_fixture_config(home.path())?;
     config.workspace_dir = home.path().join("workspace");
     fs::create_dir_all(&config.workspace_dir)?;
     Ok(config)
@@ -762,7 +762,7 @@ async fn prepared_storage_handoff_reuses_runtime_db_across_fresh_current_and_upg
         home.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"},"runtime":{"db_readers":{"ordinary_max_connections":12,"preparation_max_connections":3}}}"#,
     )?;
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+    let mut config = crate::test_env::load_fixture_config(home.path())?;
     config.workspace_dir = home.path().join("workspace");
     fs::create_dir_all(&config.workspace_dir)?;
     let expected_readers = RuntimeDbReaderConfig::new(12, 3)?;
@@ -930,7 +930,7 @@ async fn prepared_storage_handoff_reuses_runtime_db_across_fresh_current_and_upg
             compat_home.path().join("config.json"),
             r#"{"model":{"default":"openai/gpt-5.4"},"runtime":{"db_readers":{"ordinary_max_connections":12,"preparation_max_connections":3}}}"#,
         )?;
-        let mut config = AppConfig::load_with_home(Some(compat_home.path().to_path_buf()))?;
+        let mut config = crate::test_env::load_fixture_config(compat_home.path())?;
         config.workspace_dir = compat_home.path().join("workspace");
         fs::create_dir_all(&config.workspace_dir)?;
         {
@@ -978,7 +978,7 @@ async fn prepared_storage_handoff_reuses_runtime_db_across_fresh_current_and_upg
             upgrade_home.path().join("config.json"),
             r#"{"model":{"default":"openai/gpt-5.4"},"runtime":{"db_readers":{"ordinary_max_connections":12,"preparation_max_connections":3}}}"#,
         )?;
-        let mut config = AppConfig::load_with_home(Some(upgrade_home.path().to_path_buf()))?;
+        let mut config = crate::test_env::load_fixture_config(upgrade_home.path())?;
         config.workspace_dir = upgrade_home.path().join("workspace");
         fs::create_dir_all(&config.workspace_dir)?;
         let expected_migrations = {

@@ -704,7 +704,7 @@ async fn provider_recovery_scoped_absence_and_4976_constructor_eager_isolation_h
         host_dir.path().join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let mut cfg = AppConfig::load_with_home(Some(host_dir.path().to_path_buf()))?;
+    let mut cfg = crate::test_env::load_fixture_config(host_dir.path())?;
     cfg.user_home_dir = Some(host_dir.path().to_path_buf());
     let host = RuntimeHost::new_with_provider(cfg, Arc::new(StubProvider::new("ok")))?;
     let default_id = host.config().default_agent_id.clone();

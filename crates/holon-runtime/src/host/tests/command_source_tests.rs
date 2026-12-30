@@ -87,7 +87,7 @@ async fn command_host_source_after_failure(reader_pressure: bool) -> Result<()> 
     for recent_messages in [0, 1] {
         let home = tempdir()?;
         write_test_model_config(home.path());
-        let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf()))?;
+        let mut config = crate::test_env::load_fixture_config(home.path())?;
         config.user_home_dir = Some(home.path().to_path_buf());
         config.default_agent_id = "default".into();
         config.context_window_messages = recent_messages;

@@ -1018,7 +1018,7 @@ async fn recover_stopped_target(home: &std::path::Path, provider: Arc<dyn AgentP
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let mut config = AppConfig::load_with_home(Some(host_home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(host_home.path()).unwrap();
     config.default_agent_id = "batch-target".into();
     config.data_dir = home.join("batch-target-state/.holon");
     config.workspace_dir = home.join("batch-workspace");
@@ -1461,7 +1461,7 @@ async fn fixture() -> (
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )
     .unwrap();
-    let mut config = AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap();
+    let mut config = crate::test_env::load_fixture_config(home.path()).unwrap();
     config.user_home_dir = None;
     let provider = Arc::new(BatchProvider::default());
     let host = RuntimeHost::new_with_provider(config, provider.clone()).unwrap();

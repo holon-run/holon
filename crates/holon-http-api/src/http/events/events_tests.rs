@@ -2,7 +2,6 @@
 //! (#5808): a page or stream that would contain an event that cannot be
 //! safely interpreted fails for that Agent only, without a global
 //! Disconnected state and without skipping the gap.
-use crate::config::AppConfig;
 use crate::host::RuntimeHost;
 use crate::provider::StubProvider;
 use crate::types::AuditEvent;
@@ -20,7 +19,7 @@ fn create_test_host(home: &std::path::Path) -> Result<RuntimeHost> {
         home.join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
-    let mut config = AppConfig::load_with_home(Some(home.to_path_buf()))?;
+    let mut config = holon_runtime::test_env::load_fixture_config(home)?;
     config.control_token = Some("secret".into());
     RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))
 }

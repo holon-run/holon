@@ -6271,7 +6271,7 @@ async fn concurrent_view_image_selection_discovers_ollama_vision_once_from_cold_
     .unwrap();
     let mut config = {
         let _env_lock = crate::test_env::lock_env();
-        AppConfig::load_with_home(Some(home.path().to_path_buf())).unwrap()
+        crate::test_env::load_fixture_config(home.path()).unwrap()
     };
     config
         .providers
