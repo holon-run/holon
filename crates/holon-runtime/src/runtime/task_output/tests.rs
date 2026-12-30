@@ -362,8 +362,6 @@ async fn standalone_message_ack_and_prune_keep_task_revision_unchanged_and_rejec
         format!("{cross_cut_err:#}").contains("RunOnce Input record changed or was pruned"),
         "unexpected cross-view error: {cross_cut_err:#}"
     );
-    drop(consistent_poll);
-
     let resurrect_err = runtime
         .capture_run_once_statuses(&session)
         .expect_err("surviving canonical message alongside prune tombstone must fail closed");
@@ -375,16 +373,43 @@ async fn standalone_message_ack_and_prune_keep_task_revision_unchanged_and_rejec
 
     runtime.runtime_db().transaction(|tx| {
         tx.execute(
-            "DELETE FROM messages WHERE message_id = ?1",
+            "DELETE FROM input_evidence_prune_tombstones
+             WHERE agent_id = 'default' AND identity_incarnation = 1
+               AND family = 'message' AND record_id = ?1",
             [&committed_msg.id],
+        )?;
+        crate::runtime_db::input_evidence_snapshot::prune_input_evidence_for_test_tx(
+            tx,
+            &consistent_poll.tasks.scope,
+            &[
+                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
+                    &committed_msg.id,
+                ),
+            ],
         )?;
         Ok(())
     })?;
+    let stitch_err = runtime
+        .runtime_db()
+        .read_for_preparation(|tx| {
+            crate::runtime_db::task_snapshot::validate_run_once_input_cut_tx(
+                tx,
+                &consistent_poll.tasks.scope,
+                &consistent_poll.inputs,
+            )
+        })
+        .expect_err("pruned born message on another connection must not stitch with earlier cut");
+    assert!(
+        format!("{stitch_err:#}").contains("RunOnce Input record changed or was pruned"),
+        "unexpected cross-view error after full prune: {stitch_err:#}"
+    );
     let pruned_poll = runtime.capture_run_once_statuses(&session)?;
     assert_eq!(pruned_poll.messages().count(), 0);
     assert_eq!(
         pruned_poll.task_output_status(&queued.id)?,
         TaskStatus::Queued
     );
+    drop(consistent_poll);
     Ok(())
 }

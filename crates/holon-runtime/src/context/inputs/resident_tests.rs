@@ -1218,7 +1218,6 @@ fn resident_warning_fixture(
         identity: None,
         episode_candidate_limit: crate::context::ContextConfig::default().recent_episode_candidates,
         episodes: Vec::new(),
-        input_evidence: None,
         work: None,
         tasks: None,
         scheduling: None,

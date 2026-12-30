@@ -3,8 +3,8 @@
 use super::*;
 use crate::{
     runtime::{
-        resident_input_evidence::{InputEvidenceScope, ResidentInputEvidence},
-        resident_state::ResidentEpisodes,
+        resident_input_evidence::InputEvidenceScope,
+        resident_state::{ResidentEpisodes, SchedulerObserverFacts},
         RuntimeMutationFacts,
     },
     runtime_db::{
@@ -23,7 +23,7 @@ use crate::{
 /// mutations. Those require their own compound owner installation protocol.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ExternalInputEvidenceEffects {
-    pub(crate) input_delta: crate::runtime::resident_input_evidence::CommittedInputEvidenceDelta,
+    pub(crate) input_delta: crate::runtime::resident_input_evidence::CommittedInputRegistration,
     pub(crate) work_delta: Option<crate::runtime::resident_work::CommittedWorkDelta>,
     pub(crate) task_delta: Option<crate::runtime::resident_task::CommittedTaskDelta>,
     pub(crate) briefs: Vec<BriefRecord>,
@@ -53,7 +53,7 @@ struct PreparedExternalInput {
     identity: IdentityMutationFacts,
     runtime: Option<RuntimeMutationFacts>,
     episodes: Option<Arc<ResidentEpisodes>>,
-    inputs: Option<Arc<ResidentInputEvidence>>,
+    scheduler_observer: Option<Arc<SchedulerObserverFacts>>,
     work: Option<Arc<crate::runtime::resident_work::ResidentWorkDomain>>,
     tasks: Option<Arc<crate::runtime::resident_task::ResidentTaskDomain>>,
     scheduling: Option<Arc<crate::runtime::resident_scheduling::ResidentSchedulingDomain>>,
@@ -90,7 +90,8 @@ impl RuntimeHost {
                 "external input writer requires its current active identity"
             );
             let episodes = reservation.prepared_episodes_for_state_only_commit()?;
-            let inputs = reservation.prepared_inputs_for_state_only_commit()?;
+            let scheduler_observer =
+                reservation.prepared_scheduler_observer_for_state_only_commit()?;
             let work = reservation.prepared_work_for_state_only_commit()?;
             let tasks = reservation.prepared_tasks_for_state_only_commit()?;
             anyhow::ensure!(
@@ -102,10 +103,10 @@ impl RuntimeHost {
                 "prepared external Work has a different namespace"
             );
             anyhow::ensure!(
-                inputs
+                scheduler_observer
                     .as_ref()
-                    .is_none_or(|inputs| inputs.belongs_to(scope)),
-                "prepared external input domain has a different namespace"
+                    .is_none_or(|observer| observer.belongs_to(scope)),
+                "prepared external scheduler observer has a different namespace"
             );
             let loaded = self.bridge().runtime_for_mutation(reservation).await?;
             let runtime = if let Some(state) = identity.state.as_ref() {
@@ -116,7 +117,7 @@ impl RuntimeHost {
                                 reservation,
                                 state.clone(),
                                 episodes.clone(),
-                                inputs.clone(),
+                                scheduler_observer.clone(),
                             )
                             .await?
                     }
@@ -124,7 +125,7 @@ impl RuntimeHost {
                         reservation.owner_epoch(),
                         state.clone(),
                         episodes.clone(),
-                        inputs.clone(),
+                        scheduler_observer.clone(),
                     ),
                 })
             } else {
@@ -138,7 +139,7 @@ impl RuntimeHost {
                 identity,
                 runtime,
                 episodes,
-                inputs,
+                scheduler_observer,
                 work,
                 tasks,
                 scheduling: reservation.prepared_scheduling_for_state_only_commit()?,
@@ -323,7 +324,7 @@ impl RuntimeHost {
             }
         }
         let mut known = Vec::with_capacity(reservations.len());
-        for (prepared, effects) in prepared.into_iter().zip(per_scope) {
+        for ((prepared, effects), scope) in prepared.into_iter().zip(per_scope).zip(&scopes) {
             let effects: PostCommitEffects = effects.into();
             let Some(runtime) = prepared.runtime else {
                 // An unmaterialized cold identity has no resident domain to
@@ -336,12 +337,15 @@ impl RuntimeHost {
                 known.push(KnownCommit::Metadata(Arc::new(prepared.identity)));
                 continue;
             };
-            let mut inputs = if let Some(inputs) = prepared.inputs {
-                match inputs.with_committed(
+            let mut scheduler_observer = if let Some(observer) = prepared.scheduler_observer {
+                match SchedulerObserverFacts::with_committed_arc(
+                    &observer,
+                    scope,
+                    &effects.briefs,
+                    effects.execution_protocol.as_ref(),
                     &effects.input_evidence_delta,
-                    inputs.mandatory_roots().clone(),
                 ) {
-                    Ok(inputs) => inputs.map(Arc::new),
+                    Ok(observer) => observer,
                     Err(error) => {
                         preparation_error = Some(error);
                         None
@@ -386,7 +390,7 @@ impl RuntimeHost {
             // A failed projection preparation stays explicitly unprepared;
             // it cannot erase our knowledge that SQL returned an exact ACK.
             let runtime = match runtime.clone().with_external_input_commit(
-                inputs.clone(),
+                scheduler_observer.clone(),
                 work.clone(),
                 tasks.clone(),
                 scheduling.clone(),
@@ -395,7 +399,7 @@ impl RuntimeHost {
                 Ok(runtime) => runtime,
                 Err(error) => {
                     preparation_error = Some(error);
-                    inputs = None;
+                    scheduler_observer = None;
                     work = None;
                     runtime.with_external_input_commit(
                         None,
@@ -414,7 +418,7 @@ impl RuntimeHost {
                 scheduling,
                 state: runtime.state.clone(),
                 episodes: prepared.episodes,
-                input_evidence: inputs,
+                scheduler_observer,
                 runtime: Some(runtime),
             });
         }

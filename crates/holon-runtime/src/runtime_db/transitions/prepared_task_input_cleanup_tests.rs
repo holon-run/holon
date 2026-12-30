@@ -201,16 +201,16 @@ fn deleting_original_task_result_commits_message_queue_wait_and_three_domains_on
     assert!(value
         .effects
         .input_evidence_delta
-        .records
+        .revisions
         .iter()
-        .any(|record| record.locator.key == Key::new(Family::Message, &message.id)));
+        .any(|(key, _)| *key == Key::new(Family::Message, &message.id)));
     assert_eq!(
-        value
-            .effects
-            .input_evidence_delta
-            .message_turn_keys
-            .get(&message.id),
-        Some(&None)
+        f.db.connection()?.query_row(
+            "SELECT COUNT(*) FROM conversation_input_assignments WHERE message_id=?1",
+            [&message.id],
+            |row| row.get::<_, i64>(0),
+        )?,
+        0
     );
     assert!(value
         .effects

@@ -17,7 +17,7 @@ fn source_loan_capture(
     };
 
     db.transaction(|tx| {
-        let identity = AgentIdentityRecord::new(
+        let mut identity = AgentIdentityRecord::new(
             &scope.agent_id,
             AgentKind::Named,
             AgentVisibility::Public,
@@ -26,6 +26,7 @@ fn source_loan_capture(
             None,
             None,
         );
+        identity.incarnation = scope.identity_incarnation;
         upsert_agent_identity_tx(tx, &identity)?;
         upsert_agent_state_tx(tx, &AgentState::new(&scope.agent_id))?;
         let mut facts = Vec::new();
@@ -47,7 +48,14 @@ fn source_loan_capture(
                 });
             }
         }
-        let delta = register_committed_input_evidence_tx(tx, scope, &facts)?;
+        let registration = register_committed_input_evidence_tx(tx, scope, &facts)?;
+        let records =
+            crate::runtime_db::input_evidence_snapshot::qualified_records_for_test_registration_tx(
+                tx,
+                scope,
+                &facts,
+                &registration,
+            )?;
         Ok(Arc::new(CapturedInputEvidence {
             query: None,
             selected_completion_brief_ids: Default::default(),
@@ -57,10 +65,10 @@ fn source_loan_capture(
             scope: scope.clone(),
             budget: Some(ledger.clone()),
             windows: Vec::new(),
-            records: delta.records,
+            records,
             unavailable: Default::default(),
-            turn_transcript_keys: delta.turn_transcript_keys,
-            message_turn_keys: Arc::new(delta.message_turn_keys),
+            turn_transcript_keys: Default::default(),
+            message_turn_keys: Default::default(),
         }))
     })
 }

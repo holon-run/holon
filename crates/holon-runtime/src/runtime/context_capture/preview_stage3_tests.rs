@@ -132,9 +132,9 @@ async fn loaded_and_cold_preview_succeed_without_resident_input_evidence_across_
     let _run_loop = runtime.pause_run_loop_for_monitor_test().await;
     let _refresh = runtime.hold_resource_refresh_for_test().await?;
 
-    // Explicitly strip `AgentSnapshot.input_evidence` to `None` so both the
+    // Explicitly strip `AgentSnapshot.scheduler_observer` to `None` so both the
     // `Reserved` fallback path and the `Ready` fast path prove zero reliance
-    // on closed-world `ResidentInputEvidence`.
+    // on closed-world resident input/observer state.
     {
         let mut owner = runtime.inner.mutation_owner.reserve().await?;
         let old = owner
@@ -150,7 +150,7 @@ async fn loaded_and_cold_preview_succeed_without_resident_input_evidence_across_
             old.scheduling.clone(),
         )?;
         let stripped = owner.publish(old.state.clone())?;
-        assert!(stripped.input_evidence.is_none());
+        assert!(stripped.scheduler_observer.is_none());
     }
 
     let db = host.runtime_db();
@@ -158,7 +158,7 @@ async fn loaded_and_cold_preview_succeed_without_resident_input_evidence_across_
     let misses_before_cold = db.evidence_cache().stats().misses;
 
     // 1. First loaded Preview exercises `Reserved` scheduler-facts preparation
-    //    on a cold `VersionedEvidenceCache` and MUST NOT populate `input_evidence`.
+    //    on a cold `VersionedEvidenceCache` and MUST NOT populate `scheduler_observer`.
     let loaded_cold = runtime
         .preview_prompt(
             "STAGE3_PARITY_QUERY".into(),
@@ -171,9 +171,9 @@ async fn loaded_and_cold_preview_succeed_without_resident_input_evidence_across_
             .mutation_owner
             .capture()?
             .unwrap()
-            .input_evidence
+            .scheduler_observer
             .is_none(),
-        "Preview must never populate AgentSnapshot.input_evidence"
+        "Preview must never populate AgentSnapshot.scheduler_observer"
     );
     let after_cold_stats = db.evidence_cache().stats();
     assert!(

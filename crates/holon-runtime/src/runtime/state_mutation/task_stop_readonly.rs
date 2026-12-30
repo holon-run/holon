@@ -101,7 +101,7 @@ impl RuntimeHandle {
                                     reservation,
                                     root.state.clone(),
                                     root.episodes.clone(),
-                                    root.input_evidence.clone(),
+                                    root.scheduler_observer.clone(),
                                 )
                                 .await?,
                         ))
@@ -114,7 +114,7 @@ impl RuntimeHandle {
                 KnownCommit::State {
                     state: root.state.clone(),
                     episodes: root.episodes.clone(),
-                    input_evidence: root.input_evidence.clone(),
+                    scheduler_observer: root.scheduler_observer.clone(),
                     work: root.work.clone(),
                     tasks: root.tasks.clone(),
                     scheduling: root.scheduling.clone(),

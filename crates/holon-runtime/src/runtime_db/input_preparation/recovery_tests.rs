@@ -76,7 +76,16 @@ fn original_input_recovery_does_not_promote_historical_work_sources() -> Result<
                     "receipt/display Work body must survive"
                 );
                 assert_eq!(work.nonopen.keys.len(), if receipt_only { 0 } else { 128 });
-                let inputs = prepared.inputs.capture()?;
+                assert!(prepared.scheduler_observer.belongs_to(&scope()));
+                let crate::runtime_db::input_evidence_snapshot::InputEvidenceBootstrapSnapshot::Current(
+                    snap,
+                ) = crate::runtime_db::input_evidence_snapshot::prepare_original_input_recovery_snapshot_tx(
+                    tx, &scope(), &inputs,
+                )?
+                else {
+                    anyhow::bail!("recovery scope retired");
+                };
+                let inputs = snap.resident.capture()?;
                 assert!(inputs
                     .lookup(&InputEvidenceKey::new(Family::Message, RECOVERY_ID))
                     .is_err());
@@ -137,7 +146,16 @@ fn original_input_recovery_keeps_requested_provider_sources_strict() -> Result<(
                     &tasks,
                 )
             }?;
-            let captured = prepared.inputs.capture()?;
+            assert!(prepared.scheduler_observer.belongs_to(&scope()));
+            let crate::runtime_db::input_evidence_snapshot::InputEvidenceBootstrapSnapshot::Current(
+                snap,
+            ) = crate::runtime_db::input_evidence_snapshot::prepare_original_input_recovery_snapshot_tx(
+                tx, &scope(), &inputs,
+            )?
+            else {
+                anyhow::bail!("recovery scope retired");
+            };
+            let captured = snap.resident.capture()?;
             let recovery = captured
                 .lookup(&InputEvidenceKey::new(Family::Message, RECOVERY_ID))?
                 .context("explicitly requested recovery Message")?;

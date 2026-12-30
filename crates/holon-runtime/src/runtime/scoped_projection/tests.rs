@@ -46,7 +46,7 @@ async fn clear_current_for_scoped_host_read(runtime: &RuntimeHandle) {
         .committed_prepared_domains(
             root.state.clone(),
             root.episodes.clone(),
-            root.input_evidence.clone(),
+            root.scheduler_observer.clone(),
             root.work.clone(),
             root.tasks.clone(),
             root.scheduling.clone(),
@@ -614,7 +614,7 @@ async fn scoped_loaded_captures_leave_unprepared_current_unpublished() {
         .committed_prepared_domains(
             root.state.clone(),
             root.episodes.clone(),
-            root.input_evidence.clone(),
+            root.scheduler_observer.clone(),
             root.work.clone(),
             root.tasks.clone(),
             root.scheduling.clone(),

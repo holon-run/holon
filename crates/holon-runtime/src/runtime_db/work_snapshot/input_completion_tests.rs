@@ -18,7 +18,7 @@ fn input_request(heads: &[&str]) -> InputEvidenceLoadRequest {
 fn input_resident(
     tx: &Transaction<'_>,
     request: &InputEvidenceLoadRequest,
-) -> Result<crate::runtime::resident_input_evidence::ResidentInputEvidence> {
+) -> Result<crate::runtime::resident_input_evidence::ValidatedInputEvidenceCut> {
     match prepare_input_evidence_snapshot_tx(tx, &scope(), request)? {
         InputEvidenceBootstrapSnapshot::Current(snapshot) => Ok(snapshot.resident),
         _ => anyhow::bail!("fixture unexpectedly retired"),

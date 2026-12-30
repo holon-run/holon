@@ -488,13 +488,22 @@ async fn receiptless_mutations_recover_lost_ack_and_uncommitted_indeterminate_at
             .mutation_owner
             .capture()?
             .context("snapshot after transcript rollback")?;
-        let captured = snap
-            .input_evidence
-            .as_ref()
-            .context("resident input_evidence")?
-            .capture()?;
-        assert!(captured
-            .lookup_borrowed(InputEvidenceFamily::Transcript, &acp_entry.id)
+        assert!(snap.scheduler_observer.is_some());
+        let mutation = runtime.begin_mutation().await?;
+        assert!(mutation
+            .capture_scoped_input_roots_read(
+                "test.acp_transcript_rollback",
+                std::collections::BTreeSet::from([
+                    crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                        InputEvidenceFamily::Transcript,
+                        &acp_entry.id,
+                    ),
+                ]),
+                Default::default(),
+                false,
+                None,
+                None,
+            )
             .is_err());
     }
 
@@ -525,16 +534,26 @@ async fn receiptless_mutations_recover_lost_ack_and_uncommitted_indeterminate_at
             .mutation_owner
             .capture()?
             .context("snapshot after transcript commit recovery")?;
-        let captured = snap
-            .input_evidence
-            .as_ref()
-            .context("resident input_evidence")?
-            .capture()?;
+        assert!(snap.scheduler_observer.is_some());
+        let mutation = runtime.begin_mutation().await?;
+        let captured = mutation.capture_scoped_input_roots_read(
+            "test.acp_transcript_commit",
+            std::collections::BTreeSet::from([
+                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                    InputEvidenceFamily::Transcript,
+                    &acp_entry.id,
+                ),
+            ]),
+            Default::default(),
+            false,
+            None,
+            None,
+        )?;
         let qualified = captured
             .lookup_borrowed(InputEvidenceFamily::Transcript, &acp_entry.id)?
-            .context("recovered transcript must be installed in resident InputEvidence")?;
+            .context("recovered transcript must be qualified in SQLite")?;
         let ResidentPreparedEvidence::Transcript(installed) = &qualified.record else {
-            panic!("expected resident Transcript record");
+            panic!("expected qualified Transcript record");
         };
         assert_eq!(
             installed.data["blocks"],
@@ -572,16 +591,26 @@ async fn receiptless_mutations_recover_lost_ack_and_uncommitted_indeterminate_at
             .mutation_owner
             .capture()?
             .context("snapshot after rolled-back ACP transcript update")?;
-        let captured = snap
-            .input_evidence
-            .as_ref()
-            .context("resident input_evidence")?
-            .capture()?;
+        assert!(snap.scheduler_observer.is_some());
+        let mutation = runtime.begin_mutation().await?;
+        let captured = mutation.capture_scoped_input_roots_read(
+            "test.acp_transcript_update_rollback",
+            std::collections::BTreeSet::from([
+                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                    InputEvidenceFamily::Transcript,
+                    &acp_entry.id,
+                ),
+            ]),
+            Default::default(),
+            false,
+            None,
+            None,
+        )?;
         let qualified = captured
             .lookup_borrowed(InputEvidenceFamily::Transcript, &acp_entry.id)?
-            .context("existing transcript must remain resident")?;
+            .context("existing transcript must remain qualified")?;
         let ResidentPreparedEvidence::Transcript(installed) = &qualified.record else {
-            panic!("expected resident Transcript record");
+            panic!("expected qualified Transcript record");
         };
         assert_eq!(
             installed.data["blocks"],
@@ -614,16 +643,26 @@ async fn receiptless_mutations_recover_lost_ack_and_uncommitted_indeterminate_at
             .mutation_owner
             .capture()?
             .context("snapshot after committed ACP transcript update")?;
-        let captured = snap
-            .input_evidence
-            .as_ref()
-            .context("resident input_evidence")?
-            .capture()?;
+        assert!(snap.scheduler_observer.is_some());
+        let mutation = runtime.begin_mutation().await?;
+        let captured = mutation.capture_scoped_input_roots_read(
+            "test.acp_transcript_update_commit",
+            std::collections::BTreeSet::from([
+                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                    InputEvidenceFamily::Transcript,
+                    &acp_entry.id,
+                ),
+            ]),
+            Default::default(),
+            false,
+            None,
+            None,
+        )?;
         let qualified = captured
             .lookup_borrowed(InputEvidenceFamily::Transcript, &acp_entry.id)?
-            .context("updated transcript must be resident")?;
+            .context("updated transcript must be qualified")?;
         let ResidentPreparedEvidence::Transcript(installed) = &qualified.record else {
-            panic!("expected resident Transcript record");
+            panic!("expected qualified Transcript record");
         };
         assert_eq!(
             installed.data["blocks"],
@@ -676,13 +715,22 @@ async fn receiptless_mutations_recover_lost_ack_and_uncommitted_indeterminate_at
             .mutation_owner
             .capture()?
             .context("snapshot after deferred tool rollback")?;
-        let captured = snap
-            .input_evidence
-            .as_ref()
-            .context("resident input_evidence")?
-            .capture()?;
-        assert!(captured
-            .lookup_borrowed(InputEvidenceFamily::ToolExecution, &deferred_tool.id)
+        assert!(snap.scheduler_observer.is_some());
+        let mutation = runtime.begin_mutation().await?;
+        assert!(mutation
+            .capture_scoped_input_roots_read(
+                "test.acp_deferred_tool_rollback",
+                std::collections::BTreeSet::from([
+                    crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                        InputEvidenceFamily::ToolExecution,
+                        &deferred_tool.id,
+                    ),
+                ]),
+                Default::default(),
+                false,
+                None,
+                None,
+            )
             .is_err());
     }
 
@@ -710,16 +758,26 @@ async fn receiptless_mutations_recover_lost_ack_and_uncommitted_indeterminate_at
             .mutation_owner
             .capture()?
             .context("snapshot after committed deferred tool recovery")?;
-        let captured = snap
-            .input_evidence
-            .as_ref()
-            .context("resident input_evidence")?
-            .capture()?;
+        assert!(snap.scheduler_observer.is_some());
+        let mutation = runtime.begin_mutation().await?;
+        let captured = mutation.capture_scoped_input_roots_read(
+            "test.acp_deferred_tool_commit",
+            std::collections::BTreeSet::from([
+                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                    InputEvidenceFamily::ToolExecution,
+                    &deferred_tool.id,
+                ),
+            ]),
+            Default::default(),
+            false,
+            None,
+            None,
+        )?;
         let qualified = captured
             .lookup_borrowed(InputEvidenceFamily::ToolExecution, &deferred_tool.id)?
-            .context("committed Deferred ACP tool must be installed in resident InputEvidence")?;
+            .context("committed Deferred ACP tool must be qualified")?;
         let ResidentPreparedEvidence::ToolExecution(installed) = &qualified.record else {
-            panic!("expected resident ToolExecution projection");
+            panic!("expected ToolExecution projection");
         };
         assert_eq!(installed.status, ToolExecutionStatus::Deferred);
     }
@@ -754,16 +812,26 @@ async fn receiptless_mutations_recover_lost_ack_and_uncommitted_indeterminate_at
             .mutation_owner
             .capture()?
             .context("snapshot after rolled-back ACP tool update")?;
-        let captured = snap
-            .input_evidence
-            .as_ref()
-            .context("resident input_evidence")?
-            .capture()?;
+        assert!(snap.scheduler_observer.is_some());
+        let mutation = runtime.begin_mutation().await?;
+        let captured = mutation.capture_scoped_input_roots_read(
+            "test.acp_settled_tool_rollback",
+            std::collections::BTreeSet::from([
+                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                    InputEvidenceFamily::ToolExecution,
+                    &deferred_tool.id,
+                ),
+            ]),
+            Default::default(),
+            false,
+            None,
+            None,
+        )?;
         let qualified = captured
             .lookup_borrowed(InputEvidenceFamily::ToolExecution, &deferred_tool.id)?
-            .context("prior Deferred tool must remain resident")?;
+            .context("prior Deferred tool must remain qualified")?;
         let ResidentPreparedEvidence::ToolExecution(installed) = &qualified.record else {
-            panic!("expected resident ToolExecution projection");
+            panic!("expected ToolExecution projection");
         };
         assert_eq!(
             installed.status,
@@ -796,16 +864,26 @@ async fn receiptless_mutations_recover_lost_ack_and_uncommitted_indeterminate_at
             .mutation_owner
             .capture()?
             .context("snapshot after committed ACP tool update")?;
-        let captured = snap
-            .input_evidence
-            .as_ref()
-            .context("resident input_evidence")?
-            .capture()?;
+        assert!(snap.scheduler_observer.is_some());
+        let mutation = runtime.begin_mutation().await?;
+        let captured = mutation.capture_scoped_input_roots_read(
+            "test.acp_settled_tool_commit",
+            std::collections::BTreeSet::from([
+                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+                    InputEvidenceFamily::ToolExecution,
+                    &deferred_tool.id,
+                ),
+            ]),
+            Default::default(),
+            false,
+            None,
+            None,
+        )?;
         let qualified = captured
             .lookup_borrowed(InputEvidenceFamily::ToolExecution, &deferred_tool.id)?
-            .context("settled ACP tool must be resident")?;
+            .context("settled ACP tool must be qualified")?;
         let ResidentPreparedEvidence::ToolExecution(installed) = &qualified.record else {
-            panic!("expected resident ToolExecution projection");
+            panic!("expected ToolExecution projection");
         };
         assert_eq!(installed.status, ToolExecutionStatus::Success);
     }

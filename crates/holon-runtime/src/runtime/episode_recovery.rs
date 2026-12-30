@@ -45,7 +45,7 @@ pub(crate) fn resolve_episode_recovery(
 /// owner root keeps State/binding, Task/Work, Scheduling and Input coverage in
 /// one cut; consumers never patch incomplete roots on their own.
 struct EpisodeRecoveryDomains {
-    inputs: Arc<super::resident_input_evidence::ResidentInputEvidence>,
+    scheduler_observer: Arc<super::resident_state::SchedulerObserverFacts>,
     work: Arc<super::resident_work::ResidentWorkDomain>,
     tasks: Arc<super::resident_task::ResidentTaskDomain>,
     scheduling: Arc<super::resident_scheduling::ResidentSchedulingDomain>,
@@ -166,7 +166,7 @@ fn load_episode_recovery_with_domains(
                 queue_posture: Some(prepared.queue_posture),
                 scheduler_events: prepared.scheduler_events,
             },
-            inputs: Arc::new(prepared.inputs.with_budget(budget.clone())?),
+            scheduler_observer: Arc::new(prepared.scheduler_observer),
             work: prepared
                 .work
                 .context("Episode recovery Work domain is absent")?,
@@ -268,7 +268,9 @@ fn resolve_single_episode_recovery(
                     scheduling: domains.as_ref().map(|domains| domains.scheduling.clone()),
                     state: Arc::new(state),
                     episodes: Some(Arc::new(episodes)),
-                    input_evidence: domains.as_ref().map(|domains| domains.inputs.clone()),
+                    scheduler_observer: domains
+                        .as_ref()
+                        .map(|domains| domains.scheduler_observer.clone()),
                     runtime: None,
                 })
             }

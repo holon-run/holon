@@ -222,7 +222,7 @@ fn initialized_cold_parent_uses_reader_baseline_for_original_admission() -> Resu
     let execute = |bases: &PreparedTaskBaselines| {
         db.transitions_in_scope(&child)
             .commit_prepared_transition_with_input_query_and_task_bases(
-                &prepared, &work, &ledger, &request, None, None, bases,
+                &prepared, &work, &ledger, &request, None, bases,
             )
     };
     let error = execute(&bases).unwrap_err();
@@ -789,7 +789,7 @@ fn reprepare_failure_alerts_and_propagates_preparation_error() -> Result<()> {
     let bases = PreparedTaskBaselines::new(Vec::new(), &ledger)?;
     db.transitions_in_scope(&child)
         .commit_prepared_transition_with_input_query_and_task_bases(
-            &prepared, &work, &ledger, &request, None, None, &bases,
+            &prepared, &work, &ledger, &request, None, &bases,
         )
         .unwrap_err()
         .downcast_ref::<tasks::TaskWriteBaselineStale>()

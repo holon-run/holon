@@ -77,9 +77,7 @@ fn startup_recovers_owned_turn_without_qualifying_unbound_turns() -> Result<()> 
         .input_deltas
         .iter()
         .any(|(scope, delta)| scope == &current
-            && delta.records.iter().any(|record| {
-                record.locator.key == current_key && record.locator.revision == 2
-            })));
+            && delta.revisions.contains(&(current_key.clone(), 2))));
     db.transaction(|tx| {
         for id in ["turn-a", "late-turn"] {
             let turn = committed_turn_record_tx(tx, "legacy-a", id)?.record;

@@ -1361,16 +1361,7 @@ fn pure_cas_or_claim_miss_and_hit_preserve_conflicting_evidence_rejection_withou
                 brief_evidence: Vec::new(),
             })?;
     assert!(!clean_cas_miss.applied);
-    assert!(clean_cas_miss
-        .effects
-        .input_evidence_delta
-        .records
-        .is_empty());
-    assert!(clean_cas_miss
-        .effects
-        .input_evidence_delta
-        .query_advance
-        .is_none());
+    assert!(clean_cas_miss.effects.input_evidence_delta.is_empty());
     assert!(db
         .transcript_entries()
         .by_id(None, &valid_unused.id)?
@@ -1416,15 +1407,7 @@ fn pure_cas_or_claim_miss_and_hit_preserve_conflicting_evidence_rejection_withou
         assert!(!cas_miss.applied, "case={conflict_id}");
         assert!(cas_miss.delivery_receipt.is_none(), "case={conflict_id}");
         assert!(
-            cas_miss.effects.input_evidence_delta.records.is_empty(),
-            "case={conflict_id}"
-        );
-        assert!(
-            cas_miss
-                .effects
-                .input_evidence_delta
-                .query_advance
-                .is_none(),
+            cas_miss.effects.input_evidence_delta.is_empty(),
             "case={conflict_id}"
         );
         assert!(
@@ -1460,15 +1443,7 @@ fn pure_cas_or_claim_miss_and_hit_preserve_conflicting_evidence_rejection_withou
                 })?;
         assert!(!claim_miss.applied, "case={conflict_id}");
         assert!(
-            claim_miss.effects.input_evidence_delta.records.is_empty(),
-            "case={conflict_id}"
-        );
-        assert!(
-            claim_miss
-                .effects
-                .input_evidence_delta
-                .query_advance
-                .is_none(),
+            claim_miss.effects.input_evidence_delta.is_empty(),
             "case={conflict_id}"
         );
         assert_eq!(seq_snapshot(&db)?, baseline_seqs, "case={conflict_id}");
@@ -1605,7 +1580,7 @@ fn pure_cas_or_claim_miss_and_hit_preserve_conflicting_evidence_rejection_withou
                 fault: None,
             })?;
     assert!(!work_noop.applied);
-    assert!(work_noop.effects.input_evidence_delta.records.is_empty());
+    assert!(work_noop.effects.input_evidence_delta.is_empty());
     assert_eq!(
         db.evidence()
             .brief_by_id("agent-b", "brief-foreign-on-noop")?

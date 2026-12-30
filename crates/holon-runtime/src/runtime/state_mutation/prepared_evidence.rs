@@ -138,7 +138,7 @@ impl RuntimeMutation {
                                 reservation,
                                 state,
                                 reservation.prepared_episodes_for_state_only_commit()?,
-                                reservation.prepared_inputs_for_state_only_commit()?,
+                                reservation.prepared_scheduler_observer_for_state_only_commit()?,
                             )
                             .await?,
                     ));
@@ -153,7 +153,6 @@ impl RuntimeMutation {
         let work_request = self.owner_work_load_request()?;
         let (task_request, _task_selectors) = self.owner_task_load_request()?;
         let ledger = self.runtime.inner.input_evidence_budget.clone();
-        let input_query_source = self.owner_input_query_source()?;
         let current_query_source = self.owner_current_query_source()?;
         let storage = self.runtime.inner.storage.clone();
         let mut original_result = None;
@@ -165,7 +164,6 @@ impl RuntimeMutation {
                     &work_request,
                     &task_request,
                     &ledger,
-                    input_query_source.as_ref(),
                     current_query_source.as_ref(),
                 )? {
                     InputMutationExecution::Replayed { receipt } => {
@@ -243,7 +241,9 @@ impl RuntimeMutation {
                 self.refresh_baseline()?;
                 let root = self.runtime.inner.mutation_owner.capture()?;
                 self.episodes = root.as_ref().and_then(|root| root.episodes.clone());
-                self.input_evidence = root.as_ref().and_then(|root| root.input_evidence.clone());
+                self.scheduler_observer = root
+                    .as_ref()
+                    .and_then(|root| root.scheduler_observer.clone());
                 self.work = root.as_ref().and_then(|root| root.work.clone());
                 self.queue_posture = root.as_ref().and_then(|root| root.queue_posture);
                 self.scheduler_events = root.as_ref().and_then(|root| root.scheduler_events);

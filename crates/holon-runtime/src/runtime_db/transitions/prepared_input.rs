@@ -3253,7 +3253,6 @@ impl RuntimeTransitionRepository<'_> {
                 task_request,
                 scheduling_request,
                 None,
-                None,
                 Some(task_bases),
             );
             let error = match result {
@@ -3302,9 +3301,6 @@ impl RuntimeTransitionRepository<'_> {
         work_request: &crate::runtime_db::work_snapshot::WorkDomainLoadRequest,
         memory_ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
         task_request: &crate::runtime_db::task_snapshot::TaskDomainLoadRequest,
-        input_query_source: Option<
-            &crate::runtime::resident_input_evidence::OriginalInputQuerySource,
-        >,
         current_query_source: Option<
             &std::sync::Arc<crate::runtime_db::current_query::CurrentQuerySource>,
         >,
@@ -3315,7 +3311,6 @@ impl RuntimeTransitionRepository<'_> {
             memory_ledger,
             task_request,
             &timer_writes::default_request(work_request),
-            input_query_source,
             current_query_source,
             None,
         )
@@ -3327,9 +3322,6 @@ impl RuntimeTransitionRepository<'_> {
         work_request: &crate::runtime_db::work_snapshot::WorkDomainLoadRequest,
         memory_ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
         task_request: &crate::runtime_db::task_snapshot::TaskDomainLoadRequest,
-        input_query_source: Option<
-            &crate::runtime::resident_input_evidence::OriginalInputQuerySource,
-        >,
         current_query_source: Option<
             &std::sync::Arc<crate::runtime_db::current_query::CurrentQuerySource>,
         >,
@@ -3341,7 +3333,6 @@ impl RuntimeTransitionRepository<'_> {
             memory_ledger,
             task_request,
             &timer_writes::default_request(work_request),
-            input_query_source,
             current_query_source,
             Some(task_bases),
         )
@@ -3683,9 +3674,6 @@ impl RuntimeTransitionRepository<'_> {
         prepared: &'command PreparedInputTransition,
         scope: &'tx InputEvidenceScope,
         memory_ledger: &'tx crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
-        input_query_source: Option<
-            &'tx crate::runtime::resident_input_evidence::OriginalInputQuerySource,
-        >,
         current_query_source: Option<
             &'tx std::sync::Arc<crate::runtime_db::current_query::CurrentQuerySource>,
         >,
@@ -3742,9 +3730,6 @@ impl RuntimeTransitionRepository<'_> {
                 Some(scope_read),
                 |visit| native_input::visit_original(tx, prepared, visit),
             )?;
-        if let Some(native) = native_input.as_mut() {
-            native.bind_query_source(input_query_source, memory_ledger)?;
-        }
         *original_current = if matches!(
             prepared.command.as_ref(),
             InputTransitionCommand::TaskResult(_)
@@ -3805,9 +3790,6 @@ impl RuntimeTransitionRepository<'_> {
         memory_ledger: &'tx crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
         task_request: &'tx crate::runtime_db::task_snapshot::TaskDomainLoadRequest,
         scheduling_request: &crate::runtime_db::scheduling_snapshot::SchedulingDomainLoadRequest,
-        input_query_source: Option<
-            &'tx crate::runtime::resident_input_evidence::OriginalInputQuerySource,
-        >,
         current_query_source: Option<
             &'tx std::sync::Arc<crate::runtime_db::current_query::CurrentQuerySource>,
         >,
@@ -3845,7 +3827,6 @@ impl RuntimeTransitionRepository<'_> {
             prepared,
             scope,
             memory_ledger,
-            input_query_source,
             current_query_source,
             context.as_mut(),
         )?;
@@ -4647,7 +4628,7 @@ impl RuntimeTransitionRepository<'_> {
         if let Some(native) = preflight.native_input {
             let _phase = WriteCallbackPhase::QueueFinalizeNative.start(phases);
             mark_write_upgrade();
-            native.finish_delta_tx(tx, &mut value.effects.input_evidence_delta)?;
+            native.finish_tx(tx, &value.effects.input_evidence_delta)?;
         }
         if let Some(tasks) = preflight.supervised_parent_transaction {
             if supervised_parent_applied {
@@ -4826,9 +4807,6 @@ impl RuntimeTransitionRepository<'_> {
         memory_ledger: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
         task_request: &crate::runtime_db::task_snapshot::TaskDomainLoadRequest,
         scheduling_request: &crate::runtime_db::scheduling_snapshot::SchedulingDomainLoadRequest,
-        input_query_source: Option<
-            &crate::runtime::resident_input_evidence::OriginalInputQuerySource,
-        >,
         current_query_source: Option<
             &std::sync::Arc<crate::runtime_db::current_query::CurrentQuerySource>,
         >,
@@ -4962,7 +4940,6 @@ impl RuntimeTransitionRepository<'_> {
                     work_request,
                     task_request,
                     memory_ledger,
-                    input_query_source,
                     current_query_source,
                 );
             }
@@ -4978,7 +4955,6 @@ impl RuntimeTransitionRepository<'_> {
                 memory_ledger,
                 task_request,
                 scheduling_request,
-                input_query_source,
                 current_query_source,
                 task_bases,
             );

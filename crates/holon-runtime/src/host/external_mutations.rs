@@ -489,7 +489,8 @@ impl RuntimeHost {
                 Ok(KnownCommit::State {
                     state: Arc::new(state),
                     episodes: reservation.prepared_episodes_for_state_only_commit()?,
-                    input_evidence: reservation.prepared_inputs_for_state_only_commit()?,
+                    scheduler_observer: reservation
+                        .prepared_scheduler_observer_for_state_only_commit()?,
                     work: reservation.prepared_work_for_state_only_commit()?,
                     tasks: reservation.prepared_tasks_for_state_only_commit()?,
                     scheduling: reservation.prepared_scheduling_for_state_only_commit()?,

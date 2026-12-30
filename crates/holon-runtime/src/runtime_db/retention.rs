@@ -17,7 +17,7 @@ use holon_domain::conversation::ConversationSourceKind;
 
 use crate::{
     runtime::resident_input_evidence::{
-        CommittedEvidenceRemoval, CommittedInputEvidenceDelta, InputEvidenceFamily,
+        CommittedEvidenceRemoval, CommittedInputRegistration, InputEvidenceFamily,
         InputEvidenceKey, InputEvidenceScope,
     },
     runtime_db::{
@@ -186,7 +186,7 @@ pub struct RuntimeDbRetentionCommit {
 #[derive(Debug, Clone)]
 pub(crate) struct ScopedRuntimeDbRetentionCommit {
     pub committed: RuntimeDbRetentionCommit,
-    pub input_deltas: Vec<(InputEvidenceScope, CommittedInputEvidenceDelta)>,
+    pub input_deltas: Vec<(InputEvidenceScope, CommittedInputRegistration)>,
     pub work_deltas: Vec<(
         InputEvidenceScope,
         crate::runtime::resident_work::CommittedWorkDelta,
@@ -298,8 +298,8 @@ impl RuntimeDb {
         self.evict_committed_retention_from_cache(&scoped.committed);
         let cache = self.evidence_cache();
         for (scope, delta) in &scoped.input_deltas {
-            for removal in &delta.removals {
-                cache.evict_record(&scope.agent_id, removal.key.family, &removal.key.id);
+            for key in &delta.pruned_keys {
+                cache.evict_record(&scope.agent_id, key.family, &key.id);
             }
         }
     }

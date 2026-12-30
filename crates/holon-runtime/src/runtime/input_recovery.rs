@@ -497,7 +497,7 @@ pub(crate) fn resolve_input_recovery_with_queries(
                         .context("input recovery omitted current Task domain")?;
                     let state = Arc::new(state.clone());
                     let episodes = Arc::new(current.episodes);
-                    let inputs = Arc::new(current.inputs.with_budget(budget.clone())?);
+                    let scheduler_observer = Arc::new(current.scheduler_observer);
                     let cache =
                         crate::runtime_db::input_recovery_install::load_current_install_facts_tx(
                             tx,
@@ -512,7 +512,7 @@ pub(crate) fn resolve_input_recovery_with_queries(
                         reservation.owner_epoch(),
                         state.clone(),
                         episodes.clone(),
-                        inputs.clone(),
+                        scheduler_observer.clone(),
                         work.clone(),
                         Some(tasks.clone()),
                         current.scheduling.clone(),
@@ -567,7 +567,7 @@ pub(crate) fn resolve_input_recovery_with_queries(
                         scheduling: Some(current.scheduling),
                         state,
                         episodes: Some(episodes),
-                        input_evidence: Some(inputs),
+                        scheduler_observer: Some(scheduler_observer),
                         runtime: Some(runtime),
                     });
                 }

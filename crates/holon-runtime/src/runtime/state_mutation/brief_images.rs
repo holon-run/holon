@@ -115,7 +115,7 @@ impl RuntimeMutation {
             // This finite read neither installs nor replaces any published domain.
             Ok((tools, inputs))
         };
-        crate::runtime::input_preparation::read_owner_input(
+        crate::runtime_db::input_preparation::read_owner_input_with_scheduling_scope(
             &self.runtime.inner.runtime_db,
             &scope,
             root.state.as_ref(),

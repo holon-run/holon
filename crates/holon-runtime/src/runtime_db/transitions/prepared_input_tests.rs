@@ -414,9 +414,6 @@ fn queue_receipt_follows_exact_count_and_replay_carries_no_old_installation() ->
             &f.db, &f.scope, &ledger,
         )?;
     let old_capture = input_owner.capture_for_request(&query_request)?;
-    let query_source = input_owner
-        .original_query_source()?
-        .context("queue source")?;
     let work_request = crate::runtime_db::work_snapshot::WorkDomainLoadRequest {
         capture: crate::runtime::resident_work::WorkCaptureRequest::current(),
         record_limit: 65_536,
@@ -437,16 +434,10 @@ fn queue_receipt_follows_exact_count_and_replay_carries_no_old_installation() ->
             &work_request,
             &ledger,
             &task_request,
-            Some(&query_source),
             None,
         )? {
         InputMutationExecution::Committed { value, receipt } => {
             let input = &value.effects.input_evidence_delta;
-            input
-                .query_advance
-                .as_ref()
-                .context("queue omitted its original Native Input advance")?
-                .validate_delta(&f.scope, &input.records)?;
             let current = value
                 .effects
                 .current_read_writes
@@ -469,14 +460,16 @@ fn queue_receipt_follows_exact_count_and_replay_carries_no_old_installation() ->
                 |row| row.get(0),
             )?;
             assert_eq!(birth, 1);
-            let next_input = input_owner
-                .with_committed(input, Default::default())?
-                .context("queue publication")?;
-            let capture = next_input.capture_for_request(&query_request)?;
             let key = crate::runtime::resident_input_evidence::InputEvidenceKey::new(
                 crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
                 &value.effects.messages[0].id,
             );
+            assert!(input.revisions.contains(&(key.clone(), 1)));
+            let (next_input, _) =
+                crate::runtime_db::input_evidence_snapshot::prepare_complete_query_for_fixture(
+                    &f.db, &f.scope, &ledger,
+                )?;
+            let capture = next_input.capture_for_request(&query_request)?;
             assert_eq!(capture.query.as_ref().unwrap().birth_cursor, birth);
             assert_eq!(
                 capture.query.as_ref().unwrap().born,
@@ -580,8 +573,12 @@ fn started_posture_receipt_and_turn_assignment_roll_back_with_canonical_failure(
     );
     assert_eq!(value.effects.turns, vec![turn]);
     assert_eq!(
-        value.effects.input_evidence_delta.message_turn_keys[&message.id],
-        Some("turn:prepared".into())
+        f.db.connection()?.query_row(
+            "SELECT turn_id FROM conversation_input_assignments WHERE message_id=?1",
+            [&message.id],
+            |row| row.get::<_, String>(0),
+        )?,
+        "turn:prepared"
     );
     assert_eq!(f.receipt_count()?, 1);
     Ok(())
@@ -1212,9 +1209,9 @@ fn deleting_admitted_cleanup_commits_new_trace_and_brief_with_original_receipt()
             assert!(value
                 .effects
                 .input_evidence_delta
-                .records
+                .revisions
                 .iter()
-                .any(|record| record.locator.key.id == "brief:cleanup-derived"));
+                .any(|(key, _)| key.id == "brief:cleanup-derived"));
             receipt
         }
         _ => panic!("first cleanup must commit"),
@@ -1275,7 +1272,7 @@ fn deleting_cleanup_requires_original_qualified_source_and_cannot_admit_or_start
     let key = InputEvidenceKey::new(InputEvidenceFamily::Message, &expected.message_id);
     f.db.transaction(|tx| {
         let removal = prune_input_evidence_for_test_tx(tx, &f.scope, std::slice::from_ref(&key))?;
-        assert_eq!(removal.removals.len(), 1);
+        assert_eq!(removal.pruned_keys, vec![key.clone()]);
         Ok(())
     })?;
     f.deleting()?;
@@ -1376,7 +1373,7 @@ fn cleanup_cannot_recreate_deleted_derived_body_with_pruned_alias() -> Result<()
         let key = InputEvidenceKey::new(family, &id);
         f.db.transaction(|tx| {
             let removal = prune_input_evidence_for_test_tx(tx, &f.scope, &[key.clone()])?;
-            assert_eq!(removal.removals.len(), 1);
+            assert_eq!(removal.pruned_keys, vec![key.clone()]);
             Ok(())
         })?;
         // The common prewrite guard also protects ordinary Active writers.
@@ -2362,7 +2359,7 @@ fn context_budget_recovery_receipts_preserve_rejection_and_publish_original_inpu
         assert_eq!(value.applied, applied);
         assert_eq!(value.effects.audit_events.len(), usize::from(applied));
         if applied {
-            assert!(!value.effects.input_evidence_delta.records.is_empty());
+            assert!(!value.effects.input_evidence_delta.revisions.is_empty());
         }
         let InputMutationResult::ContextBudgetStopRecovery { outcome } = &receipt.outcome.result
         else {

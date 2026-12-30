@@ -4495,9 +4495,10 @@ async fn p1_null_ingress_turn_recovers_twice_without_rebinding_attempt_turns() {
         assert_eq!(anchor.turn_id, ingress_turn_id);
         {
             use crate::domain::execution_protocol::{ExecutionAttemptState, ExecutionBinding};
+            use crate::runtime::resident_input_evidence::{
+                InputEvidenceFamily as Family, InputEvidenceKey as Key,
+            };
             let mutation = target.begin_mutation().await.unwrap();
-            let inputs = mutation.capture_input_evidence().unwrap();
-            let protocol = inputs.execution_state_if_initialized().unwrap().unwrap();
             let provenance = mutation
                 .state
                 .current_execution_binding
@@ -4509,6 +4510,14 @@ async fn p1_null_ingress_turn_recovers_twice_without_rebinding_attempt_turns() {
             else {
                 panic!("recovery must have canonical admission");
             };
+            let inputs = mutation
+                .capture_test_input_evidence(std::collections::BTreeSet::from([
+                    Key::new(Family::Message, &anchor.id),
+                    Key::new(Family::Attempt, activation_id),
+                    Key::new(Family::Turn, &original.turn_id),
+                ]))
+                .unwrap();
+            let protocol = inputs.execution_state_if_initialized().unwrap().unwrap();
             let selected = RuntimeHandle::canonical_idle_batch_replay_source(
                 &inputs,
                 Some(&protocol),

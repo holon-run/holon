@@ -5,7 +5,7 @@ use crate::runtime_db::{
     input_evidence_snapshot::TaskOutputInputRecall,
 };
 
-impl ResidentInputEvidence {
+impl ValidatedInputEvidenceCut {
     pub(crate) fn with_task_output_recall(
         original: Option<&Self>,
         recall: TaskOutputInputRecall,

@@ -75,30 +75,10 @@ pub(super) fn compare_acks(fast: &TransitionCommit, full: &TransitionCommit) -> 
         serde_json::to_value(&fast.effects.agent_state)?,
         serde_json::to_value(&full.effects.agent_state)?,
     );
-    let left = &fast.effects.input_evidence_delta;
-    let right = &full.effects.input_evidence_delta;
-    assert_eq!(left.records, right.records);
-    assert_eq!(left.turn_transcript_keys, right.turn_transcript_keys);
-    assert_eq!(left.message_turn_keys, right.message_turn_keys);
-    assert_eq!(left.replay_source_absences, right.replay_source_absences);
-    assert!(left.removals.is_empty() && right.removals.is_empty());
-    assert!(
-        left.output_recall_invalidation.is_none() && right.output_recall_invalidation.is_none()
+    assert_eq!(
+        fast.effects.input_evidence_delta,
+        full.effects.input_evidence_delta
     );
-    let execution = |delta: &crate::runtime::resident_input_evidence::ExecutionInputDelta| {
-        serde_json::to_value((
-            delta.initialized,
-            &delta.sources,
-            &delta.open_attempts,
-            &delta.nonterminal_work_items,
-            &delta.work_items,
-        ))
-    };
-    assert_eq!(execution(&left.execution)?, execution(&right.execution)?);
-    assert_eq!(left.query_advance.is_some(), right.query_advance.is_some());
-    if let (Some(left), Some(right)) = (&left.query_advance, &right.query_advance) {
-        assert_eq!(left.oracle_facts()?, right.oracle_facts()?);
-    }
     let left = fast
         .effects
         .current_read_writes

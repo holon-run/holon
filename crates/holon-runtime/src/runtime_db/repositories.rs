@@ -6312,7 +6312,7 @@ struct TimerWaitCancellationSettlement {
     wait_conditions: Vec<WaitConditionRecord>,
     work_items: Vec<WorkItemRecord>,
     audit_events: Vec<AuditEvent>,
-    input_delta: crate::runtime::resident_input_evidence::CommittedInputEvidenceDelta,
+    input_delta: crate::runtime::resident_input_evidence::CommittedInputRegistration,
 }
 
 const TIMER_CANCELLATION_WAITS_SQL: &str =

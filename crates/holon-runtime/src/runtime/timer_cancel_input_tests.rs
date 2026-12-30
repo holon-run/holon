@@ -130,11 +130,15 @@ pub(super) async fn observe_execution(
     work_id: &str,
 ) -> Result<Arc<QualifiedInputEvidence>> {
     let key = Key::new(Family::WorkExecution, work_id);
-    let mut mutation = runtime.begin_mutation().await?;
-    mutation
-        .prepare_owner_inputs([key.clone()].into_iter().collect(), Default::default())
-        .await?;
-    let captured = mutation.capture_input_evidence()?;
+    let mutation = runtime.begin_mutation().await?;
+    let captured = mutation.capture_scoped_input_roots_read(
+        "test.timer_cancel.observe_execution",
+        [key.clone()].into_iter().collect(),
+        Default::default(),
+        false,
+        None,
+        None,
+    )?;
     let observed = captured.lookup(&key)?.unwrap().clone();
     assert_qualified_canonical(runtime, &observed)?;
     Ok(observed)
@@ -303,12 +307,18 @@ async fn timer_cancel_input_observed_fresh_work_execution_remains_qualified() ->
     assert_eq!(runtime.agent_state().await?.pending, before_pending);
     assert_eq!(protocol_counts(&runtime)?, before_protocol);
 
-    // No preparation, qualification deletion, or repair is allowed here:
-    // the original CancelTimer must publish its own exact Input delta.
     let published = runtime.inner.mutation_owner.capture()?.unwrap();
-    let captured = published.input_evidence.as_ref().unwrap().capture()?;
-    let key = Key::new(Family::WorkExecution, &work.id);
-    let after = captured.lookup(&key)?.unwrap().clone();
+    assert_eq!(
+        published
+            .scheduler_observer
+            .as_ref()
+            .unwrap()
+            .execution_snapshot()
+            .unwrap()
+            .work_items[&work.id],
+        canonical_execution(&runtime, &work.id)?
+    );
+    let after = observe_execution(&runtime, &work.id).await?;
     // Exercise ordinary ingress/selection before diagnostic comparisons, so
     // the regression exposes ProjectionChanged through the runtime path.
     let message = runtime.enqueue(operator_input()).await?;
@@ -324,14 +334,14 @@ async fn timer_cancel_input_observed_fresh_work_execution_remains_qualified() ->
     assert_ne!(after.locator.content_digest, before.locator.content_digest);
     assert_eq!(
         original
-            .input_evidence
+            .scheduler_observer
             .as_ref()
             .unwrap()
-            .capture()?
-            .lookup(&key)?
+            .execution_snapshot()
             .unwrap()
-            .as_ref(),
-        before.as_ref()
+            .work_items[&work.id]
+            .source_revision,
+        work.revision
     );
     assert!(runtime.storage().read_recent_events(100)?.len() > before_events.len());
 
@@ -406,17 +416,22 @@ async fn timer_cancel_input_only_updates_exact_wait_and_repeat_is_idempotent() -
     let cancelled = runtime.cancel_timer(&timer.id).await?;
 
     let published = runtime.inner.mutation_owner.capture()?.unwrap();
-    let captured = published.input_evidence.as_ref().unwrap().capture()?;
-    let selected = captured
-        .lookup(&Key::new(Family::WorkExecution, &work.id))?
-        .unwrap();
-    assert_qualified_canonical(&runtime, selected)?;
+    assert_eq!(
+        published
+            .scheduler_observer
+            .as_ref()
+            .unwrap()
+            .execution_snapshot()
+            .unwrap()
+            .work_items[&work.id],
+        canonical_execution(&runtime, &work.id)?
+    );
+    let selected = observe_execution(&runtime, &work.id).await?;
+    assert_qualified_canonical(&runtime, &selected)?;
     assert_eq!(selected.locator.revision, before.locator.revision + 1);
-    let other = captured
-        .lookup(&Key::new(Family::WorkExecution, &other_work.id))?
-        .unwrap();
+    let other = observe_execution(&runtime, &other_work.id).await?;
     assert_eq!(other.as_ref(), other_before.as_ref());
-    assert_qualified_canonical(&runtime, other)?;
+    assert_qualified_canonical(&runtime, &other)?;
     assert_eq!(
         runtime.latest_work_item(&other_work.id).await?.unwrap(),
         other_work
@@ -443,18 +458,8 @@ async fn timer_cancel_input_only_updates_exact_wait_and_repeat_is_idempotent() -
     assert_eq!(execution_qualifications(&runtime, scope)?, qualifications);
     assert_eq!(runtime.storage().read_recent_events(100)?, events);
     assert_eq!(protocol_counts(&runtime)?, before_protocol);
-    let repeated = runtime.inner.mutation_owner.capture()?.unwrap();
-    assert_eq!(
-        repeated
-            .input_evidence
-            .as_ref()
-            .unwrap()
-            .capture()?
-            .lookup(&Key::new(Family::WorkExecution, &work.id))?
-            .unwrap()
-            .as_ref(),
-        selected.as_ref()
-    );
+    let repeated = observe_execution(&runtime, &work.id).await?;
+    assert_eq!(repeated.as_ref(), selected.as_ref());
     Ok(())
 }
 
@@ -531,16 +536,22 @@ async fn timer_cancel_input_raw_canonical_change_still_fails_closed() -> Result<
     assert_cold_execution_read_observes_raw_change(&runtime, &before)?;
     let published = runtime.inner.mutation_owner.capture()?.unwrap();
     assert_eq!(published.token, original_token);
+    let PreparedInputEvidence::WorkExecution {
+        record: before_record,
+        ..
+    } = &before.record
+    else {
+        panic!("expected WorkExecution");
+    };
     assert_eq!(
         published
-            .input_evidence
+            .scheduler_observer
             .as_ref()
             .unwrap()
-            .capture()?
-            .lookup(&before.locator.key)?
+            .execution_snapshot()
             .unwrap()
-            .as_ref(),
-        before.as_ref()
+            .work_items[&work.id],
+        *before_record
     );
     Ok(())
 }
@@ -666,28 +677,35 @@ async fn timer_cancel_input_observed_legacy_work_execution_remains_qualified() -
     assert_eq!(protocol_counts(&runtime)?, before_protocol);
     assert_eq!(runtime.agent_state().await?.pending, before_pending);
     let published = runtime.inner.mutation_owner.capture()?.unwrap();
-    let captured = published.input_evidence.as_ref().unwrap().capture()?;
-    let after = captured
-        .lookup(&Key::new(Family::WorkExecution, &work.id))?
-        .unwrap();
+    assert_eq!(
+        published
+            .scheduler_observer
+            .as_ref()
+            .unwrap()
+            .execution_snapshot()
+            .unwrap()
+            .work_items[&work.id],
+        canonical_execution(&runtime, &work.id)?
+    );
+    let after = observe_execution(&runtime, &work.id).await?;
     let message = runtime.enqueue(operator_input()).await?;
     runtime
         .begin_interactive_turn_with_provenance(Some(&message), None, None, None)
         .await?;
-    assert_qualified_canonical(&runtime, after)?;
+    assert_qualified_canonical(&runtime, &after)?;
     assert_eq!(after.locator.scope, before.locator.scope);
     assert_eq!(after.locator.revision, before.locator.revision + 1);
     assert_ne!(after.locator.content_digest, before.locator.content_digest);
     assert_eq!(
         original
-            .input_evidence
+            .scheduler_observer
             .as_ref()
             .unwrap()
-            .capture()?
-            .lookup(&Key::new(Family::WorkExecution, &work.id))?
+            .execution_snapshot()
             .unwrap()
-            .as_ref(),
-        before.as_ref()
+            .work_items[&work.id]
+            .source_revision,
+        work.revision
     );
     assert_cancelled_timer_hold(&runtime, &work)?;
     Ok(())

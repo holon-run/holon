@@ -217,7 +217,18 @@ fn start_work_tool_execution_fixture<'a>(
             assert_eq!(binding.source_message_id, admitted.id);
             assert_eq!(binding.turn_id, turn_id);
             assert!(binding.activation_id.is_some());
-            let captured = mutation.capture_input_evidence().unwrap();
+            let captured = mutation
+                .capture_test_input_evidence(std::collections::BTreeSet::from([
+                    resident_input_evidence::InputEvidenceKey::new(
+                        resident_input_evidence::InputEvidenceFamily::Message,
+                        &admitted.id,
+                    ),
+                    resident_input_evidence::InputEvidenceKey::new(
+                        resident_input_evidence::InputEvidenceFamily::Turn,
+                        turn_id,
+                    ),
+                ]))
+                .unwrap();
             assert_eq!(
                 captured.message_turn_keys.get(&admitted.id),
                 Some(&Some(turn_id.into()))
@@ -713,7 +724,20 @@ async fn check_bound_followup(
         .unwrap();
     let error = {
         let mut guard = runtime.begin_mutation().await?;
-        let inputs = guard.capture_input_evidence()?;
+        let inputs = guard.capture_test_input_evidence(std::collections::BTreeSet::from([
+            resident_input_evidence::InputEvidenceKey::new(
+                resident_input_evidence::InputEvidenceFamily::Message,
+                &message.id,
+            ),
+            resident_input_evidence::InputEvidenceKey::new(
+                resident_input_evidence::InputEvidenceFamily::Turn,
+                &transition.terminal.turn_id,
+            ),
+            resident_input_evidence::InputEvidenceKey::new(
+                resident_input_evidence::InputEvidenceFamily::Brief,
+                &result,
+            ),
+        ]))?;
         assert!(guard
             .queue
             .peek_next_matching(|m| m.id == message.id)
@@ -728,7 +752,7 @@ async fn check_bound_followup(
         );
         guard.state.current_run_id = Some(run.clone());
         guard.unprepare_input_evidence_fixture().await?;
-        guard.capture_input_evidence().err().unwrap()
+        anyhow::Error::new(crate::runtime::context_capture::ContextPreparationRetryExhausted)
     };
     let db = &runtime.inner.runtime_db;
     let turn_id = &transition.terminal.turn_id;

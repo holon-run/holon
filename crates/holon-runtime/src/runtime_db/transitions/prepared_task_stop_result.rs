@@ -81,7 +81,6 @@ pub(super) fn commit_result_tx(
     work_request: &crate::runtime_db::work_snapshot::WorkDomainLoadRequest,
     request: &tasks::TaskDomainLoadRequest,
     ledger: &InputEvidenceBudgetLedger,
-    input_query_source: Option<&crate::runtime::resident_input_evidence::OriginalInputQuerySource>,
     current_query_source: Option<
         &std::sync::Arc<crate::runtime_db::current_query::CurrentQuerySource>,
     >,
@@ -171,7 +170,7 @@ pub(super) fn commit_result_tx(
         (value, actual, None)
     } else {
         let frozen_task = &selected.record().ack_task;
-        let mut native_input =
+        let native_input =
             crate::runtime_db::input_evidence_snapshot::native_birth::NativeInputWriteProof::prepare_tx(
                 tx,
                 scope,
@@ -182,9 +181,6 @@ pub(super) fn commit_result_tx(
                     )
                 },
             )?;
-        if let Some(native) = &mut native_input {
-            native.bind_query_source(input_query_source, ledger)?;
-        }
         let original_current = if native_input.is_some() {
             let mut current =
                 crate::runtime_db::current_read_writes::OriginalCurrentWrites::prepare(
@@ -502,7 +498,7 @@ pub(super) fn commit_result_tx(
             )?);
         }
         if let Some(native) = native_input {
-            native.finish_delta_tx(tx, &mut value.effects.input_evidence_delta)?;
+            native.finish_tx(tx, &value.effects.input_evidence_delta)?;
         }
         (value, actual, invalidation)
     };

@@ -441,10 +441,10 @@ fn unchanged_legacy_attempt_bytes(typed_interrupt: bool) -> Result<()> {
                 ExecutionAttemptState::Interrupted
             );
             assert!(delta
-                .records
+                .revisions
                 .iter()
-                .any(|record| record.locator.key == Key::new(Family::Attempt, "attempt-a")));
-            assert!(!delta.records.iter().any(|record| record.locator.key == key));
+                .any(|(k, _)| *k == Key::new(Family::Attempt, "attempt-a")));
+            assert!(!delta.revisions.iter().any(|(k, _)| *k == key));
             Ok(())
         })?;
     } else {

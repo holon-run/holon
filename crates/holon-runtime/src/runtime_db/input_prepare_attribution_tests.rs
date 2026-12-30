@@ -52,7 +52,7 @@ fn exact_roots(ids: &[&str]) -> InputEvidenceLoadRequest {
 fn prepare_context(
     db: &RuntimeDb,
     request: &InputEvidenceLoadRequest,
-) -> Result<ResidentInputEvidence> {
+) -> Result<ValidatedInputEvidenceCut> {
     db.transaction(|tx| {
         let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
         prepare_named_input_evidence_tx(tx, &scope(), request, &read)
@@ -509,7 +509,7 @@ fn batched_prefetch_handles_multi_batch_families_tombstones_and_large_tool_proje
 }
 
 #[test]
-fn coverage_miss_attributes_separately_and_incrementally_reuses_resident_closure() -> Result<()> {
+fn coverage_miss_attributes_separately_and_reuses_versioned_evidence_cache() -> Result<()> {
     let (_directory, db) = fresh()?;
     let total_initial = 32usize;
     let mut initial_ids = Vec::with_capacity(total_initial);
@@ -530,8 +530,8 @@ fn coverage_miss_attributes_separately_and_incrementally_reuses_resident_closure
             let (stored, _) = append_message_tx(tx, &message(&id))?;
             canonical.push(CanonicalInputEvidence::Message(stored));
         }
-        let mut delta = register_committed_input_evidence_tx(tx, &scope(), &canonical)?;
-        proof.finish_delta_tx(tx, &mut delta)?;
+        let delta = register_committed_input_evidence_tx(tx, &scope(), &canonical)?;
+        proof.finish_tx(tx, &delta)?;
         Ok(())
     })?;
 
@@ -558,8 +558,7 @@ fn coverage_miss_attributes_separately_and_incrementally_reuses_resident_closure
             Some(InputPreparationSource::OwnerChange),
         )
     })?;
-    let base_resident = current(base_snapshot).resident;
-    assert!(base_resident.incremental_fence().0.is_some());
+    let _base_resident = current(base_snapshot).resident;
 
     let mut expanded_request = base_request.clone();
     expanded_request.mandatory_roots.insert(Key::new(
@@ -569,14 +568,14 @@ fn coverage_miss_attributes_separately_and_incrementally_reuses_resident_closure
 
     let owner_before = stage_count("db.input.prepare.source.owner_change");
     let coverage_before = stage_count("db.input.prepare.source.coverage_miss");
-    let fingerprint_before = stage_count("db.input.prepare.op.fingerprint_read");
+    let hits_before = db.evidence_cache().stats().hits;
+    let misses_before = db.evidence_cache().stats().misses;
 
     let incremental_snapshot = db.read_for_preparation(|tx| {
         let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
-        load_input_evidence_incremental_with_scope_read_tx(
+        load_input_evidence_with_scope_read_for_source_tx(
             tx,
             &scope(),
-            Some(&base_resident),
             expanded_request.borrowed(),
             crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
             read,
@@ -592,36 +591,22 @@ fn coverage_miss_attributes_separately_and_incrementally_reuses_resident_closure
         owner_before,
         "coverage_miss must not increment owner_change stage"
     );
-    let fingerprint_delta =
-        stage_count("db.input.prepare.op.fingerprint_read").saturating_sub(fingerprint_before);
+    let after_stats = db.evidence_cache().stats();
     assert!(
-        fingerprint_delta <= 2,
-        "incremental coverage miss should only fingerprint-query the 1 missing root, got {fingerprint_delta}"
+        after_stats.hits.saturating_sub(hits_before) >= total_initial as u64,
+        "warm VersionedEvidenceCache must hit all {total_initial} initial roots"
     );
-
-    let full_snapshot = db.read_for_preparation(|tx| {
-        let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
-        load_input_evidence_with_scope_read_for_source_tx(
-            tx,
-            &scope(),
-            expanded_request.borrowed(),
-            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
-            read,
-            Some(InputPreparationSource::OwnerChange),
-        )
-    })?;
-    let inc_captured = current(incremental_snapshot).resident.capture()?;
-    let full_captured = current(full_snapshot).resident.capture()?;
-    assert_eq!(inc_captured.records, full_captured.records);
-    assert_eq!(inc_captured.unavailable, full_captured.unavailable);
     assert_eq!(
-        inc_captured.message_turn_keys,
-        full_captured.message_turn_keys
+        after_stats.misses.saturating_sub(misses_before),
+        1,
+        "expanded load must only miss the 1 newly added root"
     );
 
-    // Out-of-band prune invalidates the incremental fence so stale resident records are
-    // never served from base_resident: mandatory root lookup observes the tombstone, and
-    // loading the remaining roots drops the pruned record.
+    let inc_captured = current(incremental_snapshot).resident.capture()?;
+    assert_eq!(inc_captured.records.len(), total_initial + 1);
+
+    // Out-of-band prune + cache eviction observes the tombstone immediately:
+    // mandatory root lookup fails closed, and loading remaining roots drops the pruned record.
     let pruned_key = Key::new(Family::Message, "inc-msg-000");
     db.transaction(|tx| {
         prune_input_evidence_for_test_tx(tx, &scope(), std::slice::from_ref(&pruned_key))?;
@@ -632,31 +617,29 @@ fn coverage_miss_attributes_separately_and_incrementally_reuses_resident_closure
     let mandatory_err = db
         .read_for_preparation(|tx| {
             let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
-            load_input_evidence_incremental_with_scope_read_tx(
+            load_input_evidence_with_scope_read_for_source_tx(
                 tx,
                 &scope(),
-                Some(&base_resident),
                 expanded_request.borrowed(),
                 crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
                 read,
                 Some(InputPreparationSource::CoverageMiss),
             )
         })
-        .expect_err("pruned mandatory root must not be served from stale base_resident");
+        .expect_err("pruned mandatory root must not be served from VersionedEvidenceCache");
     assert!(
         mandatory_err
             .to_string()
             .contains("mandatory input evidence is unavailable"),
         "unexpected error: {mandatory_err:#}"
     );
-    let mut remaining_request = expanded_request.clone();
+    let mut remaining_request = expanded_request;
     remaining_request.mandatory_roots.remove(&pruned_key);
     let post_prune = db.read_for_preparation(|tx| {
         let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
-        load_input_evidence_incremental_with_scope_read_tx(
+        load_input_evidence_with_scope_read_for_source_tx(
             tx,
             &scope(),
-            Some(&base_resident),
             remaining_request.borrowed(),
             crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
             read,
@@ -672,8 +655,8 @@ fn coverage_miss_attributes_separately_and_incrementally_reuses_resident_closure
 }
 
 #[test]
-fn concurrent_existing_record_update_across_barrier_never_poisons_incremental_fence() -> Result<()>
-{
+fn concurrent_existing_record_update_across_barrier_never_poisons_versioned_evidence_cache(
+) -> Result<()> {
     use crate::{
         runtime_db::evidence::{content_hash, insert_brief_evidence_tx},
         types::BriefKind,
@@ -702,8 +685,8 @@ fn concurrent_existing_record_update_across_barrier_never_poisons_incremental_fe
             let (stored, _) = append_message_tx(tx, &message(&id))?;
             canonical.push(CanonicalInputEvidence::Message(stored));
         }
-        let mut delta = register_committed_input_evidence_tx(tx, &scope(), &canonical)?;
-        proof.finish_delta_tx(tx, &mut delta)?;
+        let delta = register_committed_input_evidence_tx(tx, &scope(), &canonical)?;
+        proof.finish_tx(tx, &delta)?;
         Ok(())
     })?;
 
@@ -727,7 +710,7 @@ fn concurrent_existing_record_update_across_barrier_never_poisons_incremental_fe
         .mandatory_roots
         .insert(Key::new(Family::Message, "barrier-msg-02"));
 
-    let brief_text_of = |resident: &ResidentInputEvidence| -> Result<String> {
+    let brief_text_of = |resident: &ValidatedInputEvidenceCut| -> Result<String> {
         let captured = resident.capture()?;
         let record = captured
             .records
@@ -740,11 +723,6 @@ fn concurrent_existing_record_update_across_barrier_never_poisons_incremental_fe
         }
     };
 
-    // Phase 1: Writer connection updates an EXISTING record ("brief-v1" -> "brief-v2",
-    // which does NOT allocate a new birth_seq) and pauses right before COMMIT while a
-    // second connection (preparation reader) loads `base_pre_commit`. After the writer
-    // commits, an incremental CoverageMiss load from `base_pre_commit` must detect the
-    // committed mutation and match a fresh full load ("brief-v2").
     let writer_registered = Arc::new(Barrier::new(2));
     let allow_commit = Arc::new(Barrier::new(2));
     let writer_db = db.clone();
@@ -759,6 +737,7 @@ fn concurrent_existing_record_update_across_barrier_never_poisons_incremental_fe
         let v2_brief = v2_brief.clone();
         std::thread::spawn(move || -> Result<()> {
             writer_db.transaction_once(|tx| {
+                let cursor_before = native_birth::cursor_tx(tx, &scope())?;
                 let proof =
                     native_birth::NativeInputWriteProof::prepare_tx(tx, &scope(), |visit| {
                         visit(Family::Brief, brief_id)
@@ -770,15 +749,15 @@ fn concurrent_existing_record_update_across_barrier_never_poisons_incremental_fe
                     "UPDATE briefs SET payload_json = ?2, content_hash = ?3 WHERE evidence_id = ?1",
                     params![brief_id, payload, hash],
                 )?;
-                let mut delta = register_committed_input_evidence_tx(
+                let delta = register_committed_input_evidence_tx(
                     tx,
                     &scope(),
                     &[CanonicalInputEvidence::Brief(v2_brief.clone())],
                 )?;
-                proof.finish_delta_tx(tx, &mut delta)?;
+                proof.finish_tx(tx, &delta)?;
                 assert_eq!(
-                    delta.query_advance.as_ref().unwrap().base_cursor(),
-                    delta.query_advance.as_ref().unwrap().cursor(),
+                    native_birth::cursor_tx(tx, &scope())?,
+                    cursor_before,
                     "updating an existing record must not allocate a new birth_seq"
                 );
                 writer_registered.wait();
@@ -806,19 +785,7 @@ fn concurrent_existing_record_update_across_barrier_never_poisons_incremental_fe
     allow_commit.wait();
     writer_handle.join().expect("writer thread panicked")?;
 
-    let inc_after_v2 = db.read_for_preparation(|tx| {
-        let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
-        load_input_evidence_incremental_with_scope_read_tx(
-            tx,
-            &scope(),
-            Some(&base_pre_commit_resident),
-            expanded_request.borrowed(),
-            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
-            read,
-            Some(InputPreparationSource::CoverageMiss),
-        )
-    })?;
-    let full_after_v2 = db.read_for_preparation(|tx| {
+    let after_v2 = db.read_for_preparation(|tx| {
         let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
         load_input_evidence_with_scope_read_for_source_tx(
             tx,
@@ -826,23 +793,16 @@ fn concurrent_existing_record_update_across_barrier_never_poisons_incremental_fe
             expanded_request.borrowed(),
             crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
             read,
-            Some(InputPreparationSource::OwnerChange),
+            Some(InputPreparationSource::CoverageMiss),
         )
     })?;
-    let inc_v2_resident = current(inc_after_v2).resident;
-    let full_v2_resident = current(full_after_v2).resident;
-    assert_eq!(brief_text_of(&inc_v2_resident)?, "brief-v2");
-    assert_eq!(
-        inc_v2_resident.capture()?.records,
-        full_v2_resident.capture()?.records
-    );
+    let v2_resident = current(after_v2).resident;
+    assert_eq!(brief_text_of(&v2_resident)?, "brief-v2");
 
     // Phase 2: Reader connection pins its WAL snapshot at `scope_read()` ("brief-v2"),
     // then writer connection updates the existing record ("brief-v2" -> "brief-v3") and
-    // COMMITS before the reader enters `load_input_evidence_incremental_with_scope_read_tx`.
-    // The reader's resulting `base_pinned_v2` must carry the "brief-v2" snapshot's
-    // durable fence (not "brief-v3"'s), so the next incremental CoverageMiss sees
-    // "brief-v3" and matches a fresh full load.
+    // COMMITS before the reader loads. Reader must see "brief-v2", and subsequent reader
+    // must see "brief-v3".
     let reader_pinned_snapshot = Arc::new(Barrier::new(2));
     let writer_committed_v3 = Arc::new(Barrier::new(2));
     let writer_db2 = db.clone();
@@ -868,12 +828,12 @@ fn concurrent_existing_record_update_across_barrier_never_poisons_incremental_fe
                     "UPDATE briefs SET payload_json = ?2, content_hash = ?3 WHERE evidence_id = ?1",
                     params![brief_id, payload, hash],
                 )?;
-                let mut delta = register_committed_input_evidence_tx(
+                let delta = register_committed_input_evidence_tx(
                     tx,
                     &scope(),
                     &[CanonicalInputEvidence::Brief(v3_brief.clone())],
                 )?;
-                proof.finish_delta_tx(tx, &mut delta)?;
+                proof.finish_tx(tx, &delta)?;
                 Ok(())
             })?;
             writer_committed_v3.wait();
@@ -885,10 +845,9 @@ fn concurrent_existing_record_update_across_barrier_never_poisons_incremental_fe
         let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
         reader_pinned_snapshot.wait();
         writer_committed_v3.wait();
-        load_input_evidence_incremental_with_scope_read_tx(
+        load_input_evidence_with_scope_read_for_source_tx(
             tx,
             &scope(),
-            None,
             base_request.borrowed(),
             crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
             read,
@@ -896,22 +855,12 @@ fn concurrent_existing_record_update_across_barrier_never_poisons_incremental_fe
         )
     })?;
     writer_handle2.join().expect("writer2 thread panicked")?;
-    let base_pinned_v2_resident = current(base_pinned_v2).resident;
-    assert_eq!(brief_text_of(&base_pinned_v2_resident)?, "brief-v2");
+    assert_eq!(
+        brief_text_of(&current(base_pinned_v2).resident)?,
+        "brief-v2"
+    );
 
-    let inc_after_v3 = db.read_for_preparation(|tx| {
-        let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
-        load_input_evidence_incremental_with_scope_read_tx(
-            tx,
-            &scope(),
-            Some(&base_pinned_v2_resident),
-            expanded_request.borrowed(),
-            crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
-            read,
-            Some(InputPreparationSource::CoverageMiss),
-        )
-    })?;
-    let full_after_v3 = db.read_for_preparation(|tx| {
+    let after_v3 = db.read_for_preparation(|tx| {
         let read = ContextDurableRead::new(tx, "agent-a").scope_read()?;
         load_input_evidence_with_scope_read_for_source_tx(
             tx,
@@ -922,12 +871,6 @@ fn concurrent_existing_record_update_across_barrier_never_poisons_incremental_fe
             Some(InputPreparationSource::OwnerChange),
         )
     })?;
-    let inc_v3_resident = current(inc_after_v3).resident;
-    let full_v3_resident = current(full_after_v3).resident;
-    assert_eq!(brief_text_of(&inc_v3_resident)?, "brief-v3");
-    assert_eq!(
-        inc_v3_resident.capture()?.records,
-        full_v3_resident.capture()?.records
-    );
+    assert_eq!(brief_text_of(&current(after_v3).resident)?, "brief-v3");
     Ok(())
 }

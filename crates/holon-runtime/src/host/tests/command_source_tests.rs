@@ -256,23 +256,83 @@ async fn command_host_source_after_failure(reader_pressure: bool) -> Result<()> 
                 .context("original Command must finish whole Host publication")??;
             // No State/Events read or extra prepare may repair this cut.
             let root = owner.capture()?.context("Host publication missing")?;
-            let inputs = root
-                .input_evidence
-                .as_ref()
-                .context("Host publication omitted Input")?
-                .capture()?;
-            assert!(inputs
-                .lookup(&InputEvidenceKey::new(
-                    InputEvidenceFamily::Message,
-                    &source.id
-                ))?
-                .is_some());
+            assert!(
+                root.scheduler_observer.is_some(),
+                "Host publication omitted scheduler_observer"
+            );
             let result = runtime
                 .storage()
                 .read_recent_messages(20)?
                 .into_iter()
                 .find(|message| message.task_id.as_deref() == Some(task.id.as_str()))
                 .context("original Command result missing")?;
+            let published_tasks = root
+                .tasks
+                .as_ref()
+                .context("Host publication omitted Task")?;
+            let mandatory_roots =
+                crate::runtime_db::task_recovery::current_input_dependencies_for_published_tasks(
+                    published_tasks,
+                )?;
+            assert!(
+                mandatory_roots.contains(&InputEvidenceKey::new(
+                    InputEvidenceFamily::Message,
+                    &result.id,
+                )),
+                "first Host Task publication must expose unsettled Command result root"
+            );
+            assert!(
+                !mandatory_roots.contains(&InputEvidenceKey::new(
+                    InputEvidenceFamily::Message,
+                    &source.id,
+                )),
+                "old Command source must resolve via first Host Task publication QualifiedCurrent parent Turn closure"
+            );
+            let interrupted_sources = mandatory_roots
+                .iter()
+                .filter(|key| key.family == InputEvidenceFamily::Message)
+                .map(|key| key.id.clone())
+                .collect();
+            let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
+                agent_id: owner.agent_id().to_owned(),
+                identity_incarnation: root.token.identity_incarnation,
+            };
+            let request = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
+                query: None,
+                windows: Vec::new(),
+                mandatory_roots,
+                interrupted_sources,
+                selected_completion_brief_ids: Default::default(),
+                record_limit: 4096,
+                byte_limit: 4 * 1024 * 1024,
+            };
+            let inputs = runtime.runtime_db().read_for_preparation(|tx| {
+                let scope_read = crate::runtime_db::context_inputs::ContextDurableRead::new(
+                    tx,
+                    &scope.agent_id,
+                )
+                .scope_read()?;
+                anyhow::ensure!(
+                    scope_read.facts().state.as_deref() == Some(root.state.as_ref())
+                        && scope_read.facts().control_revision.is_some(),
+                    "first Host publication State drifted before scoped input verification"
+                );
+                let crate::runtime_db::input_evidence_snapshot::InputEvidenceBootstrapSnapshot::Current(
+                    snapshot,
+                ) = crate::runtime_db::input_evidence_snapshot::load_input_evidence_snapshot_tx(
+                    tx, &scope, &request,
+                )?
+                else {
+                    anyhow::bail!("Command test scope retired");
+                };
+                snapshot.resident.capture_for_request(&request)
+            })?;
+            assert!(inputs
+                .lookup(&InputEvidenceKey::new(
+                    InputEvidenceFamily::Message,
+                    &source.id
+                ))?
+                .is_some());
             inputs.execution_interrupted_attempts_for_source(&result.id)?;
             assert!(root.work.is_some() && root.tasks.is_some() && root.scheduling.is_some());
             assert_eq!(

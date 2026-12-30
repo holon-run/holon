@@ -46,6 +46,35 @@ use crate::types::{
 use crate::types::{BriefKind, BriefRecord};
 use holon_domain::conversation::{ModelRequestEvidence, ModelRequestStatus, ModelSwitchEvidence};
 
+fn interjection_scoped_input_roots(
+    state: &crate::types::AgentState,
+    candidate_message_id: Option<&str>,
+    mut roots: std::collections::BTreeSet<
+        crate::runtime::resident_input_evidence::InputEvidenceKey,
+    >,
+) -> std::collections::BTreeSet<crate::runtime::resident_input_evidence::InputEvidenceKey> {
+    use crate::runtime::resident_input_evidence::{
+        InputEvidenceFamily as Family, InputEvidenceKey as Key,
+    };
+    if let Some(turn_id) = &state.current_turn_id {
+        roots.insert(Key::new(Family::Turn, turn_id));
+    }
+    if let Some(binding) = &state.current_execution_binding {
+        roots.insert(Key::new(Family::Message, &binding.source_message_id));
+        roots.insert(Key::new(Family::Turn, &binding.turn_id));
+        if let Some(attempt_id) = &binding.activation_id {
+            roots.insert(Key::new(Family::Attempt, attempt_id));
+        }
+        if let Some(work_item_id) = &binding.work_item_id {
+            roots.insert(Key::new(Family::WorkExecution, work_item_id));
+        }
+    }
+    if let Some(message_id) = candidate_message_id {
+        roots.insert(Key::new(Family::Message, message_id));
+    }
+    roots
+}
+
 use super::completion::{
     command_batch_preview_field, command_cost_field, command_display_field, command_preview_field,
     completion_report_texts_by_tool_id, envelope_completes_work_item,
@@ -2723,37 +2752,11 @@ impl RuntimeHandle {
         {
             return Ok(false);
         }
-        let mut roots = guard.context_input_evidence_policy()?.0;
-        if let Some(turn_id) = guard.state.current_turn_id.as_deref() {
-            roots.insert(
-                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,
-                    turn_id,
-                ),
-            );
-        }
-        if let Some(binding) = guard.state.current_execution_binding.as_ref() {
-            roots.insert(
-                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
-                    &binding.source_message_id,
-                ),
-            );
-            roots.insert(
-                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,
-                    &binding.turn_id,
-                ),
-            );
-            if let Some(attempt_id) = binding.activation_id.as_deref() {
-                roots.insert(
-                    crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-                        crate::runtime::resident_input_evidence::InputEvidenceFamily::Attempt,
-                        attempt_id,
-                    ),
-                );
-            }
-        }
+        let roots = interjection_scoped_input_roots(
+            &guard.state,
+            None,
+            guard.context_input_evidence_policy()?.0,
+        );
         let inputs = guard.capture_scoped_input_roots_read(
             "turn.cooling_interjection_inputs",
             roots,
@@ -2888,43 +2891,11 @@ impl RuntimeHandle {
                     };
                     let message = source.message.as_ref();
                     let expected_state = guard.state.clone();
-                    let mut roots = guard.context_input_evidence_policy()?.0;
-                    roots.insert(
-                        crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-                            crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
-                            &message.id,
-                        ),
+                    let roots = interjection_scoped_input_roots(
+                        &expected_state,
+                        Some(&message.id),
+                        guard.context_input_evidence_policy()?.0,
                     );
-                    if let Some(turn_id) = expected_state.current_turn_id.as_deref() {
-                        roots.insert(
-                            crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-                                crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,
-                                turn_id,
-                            ),
-                        );
-                    }
-                    if let Some(binding) = expected_state.current_execution_binding.as_ref() {
-                        roots.insert(
-                            crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-                                crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
-                                &binding.source_message_id,
-                            ),
-                        );
-                        roots.insert(
-                            crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-                                crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,
-                                &binding.turn_id,
-                            ),
-                        );
-                        if let Some(attempt_id) = binding.activation_id.as_deref() {
-                            roots.insert(
-                                crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-                                    crate::runtime::resident_input_evidence::InputEvidenceFamily::Attempt,
-                                    attempt_id,
-                                ),
-                            );
-                        }
-                    }
                     let inputs = guard.capture_scoped_input_roots_read(
                         "turn.operator_interjection_inputs",
                         roots,

@@ -90,7 +90,7 @@ fn request(head_id: &str) -> crate::runtime_db::input_evidence_snapshot::InputEv
 fn completion_absence_is_private_to_its_exact_path_and_lookup_stays_unprepared() {
     let head = head("head");
     let source = source();
-    let resident = ResidentInputEvidence::bootstrap(
+    let resident = ValidatedInputEvidenceCut::bootstrap(
         scope(),
         vec![head.clone(), source.clone()],
         coverage(&head, &source),
@@ -116,7 +116,7 @@ fn the_selected_head_itself_stays_strict_when_independently_mandatory() {
     let source = source();
     let mut prepared = coverage(&head, &source);
     prepared.mandatory_roots.insert(head.locator.key.clone());
-    assert!(ResidentInputEvidence::bootstrap(scope(), vec![head, source], prepared).is_err());
+    assert!(ValidatedInputEvidenceCut::bootstrap(scope(), vec![head, source], prepared).is_err());
 }
 
 #[test]
@@ -128,10 +128,12 @@ fn another_owning_brief_to_the_same_transcript_cannot_borrow_completion_absence(
     prepared
         .mandatory_roots
         .insert(strict_owner.locator.key.clone());
-    assert!(
-        ResidentInputEvidence::bootstrap(scope(), vec![head, source, strict_owner], prepared)
-            .is_err()
-    );
+    assert!(ValidatedInputEvidenceCut::bootstrap(
+        scope(),
+        vec![head, source, strict_owner],
+        prepared
+    )
+    .is_err());
 }
 #[test]
 fn ordinary_history_window_keeps_the_same_transcript_strict() {
@@ -144,7 +146,7 @@ fn ordinary_history_window_keeps_the_same_transcript_strict() {
         is_exhaustive: true,
         keys: vec![source.locator.key.clone()],
     });
-    assert!(ResidentInputEvidence::bootstrap(scope(), vec![head, source], prepared).is_err());
+    assert!(ValidatedInputEvidenceCut::bootstrap(scope(), vec![head, source], prepared).is_err());
 }
 #[test]
 fn pruned_or_rewritten_source_cannot_satisfy_an_absence_observation() {
@@ -155,7 +157,7 @@ fn pruned_or_rewritten_source_cannot_satisfy_an_absence_observation() {
         InputEvidenceFamily::Message,
         "missing-message",
     ));
-    assert!(ResidentInputEvidence::bootstrap(
+    assert!(ValidatedInputEvidenceCut::bootstrap(
         scope(),
         vec![head.clone(), source.clone()],
         prepared
@@ -164,36 +166,12 @@ fn pruned_or_rewritten_source_cannot_satisfy_an_absence_observation() {
     let prepared = coverage(&head, &source);
     let mut rewritten = source.as_ref().clone();
     rewritten.locator.revision += 1;
-    assert!(
-        ResidentInputEvidence::bootstrap(scope(), vec![head, Arc::new(rewritten)], prepared)
-            .is_err()
-    );
-}
-#[test]
-fn source_commit_invalidates_completion_preparation_instead_of_reusing_old_absence() {
-    let head = head("head");
-    let source = source();
-    let resident = ResidentInputEvidence::bootstrap(
+    assert!(ValidatedInputEvidenceCut::bootstrap(
         scope(),
-        vec![head.clone(), source.clone()],
-        coverage(&head, &source),
+        vec![head, Arc::new(rewritten)],
+        prepared
     )
-    .unwrap();
-    let mut revised = source.as_ref().clone();
-    revised.locator.revision += 1;
-    revised.locator.content_digest = "b".repeat(64);
-    let delta = CommittedInputEvidenceDelta {
-        records: vec![Arc::new(revised)],
-        ..Default::default()
-    };
-    assert!(resident
-        .with_committed(&delta, BTreeSet::from([head.locator.key.clone()]))
-        .unwrap()
-        .is_none());
-    assert!(
-        resident.capture_for_request(&request("head")).is_ok(),
-        "old capture remains coherent and immutable"
-    );
+    .is_err());
 }
 
 #[test]
@@ -213,15 +191,18 @@ fn newly_committed_completion_head_reuses_its_resident_strict_closure() {
     prepared.completion_source_observations.clear();
     prepared.mandatory_roots.insert(source.locator.key.clone());
     let original =
-        ResidentInputEvidence::bootstrap(scope(), vec![source.clone()], prepared).unwrap();
-    let delta = CommittedInputEvidenceDelta {
-        records: vec![head.clone()],
-        ..Default::default()
-    };
-    let mut resident = original
-        .with_committed(&delta, BTreeSet::from([head.locator.key.clone()]))
-        .unwrap()
-        .unwrap();
+        ValidatedInputEvidenceCut::bootstrap(scope(), vec![source.clone()], prepared.clone())
+            .unwrap();
+    let mut resident_prepared = prepared;
+    resident_prepared
+        .mandatory_roots
+        .insert(head.locator.key.clone());
+    let mut resident = ValidatedInputEvidenceCut::bootstrap(
+        scope(),
+        vec![head.clone(), source.clone()],
+        resident_prepared,
+    )
+    .unwrap();
     assert!(!resident
         .coverage()
         .selected_completion_brief_ids
@@ -240,7 +221,7 @@ fn newly_committed_completion_head_reuses_its_resident_strict_closure() {
         is_exhaustive: true,
         keys: vec![head.locator.key.clone()],
     });
-    let window_resident = ResidentInputEvidence::bootstrap(
+    let window_resident = ValidatedInputEvidenceCut::bootstrap(
         scope(),
         vec![head.clone(), source.clone()],
         window_coverage,
@@ -278,7 +259,7 @@ fn newly_committed_completion_head_reuses_its_resident_strict_closure() {
 fn newly_selected_head_cannot_borrow_another_heads_source_absence() {
     let head = head("old-head");
     let source = source();
-    let mut resident = ResidentInputEvidence::bootstrap(
+    let mut resident = ValidatedInputEvidenceCut::bootstrap(
         scope(),
         vec![head.clone(), source.clone()],
         coverage(&head, &source),
@@ -314,7 +295,7 @@ fn completion_bodies_are_retained_until_resident_and_request_pins_are_released()
     let prepared = coverage(&head, &source);
     let budget =
         InputEvidenceBudgetLedger::new(crate::config::StateMemoryLimits::default()).unwrap();
-    let resident = ResidentInputEvidence::bootstrap(scope(), vec![head, source], prepared)
+    let resident = ValidatedInputEvidenceCut::bootstrap(scope(), vec![head, source], prepared)
         .unwrap()
         .with_budget(budget)
         .unwrap();

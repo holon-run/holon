@@ -806,7 +806,7 @@ async fn timer_known_publication_recovery_preserves_compound_queue_and_cancel() 
             .fire_count,
         1
     );
-    let mut mutation = runtime.begin_mutation().await.unwrap();
+    let mutation = runtime.begin_mutation().await.unwrap();
     assert_eq!(mutation.state.pending, 1);
     assert_eq!(mutation.queue.len(), 1);
     let message_id = mutation.queue.selections().next().unwrap().id.clone();
@@ -814,11 +814,16 @@ async fn timer_known_publication_recovery_preserves_compound_queue_and_cancel() 
         crate::runtime::resident_input_evidence::InputEvidenceFamily::Message,
         &message_id,
     );
-    mutation
-        .prepare_owner_inputs([message_key.clone()].into(), Default::default())
-        .await
+    let inputs = mutation
+        .capture_scoped_input_roots_read(
+            "test.waiting.mutation",
+            [message_key.clone()].into(),
+            Default::default(),
+            false,
+            None,
+            None,
+        )
         .unwrap();
-    let inputs = mutation.capture_input_evidence().unwrap();
     assert!(inputs.lookup(&message_key).unwrap().is_some());
     drop(inputs);
     let work = mutation

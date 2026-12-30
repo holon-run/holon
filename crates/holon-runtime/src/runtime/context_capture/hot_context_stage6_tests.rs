@@ -102,7 +102,7 @@ async fn strip_resident_input_evidence(runtime: &RuntimeHandle) -> Result<()> {
         old.scheduling.clone(),
     )?;
     let stripped = owner.publish(old.state.clone())?;
-    assert!(stripped.input_evidence.is_none());
+    assert!(stripped.scheduler_observer.is_none());
     Ok(())
 }
 
@@ -177,38 +177,24 @@ async fn hot_admission_and_execution_complete_turns_without_resident_input_evide
     let _turn1 = run_operator_turn(&runtime, &agent_id, "STAGE6_USER_ONE_111").await?;
     let _turn2 = run_operator_turn(&runtime, &agent_id, "STAGE6_USER_TWO_222").await?;
     assert_eq!(provider.call_count(), 2);
-    // Stage 6 preserves only the narrow observer slice (`RecentBriefs(17)` + active
-    // frontier) so memory-only observers (`operator_state`, `agent_summary`)
-    // succeed without hydrating historical Transcript, Turn, Tool, or Operator windows.
+    // Stage 6/7 preserves only bounded `SchedulerObserverFacts` (`<= 17` recent
+    // briefs + active work execution records) so memory-only observers
+    // (`operator_state`, `agent_summary`) succeed without storing any resident
+    // Turn, Transcript, Tool, or Message history on `AgentSnapshot`.
     let post_turn_state = runtime.operator_state_read_projection(10, 10).await?;
     assert_eq!(post_turn_state.agent.agent.id, agent_id);
-    if let Some(observer_inputs) = runtime
+    if let Some(observer) = runtime
         .inner
         .mutation_owner
         .capture()?
         .unwrap()
-        .input_evidence
+        .scheduler_observer
         .as_ref()
     {
-        use crate::runtime::resident_input_evidence::InputWindowSelector;
-        let captured = observer_inputs.capture()?;
-        assert!(captured
-            .window(
-                &InputWindowSelector::RecentBriefs,
-                crate::runtime::scheduler::SCHEDULER_BRIEF_LIMIT,
-            )
-            .is_ok());
-        for unhydrated_window in [
-            InputWindowSelector::RecentTranscript,
-            InputWindowSelector::GlobalTurns,
-            InputWindowSelector::RecentTools,
-            InputWindowSelector::TrustedOperator,
-        ] {
-            assert!(
-                captured.window(&unhydrated_window, 1).is_err(),
-                "context history window {unhydrated_window:?} must not be hydrated onto AgentSnapshot.input_evidence in Stage 6"
-            );
-        }
+        assert!(
+            observer.recent_briefs.len() <= crate::runtime::scheduler::SCHEDULER_BRIEF_LIMIT,
+            "SchedulerObserverFacts.recent_briefs must stay bounded to SCHEDULER_BRIEF_LIMIT"
+        );
     }
 
     // Pause the run loop and strip `AgentSnapshot.input_evidence` to verify
@@ -236,7 +222,7 @@ async fn hot_admission_and_execution_complete_turns_without_resident_input_evide
     // 1. Warm Admission first, then claim & start the turn while
     //    `AgentSnapshot.input_evidence == None`.
     let pre_claim_root = runtime.inner.mutation_owner.capture()?.unwrap();
-    assert!(pre_claim_root.input_evidence.is_none());
+    assert!(pre_claim_root.scheduler_observer.is_none());
     let warm_proj = runtime
         .prepare_input_projection(
             &accepted,
@@ -862,7 +848,7 @@ async fn long_history_2000_turn_stage6_execution_cut_meets_o1_watermark_page_rea
             old.scheduling.clone(),
         )?;
         let published = owner.publish(updated_state)?;
-        assert!(published.input_evidence.is_none());
+        assert!(published.scheduler_observer.is_none());
     }
 
     // 1. Prove `PreviewDeletionFence::observe_tx` (`deleted_turn_watermark_tx`) is
@@ -1520,4 +1506,246 @@ async fn transport_dispatch_guard_blocks_http_send_and_retries_after_outer_check
     }
 
     Ok(())
+}
+
+#[tokio::test]
+async fn stage7_retired_resident_input_evidence_preserves_bounded_observers_prune_eviction_and_4976_eager_startup_validation(
+) -> Result<()> {
+    use crate::runtime_db::{
+        input_evidence_snapshot::ConstructorQuarantineSource, retention::RuntimeDbRetentionPolicy,
+    };
+    use crate::types::{BriefKind, BriefRecord};
+
+    let (_home, host, runtime, _provider) =
+        stage6_host(["STAGE7_REPLY_ONE", "STAGE7_REPLY_TWO"]).await?;
+    let agent_id = runtime.agent_id().await?;
+    let _turn1 = run_operator_turn(&runtime, &agent_id, "STAGE7_USER_ONE").await?;
+    let turn2 = run_operator_turn(&runtime, &agent_id, "STAGE7_USER_TWO").await?;
+
+    // 1. Emit `SCHEDULER_BRIEF_LIMIT + 5` briefs through the owned external
+    //    evidence commit path and verify `AgentSnapshot.scheduler_observer` stays
+    //    strictly capped at the newest `SCHEDULER_BRIEF_LIMIT` chronological briefs.
+    let cap = crate::runtime::scheduler::SCHEDULER_BRIEF_LIMIT;
+    let base_time = Utc::now() + chrono::Duration::seconds(1);
+    let mut emitted_ids = Vec::new();
+    for idx in 0..(cap + 5) {
+        let mut brief = BriefRecord::new(
+            &agent_id,
+            BriefKind::Result,
+            format!("stage7-brief-{idx:02}"),
+            None,
+            None,
+        );
+        brief.id = format!("brief:stage7-{idx:02}");
+        brief.created_at = base_time + chrono::Duration::seconds(idx as i64);
+        emitted_ids.push(brief.id.clone());
+        runtime.persist_brief(&brief).await?;
+    }
+
+    let root = runtime
+        .inner
+        .mutation_owner
+        .capture()?
+        .context("expected ready AgentSnapshot")?;
+    let observer = root
+        .scheduler_observer
+        .as_ref()
+        .context("expected ready SchedulerObserverFacts")?;
+    assert_eq!(
+        observer.recent_briefs.len(),
+        cap,
+        "SchedulerObserverFacts must cap recent_briefs to SCHEDULER_BRIEF_LIMIT"
+    );
+    let retained_ids: Vec<String> = observer
+        .recent_briefs
+        .iter()
+        .map(|brief| brief.id.clone())
+        .collect();
+    let total_briefs = retention_expected_tail_start(emitted_ids.len(), cap);
+    assert_eq!(retained_ids.as_slice(), &emitted_ids[total_briefs..]);
+
+    // 2. Verify `acquire_operator_state_read_projection_scoped` and
+    //    `child_summary_from_root` execute with ZERO thread-local SQLite reader
+    //    checkouts and ZERO preparation/writer admissions even while `MutationOwner`
+    //    is held, and `host.local_agent_summary` succeeds cleanly afterward.
+    {
+        let _refresh = runtime.hold_resource_refresh_for_test().await?;
+        let db = runtime.runtime_db().clone();
+        let prep_before = db.preparation_pool_stats_for_tests().checkout_attempts;
+        let writer = db.reader_pool_writer_weak_for_tests().upgrade().unwrap();
+        let writes_before = writer.write_channel_admissions_for_tests()?;
+
+        let _held = runtime.inner.mutation_owner.reserve().await?;
+        let runtime_clone = runtime.clone();
+        let db_clone = db.clone();
+        let root_clone = root.clone();
+        let handle = tokio::runtime::Handle::current();
+        let (proj, child_obs, denied_attempts) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let denied = crate::diagnostics::io_probe::DenyResourceReaders::new();
+                let proj = runtime_clone
+                    .acquire_operator_state_read_projection_scoped(10, 10, &db_clone, &handle)?;
+                let child_obs = runtime_clone.child_summary_from_root(&root_clone, &db_clone)?;
+                Ok((proj, child_obs, denied.attempts()))
+            })
+            .await??;
+        assert_eq!(proj.agent.agent.id, agent_id);
+        assert_eq!(child_obs.state.id, agent_id);
+        assert_eq!(
+            observer.observability_briefs().len(),
+            16,
+            "SchedulerObserverFacts exposes bounded top-16 observability briefs"
+        );
+        assert_eq!(
+            denied_attempts, 0,
+            "memory-only observers must not check out SQLite resource readers"
+        );
+        assert_eq!(
+            db.preparation_pool_stats_for_tests().checkout_attempts,
+            prep_before,
+            "memory-only observers must not check out preparation SQLite readers"
+        );
+        assert_eq!(
+            writer.write_channel_admissions_for_tests()?,
+            writes_before,
+            "memory-only observers must not admit SQLite writer jobs"
+        );
+    }
+    let summary = host.local_agent_summary(&agent_id).await?;
+    assert_eq!(summary.agent.id, agent_id);
+
+    // 3. Seed an aged unreferenced transcript entry, warm it into
+    //    `VersionedEvidenceCache`, run an online retention pass, and verify
+    //    post-commit `VersionedEvidenceCache` explicit eviction.
+    let scope = observer.scope.clone();
+    let mut aged_entry = TranscriptEntry::new(
+        &agent_id,
+        TranscriptEntryKind::IncomingMessage,
+        None,
+        None,
+        serde_json::json!({"text": "aged-stage7-retention-target"}),
+    );
+    aged_entry.id = "transcript:stage7-aged".into();
+    aged_entry.created_at = Utc::now() - chrono::Duration::days(100);
+    let mut fresh_entry = TranscriptEntry::new(
+        &agent_id,
+        TranscriptEntryKind::IncomingMessage,
+        None,
+        None,
+        serde_json::json!({"text": "fresh-stage7-retention-floor"}),
+    );
+    fresh_entry.id = "transcript:stage7-fresh".into();
+    host.runtime_db()
+        .transcript_entries()
+        .append_in_scope(&scope, &aged_entry)?;
+    host.runtime_db()
+        .transcript_entries()
+        .append_in_scope(&scope, &fresh_entry)?;
+
+    let aged_key = crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+        crate::runtime::resident_input_evidence::InputEvidenceFamily::Transcript,
+        &aged_entry.id,
+    );
+    {
+        let mutation = runtime.begin_mutation().await?;
+        let warmed = mutation.capture_scoped_input_roots_read(
+            "stage7.warm_cache",
+            std::collections::BTreeSet::from([aged_key.clone()]),
+            Default::default(),
+            false,
+            None,
+            None,
+        )?;
+        assert!(warmed.lookup(&aged_key)?.is_some());
+    }
+    let evictions_before = host
+        .runtime_db()
+        .evidence_cache()
+        .stats()
+        .evictions_explicit;
+    let report = host
+        .run_scoped_retention_pass(
+            RuntimeDbRetentionPolicy {
+                enabled: true,
+                transcript_entries_days: 1,
+                transcript_entries_min_rows: 1,
+                ..Default::default()
+            },
+            Utc::now(),
+        )
+        .await?;
+    assert!(
+        report.transcript_entries.deleted_rows >= 1,
+        "expected online retention pass to prune aged transcript entries"
+    );
+    assert!(
+        host.runtime_db()
+            .evidence_cache()
+            .stats()
+            .evictions_explicit
+            > evictions_before,
+        "online retention pass must evict pruned keys from VersionedEvidenceCache"
+    );
+
+    // 4. Verify `#4976` eager bootstrap constructor validation is preserved:
+    //    removing a turn's strictly referenced input message without a tombstone
+    //    must eagerly fail startup with `StrictInputEvidenceReferenceMissing`.
+    let turn2_msg_id: String = host.runtime_db().with_read(|conn| {
+        let payload: String = conn.query_row(
+            "SELECT payload_json FROM turn_records WHERE agent_id = ?1 AND turn_id = ?2",
+            rusqlite::params![agent_id, turn2],
+            |row| row.get(0),
+        )?;
+        let record: TurnRecord = serde_json::from_str(&payload)?;
+        record
+            .input_message_ids
+            .into_iter()
+            .next()
+            .context("turn2 input_message_id")
+    })?;
+    let saved_cfg = host.config().as_ref().clone();
+    host.shutdown().await?;
+    drop(runtime);
+    drop(host);
+
+    {
+        let db = crate::runtime_db::RuntimeDb::open_and_migrate(
+            saved_cfg.runtime_db_path(),
+            saved_cfg.runtime_db_lock_path(),
+        )?;
+        db.transaction(|tx| {
+            tx.execute(
+                "DELETE FROM conversation_input_assignments WHERE agent_id = ?1 AND message_id = ?2",
+                rusqlite::params![agent_id, turn2_msg_id],
+            )?;
+            tx.execute(
+                "DELETE FROM queue_entries WHERE agent_id = ?1 AND message_id = ?2",
+                rusqlite::params![agent_id, turn2_msg_id],
+            )?;
+            tx.execute(
+                "DELETE FROM messages WHERE agent_id = ?1 AND message_id = ?2",
+                rusqlite::params![agent_id, turn2_msg_id],
+            )?;
+            Ok(())
+        })?;
+    }
+
+    let lease =
+        crate::runtime_db::RuntimeDbLock::try_lock(saved_cfg.runtime_db_maintenance_lock_path())?;
+    let startup_err =
+        RuntimeHost::prepare_runtime_storage_with_maintenance_lease(&saved_cfg, &lease)
+            .expect_err("#4976 constructor must eagerly validate mandatory roots at startup");
+    let quarantine = startup_err
+        .downcast_ref::<crate::runtime::AgentRecoveryConstructorQuarantine>()
+        .context("expected certified #4976 AgentRecoveryConstructorQuarantine on startup")?;
+    assert_eq!(quarantine.agent_id, agent_id);
+    assert_eq!(
+        quarantine.kind,
+        ConstructorQuarantineSource::StrictInputEvidenceReferenceMissing
+    );
+    Ok(())
+}
+
+fn retention_expected_tail_start(total: usize, limit: usize) -> usize {
+    total.saturating_sub(limit)
 }

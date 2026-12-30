@@ -42,35 +42,53 @@ pub(crate) struct PreparedSchedulerRead {
     pub scheduling_posture: crate::types::AgentPostureProjection,
     pub active_waits: Vec<WaitConditionRecord>,
     pub advisories: Vec<super::super::scheduler::SchedulingAdvisory>,
-    pub observability_briefs:
-        Vec<Arc<super::super::resident_input_evidence::QualifiedInputEvidence>>,
+    pub observability_briefs: Vec<Arc<BriefRecord>>,
+}
+
+pub(crate) struct ObserverSchedulerRead {
+    pub state: Arc<AgentState>,
+    pub projection: SchedulerProjection,
+    pub(in crate::runtime) triggers: super::super::scheduling_reads::OwnedSchedulingTriggers,
+    pub work: CapturedWork,
+    pub scheduling: super::super::resident_scheduling::CapturedScheduling,
+    pub tasks: super::super::resident_task::CapturedTasks,
+    pub scheduling_posture: crate::types::AgentPostureProjection,
+    pub active_waits: Vec<WaitConditionRecord>,
+    pub advisories: Vec<super::super::scheduler::SchedulingAdvisory>,
+    pub observability_briefs: Vec<Arc<BriefRecord>>,
 }
 
 pub(crate) struct ColdSchedulerFacts {
     pub projection: SchedulerProjection,
     pub posture: crate::types::AgentPostureProjection,
     pub active_waits: Vec<WaitConditionRecord>,
-    pub briefs: Vec<Arc<super::super::resident_input_evidence::QualifiedInputEvidence>>,
+    pub briefs: Vec<Arc<BriefRecord>>,
+}
+
+fn active_state_work_queue_for(
+    state: &AgentState,
+    work: &CapturedWork,
+    triggers: &[ExternalTriggerRecord],
+) -> Result<(super::super::resident_work::StateWorkQueue, usize)> {
+    let mut ranked = work.active_state_work_ranks(state, triggers)?;
+    let total = ranked.len();
+    if let Some(index) = ranked
+        .iter()
+        .position(|rank| state.current_work_item_id.as_deref() == Some(rank.work_item.id.as_str()))
+    {
+        ranked[..=index].rotate_right(1);
+    }
+    ranked.truncate(super::super::resident_work::STATE_ACTIVE_WORK_ITEM_LIMIT);
+    let queue = work.state_work_queue_from_ranks(state, triggers, &ranked)?;
+    Ok((queue, total))
 }
 
 impl PreparedSchedulerRead {
+    #[cfg(test)]
     pub(in crate::runtime) fn active_state_work_queue(
         &self,
     ) -> Result<(super::super::resident_work::StateWorkQueue, usize)> {
-        let mut ranked = self
-            .work
-            .active_state_work_ranks(&self.state, &self.triggers.records)?;
-        let total = ranked.len();
-        if let Some(index) = ranked.iter().position(|rank| {
-            self.state.current_work_item_id.as_deref() == Some(rank.work_item.id.as_str())
-        }) {
-            ranked[..=index].rotate_right(1);
-        }
-        ranked.truncate(super::super::resident_work::STATE_ACTIVE_WORK_ITEM_LIMIT);
-        let queue =
-            self.work
-                .state_work_queue_from_ranks(&self.state, &self.triggers.records, &ranked)?;
-        Ok((queue, total))
+        active_state_work_queue_for(&self.state, &self.work, &self.triggers.records)
     }
 
     pub(crate) fn into_cold_facts(self) -> Result<(ColdSchedulerFacts, CapturedScheduling)> {
@@ -83,6 +101,14 @@ impl PreparedSchedulerRead {
             },
             self.scheduling,
         ))
+    }
+}
+
+impl ObserverSchedulerRead {
+    pub(in crate::runtime) fn active_state_work_queue(
+        &self,
+    ) -> Result<(super::super::resident_work::StateWorkQueue, usize)> {
+        active_state_work_queue_for(&self.state, &self.work, &self.triggers.records)
     }
 }
 
@@ -238,6 +264,9 @@ impl RuntimeMutation {
         }
         self.prepare_owner_scheduling_only_request(&SchedulingCaptureRequest::current())
             .await?;
+        if self.scheduler_observer.is_none() {
+            self.prepare_owner_scheduler_observer().await?;
+        }
         {
             let tasks = super::super::task_reads::scheduler_task_request(
                 &request,
@@ -309,6 +338,11 @@ impl RuntimeMutation {
             byte_limit,
         };
 
+        let root = self.capture_published_root()?;
+        anyhow::ensure!(
+            root.state.as_ref() == &self.candidate.state,
+            "scheduler preparation cannot read a private candidate"
+        );
         let task_request = super::super::task_reads::scheduler_task_request(
             &request,
             root.tasks.as_ref().map(|tasks| tasks.coverage()),
@@ -455,13 +489,6 @@ impl RuntimeMutation {
                 && current.token.owner_epoch == self.reservations[self.primary_index].owner_epoch(),
             "scheduler preparation reservation/publication generation differs"
         );
-        if self.input_evidence.is_none() {
-            self.prepare_narrow_observer_inputs_with_interrupted(
-                input_request.mandatory_roots.clone(),
-                input_request.interrupted_sources.clone(),
-            )
-            .await?;
-        }
 
         let mut read = derive_scheduler_read(
             SchedulerReadDomains {
@@ -487,14 +514,14 @@ impl RuntimeMutation {
         &self,
         request: &WorkCaptureRequest,
         now: chrono::DateTime<Utc>,
-    ) -> Result<PreparedSchedulerRead> {
+    ) -> Result<ObserverSchedulerRead> {
         self.capture_scheduler_read_inner(request, now, SchedulerAdapterRoot::Revalidate)
     }
 
     fn capture_child_observability_read(
         &self,
         now: chrono::DateTime<Utc>,
-    ) -> Result<PreparedSchedulerRead> {
+    ) -> Result<ObserverSchedulerRead> {
         self.capture_scheduler_read_inner(
             &WorkCaptureRequest::current(),
             now,
@@ -507,37 +534,13 @@ impl RuntimeMutation {
         request: &WorkCaptureRequest,
         now: chrono::DateTime<Utc>,
         adapter_root: SchedulerAdapterRoot<'_>,
-    ) -> Result<PreparedSchedulerRead> {
-        self.capture_scheduler_read_with_request(request, None, None, now, adapter_root)
-    }
-
-    fn capture_scheduler_read_with_request(
-        &self,
-        request: &WorkCaptureRequest,
-        input_request: Option<&InputEvidenceLoadRequest>,
-        recovery_source_ids: Option<&BTreeSet<String>>,
-        now: chrono::DateTime<Utc>,
-        adapter_root: SchedulerAdapterRoot<'_>,
-    ) -> Result<PreparedSchedulerRead> {
+    ) -> Result<ObserverSchedulerRead> {
         let root = self.capture_published_root()?;
-        let ordinary_request;
-        let input_request = match input_request {
-            Some(request) => request,
-            None => {
-                let inputs = root
-                    .input_evidence
-                    .as_ref()
-                    .context("scheduler Input domain is unpublished")?;
-                ordinary_request = self.runtime.scheduler_input_request(inputs)?;
-                &ordinary_request
-            }
-        };
         self.runtime.capture_scheduler_read_from_root(
             root.as_ref(),
             self.queue.len(),
             request,
-            Some(input_request),
-            recovery_source_ids,
+            None,
             now,
             adapter_root,
         )
@@ -549,7 +552,7 @@ impl RuntimeHandle {
         &self,
         root: &super::super::resident_state::AgentSnapshot,
         now: chrono::DateTime<Utc>,
-    ) -> Result<PreparedSchedulerRead> {
+    ) -> Result<ObserverSchedulerRead> {
         self.capture_observer_scheduler_from_root(root, now, SchedulerAdapterRoot::PublishedState)
     }
 
@@ -557,7 +560,7 @@ impl RuntimeHandle {
         &self,
         root: &super::super::resident_state::AgentSnapshot,
         now: chrono::DateTime<Utc>,
-    ) -> Result<PreparedSchedulerRead> {
+    ) -> Result<ObserverSchedulerRead> {
         self.capture_observer_scheduler_from_root(root, now, SchedulerAdapterRoot::PublishedCurrent)
     }
 
@@ -566,7 +569,7 @@ impl RuntimeHandle {
         root: &super::super::resident_state::AgentSnapshot,
         now: chrono::DateTime<Utc>,
         db: &RuntimeDb,
-    ) -> Result<PreparedSchedulerRead> {
+    ) -> Result<ObserverSchedulerRead> {
         let mut refreshed_root = None;
         for attempt in 0..=CHILD_OBSERVER_PUBLICATION_RETRIES {
             let read_root = refreshed_root.as_deref().unwrap_or(root);
@@ -607,74 +610,25 @@ impl RuntimeHandle {
         root: &super::super::resident_state::AgentSnapshot,
         now: chrono::DateTime<Utc>,
         adapter_root: SchedulerAdapterRoot<'_>,
-    ) -> Result<PreparedSchedulerRead> {
-        let scope = root
-            .work
-            .as_ref()
-            .ok_or(super::super::resident_work::WorkReadError::IncompleteLive)?
-            .scope();
-        let read = (|| {
-            let inputs = root.input_evidence.as_ref().ok_or_else(|| {
-                self.inner
-                    .runtime_db
-                    .unprepared_input_domain_error(scope, "State scheduler input domain")
-            })?;
-            let input_request = self.scheduler_input_request(inputs)?;
-            self.capture_scheduler_read_from_root(
+    ) -> Result<ObserverSchedulerRead> {
+        let read = self
+            .capture_scheduler_read_from_root(
                 root,
                 root.state.pending,
                 &WorkCaptureRequest::current(),
-                Some(&input_request),
                 None,
                 now,
                 adapter_root,
             )
-        })()
-        .map_err(|error| {
-            // A synchronous observer cannot prepare the owner; keep the typed
-            // preparation debt retryable instead of leaking it as `unknown`.
-            crate::runtime::operator_state::normalize_state_publication_error(
-                error,
-                &self.inner.runtime_db,
-            )
-        })?;
+            .map_err(|error| {
+                // A synchronous observer cannot prepare the owner; keep the typed
+                // preparation debt retryable instead of leaking it as `unknown`.
+                crate::runtime::operator_state::normalize_state_publication_error(
+                    error,
+                    &self.inner.runtime_db,
+                )
+            })?;
         Ok(read)
-    }
-
-    fn scheduler_input_limits(&self) -> Result<(BTreeSet<Key>, usize, usize)> {
-        let limits = self.inner.input_evidence_budget.limits();
-        Ok((
-            Default::default(),
-            usize::try_from(limits.record_limit)?,
-            usize::try_from(
-                limits
-                    .history_per_agent_bytes
-                    .checked_add(limits.pending_per_agent_bytes)
-                    .context("input evidence byte limit overflow")?,
-            )?,
-        ))
-    }
-
-    fn scheduler_input_request(
-        &self,
-        inputs: &super::super::resident_input_evidence::ResidentInputEvidence,
-    ) -> Result<InputEvidenceLoadRequest> {
-        let (_, record_limit, byte_limit) = self.scheduler_input_limits()?;
-        let mut windows = Vec::new();
-        super::super::scheduler::include_scheduler_brief_window(&mut windows);
-        let mut input_request = InputEvidenceLoadRequest {
-            query: None,
-            windows,
-            mandatory_roots: Default::default(),
-            interrupted_sources: Default::default(),
-            selected_completion_brief_ids: Default::default(),
-            record_limit,
-            byte_limit,
-        };
-        // Every scheduler observation owns the live frontier and its Brief window,
-        // not the unrelated Context history kept on the same publication.
-        input_request.extend_admitted_roots(|| inputs.scheduler_execution_roots())?;
-        Ok(input_request)
     }
 
     fn capture_scheduler_read_from_root(
@@ -682,16 +636,15 @@ impl RuntimeHandle {
         root: &super::super::resident_state::AgentSnapshot,
         queue_len: usize,
         request: &WorkCaptureRequest,
-        input_request: Option<&InputEvidenceLoadRequest>,
         recovery_source_ids: Option<&BTreeSet<String>>,
         now: chrono::DateTime<Utc>,
         adapter_root: SchedulerAdapterRoot<'_>,
-    ) -> Result<PreparedSchedulerRead> {
+    ) -> Result<ObserverSchedulerRead> {
         let scope = super::super::resident_input_evidence::InputEvidenceScope {
             agent_id: self.inner.mutation_owner.agent_id().to_owned(),
             identity_incarnation: self.inner.identity_incarnation,
         };
-        // Task/Work/Input/State all come from one final publication.
+        // Task/Work/Observer/State all come from one final publication.
         let task_request = super::super::task_reads::scheduler_task_request(
             request,
             root.tasks.as_ref().map(|tasks| tasks.coverage()),
@@ -706,19 +659,14 @@ impl RuntimeHandle {
                 .coverage()
                 .recovery_sources_prepared_at(&task_request.recovery_source_ids, Some(now))?;
         }
-        let (state, work, inputs, mut tasks) = root.capture_scheduler_task_domains(
-            &self.inner.runtime_db,
-            &scope,
-            request,
-            input_request,
-            &task_request,
-        )?;
+        let (state, work, observer, mut tasks) =
+            root.capture_scheduler_task_domains(&scope, request, &task_request)?;
         // Freeze the consumer's clock in this owned view, not the resident root.
         if !task_request.recovery_source_ids.is_empty() {
             tasks.coverage.recovery_at = Some(now);
         }
         anyhow::ensure!(
-            work.scope == scope && inputs.scope == scope && tasks.scope == scope,
+            work.scope == scope && observer.belongs_to(&scope) && tasks.scope == scope,
             "scheduler domains differ"
         );
         let scheduling = super::super::scheduling_reads::SchedulingReadSnapshot {
@@ -821,19 +769,16 @@ impl RuntimeHandle {
                 self.inner.runtime_db.read_for_preparation(read_metadata)?
             }
         };
-        derive_scheduler_read(
-            SchedulerReadDomains {
-                state,
-                work,
-                inputs,
-                tasks,
-                scheduling: scheduling.scheduling,
-            },
+        derive_observer_scheduler_read(
+            state,
+            work,
+            &observer,
+            tasks,
+            scheduling.scheduling,
             request,
             queue_len,
             now,
             (has_interrupted_replay, has_queued_input, latest_error),
-            &self.inner.input_evidence_budget,
         )
     }
 }
@@ -909,7 +854,8 @@ impl RuntimeHandle {
 fn preview_scheduler_needs_domains(error: &anyhow::Error) -> bool {
     use super::super::{
         resident_input_evidence::InputEvidenceReadError, resident_scheduling::SchedulingReadError,
-        resident_task::TaskReadError, resident_work::WorkReadError,
+        resident_state::SchedulerObserverReadError, resident_task::TaskReadError,
+        resident_work::WorkReadError,
     };
     use crate::runtime_db::input_evidence_snapshot::InputEvidenceSnapshotError;
     matches!(
@@ -921,12 +867,12 @@ fn preview_scheduler_needs_domains(error: &anyhow::Error) -> bool {
     ) || matches!(
         error.downcast_ref::<SchedulingReadError>(),
         Some(SchedulingReadError::IncompleteLive | SchedulingReadError::NeedsHistory)
-    ) || error.is::<InputEvidenceReadError>()
+    ) || error.is::<SchedulerObserverReadError>()
+        || error.is::<InputEvidenceReadError>()
         || matches!(
             error.downcast_ref::<InputEvidenceSnapshotError>(),
             Some(
                 InputEvidenceSnapshotError::NeedsPreparation { .. }
-                    | InputEvidenceSnapshotError::NotPreparedYet { .. }
                     | InputEvidenceSnapshotError::PreparationFailed { .. }
             )
         )
@@ -998,21 +944,10 @@ impl RuntimeMutation {
             .await?;
         self.prepare_owner_task_request(&TaskCaptureRequest::current())
             .await?;
-        if let Some(inputs) = &self.input_evidence {
-            let request = self.runtime.scheduler_input_request(inputs)?;
-            let limit = self
-                .runtime
-                .inner
-                .config_snapshot
-                .load()
-                .base_context_config
-                .recent_episode_candidates;
-            self.prepare_owner_input_request(&request, limit).await?;
-        } else {
-            self.prepare_narrow_observer_inputs(Default::default())
-                .await?;
+        if self.scheduler_observer.is_none() {
+            self.prepare_owner_scheduler_observer().await?;
         }
-        self.prepare_owner_scheduling_request(&SchedulingCaptureRequest::current())
+        self.prepare_owner_scheduling_only_request(&SchedulingCaptureRequest::current())
             .await
     }
 }
@@ -1059,12 +994,12 @@ impl RuntimeHandle {
     pub(in crate::runtime) fn capture_scheduler_projection(
         &self,
     ) -> std::pin::Pin<
-        Box<impl std::future::Future<Output = Result<PreparedSchedulerRead>> + Send + '_>,
+        Box<impl std::future::Future<Output = Result<ObserverSchedulerRead>> + Send + '_>,
     > {
         Box::pin(self.capture_scheduler_projection_inner())
     }
 
-    async fn capture_scheduler_projection_inner(&self) -> Result<PreparedSchedulerRead> {
+    async fn capture_scheduler_projection_inner(&self) -> Result<ObserverSchedulerRead> {
         let mutation = self.begin_mutation().await?;
         mutation.capture_scheduler_read(&WorkCaptureRequest::current(), self.now())
     }
@@ -1073,10 +1008,10 @@ impl RuntimeHandle {
     pub(in crate::runtime) fn capture_child_observability_projection(
         &self,
     ) -> std::pin::Pin<
-        Box<impl std::future::Future<Output = Result<PreparedSchedulerRead>> + Send + '_>,
+        Box<impl std::future::Future<Output = Result<ObserverSchedulerRead>> + Send + '_>,
     > {
         Box::pin(async move {
-            // No preparation or SQL root refresh: State/Task/Work/Input are
+            // No preparation or SQL root refresh: State/Task/Work/Observer are
             // selected from this one Ready publication under its actual owner.
             let mutation = self.begin_mutation().await?;
             mutation.capture_child_observability_read(self.now())
@@ -1092,33 +1027,29 @@ pub(crate) struct SchedulerReadDomains {
     pub scheduling: CapturedScheduling,
 }
 
-pub(crate) fn derive_scheduler_read(
-    domains: SchedulerReadDomains,
+#[allow(clippy::too_many_arguments)]
+fn derive_scheduler_projection_core(
+    state: &Arc<AgentState>,
+    work: &CapturedWork,
+    tasks: &super::super::resident_task::CapturedTasks,
+    scheduling: &CapturedScheduling,
     request: &WorkCaptureRequest,
     queue_len: usize,
     now: chrono::DateTime<Utc>,
     metadata: (bool, bool, Option<chrono::DateTime<Utc>>),
-    _ledger: &InputEvidenceBudgetLedger,
-) -> Result<PreparedSchedulerRead> {
-    let SchedulerReadDomains {
-        state,
-        work,
-        inputs,
-        tasks,
-        scheduling,
-    } = domains;
-    let scope = work.scope.clone();
-    anyhow::ensure!(
-        inputs.scope == scope
-            && tasks.scope == scope
-            && scheduling.scope == scope
-            && state.id == scope.agent_id,
-        "scheduler selected domains differ"
-    );
+    latest_success: Option<chrono::DateTime<Utc>>,
+    execution_snapshot: Option<crate::domain::execution_protocol::ExecutionProtocolState>,
+) -> Result<(
+    SchedulerProjection,
+    super::super::scheduling_reads::OwnedSchedulingTriggers,
+    crate::types::AgentPostureProjection,
+    Vec<WaitConditionRecord>,
+    Vec<super::super::scheduler::SchedulingAdvisory>,
+)> {
     let triggers = scheduling.clone_trigger_records()?;
     let active_timers = scheduling.active_timer_count()?;
     let (has_interrupted_replay, has_queued_input, latest_error) = metadata;
-    let task_refs = active_task_records(&tasks)?;
+    let task_refs = active_task_records(tasks)?;
     let active_tasks = task_refs.into_iter().cloned().collect::<Vec<_>>();
     let unresolved = work.unresolved_wait_conditions()?;
     let active_wait_refs = work.context_active_wait_conditions()?;
@@ -1145,31 +1076,17 @@ pub(crate) fn derive_scheduler_read(
             }
         }
     }
-    let briefs = inputs.window(
-        &InputWindowSelector::RecentBriefs,
-        super::super::scheduler::SCHEDULER_BRIEF_LIMIT,
-    )?;
-    let latest_success = briefs
-        .iter()
-        .filter_map(|record| match &record.record {
-            PreparedInputEvidence::Brief(brief) if brief.kind.is_success() => {
-                Some(brief.created_at)
-            }
-            _ => None,
-        })
-        .max();
     let runtime_error =
         latest_error.is_some_and(|at| latest_success.is_none_or(|success| at > success));
-    let ranked_work = work.queue_work_ranks(&state, &triggers.records)?;
-    let work_selection = work.scheduler_work_selection(&state, &ranked_work)?;
-    let execution_snapshot = inputs.execution_state_if_initialized()?;
+    let ranked_work = work.queue_work_ranks(state, &triggers.records)?;
+    let work_selection = work.scheduler_work_selection(state, &ranked_work)?;
     let mut activation_waits = activation_waits.into_values().collect::<Vec<_>>();
     // latest_for_agent orders the canonical activation set by ID.
     activation_waits.sort_by(|left, right| left.id.cmp(&right.id));
     let scheduling_posture =
-        work.scheduler_work_posture(&state, has_queued_input, &ranked_work, active_waits.iter())?;
+        work.scheduler_work_posture(state, has_queued_input, &ranked_work, active_waits.iter())?;
     let projection = SchedulerProjection::from_selected_observations(
-        SchedulerAgentSnapshot::from_state(&state),
+        SchedulerAgentSnapshot::from_state(state),
         queue_len,
         work_selection,
         SchedulerObservations {
@@ -1184,16 +1101,126 @@ pub(crate) fn derive_scheduler_read(
         now,
     );
     let advisories = super::super::scheduler::scheduling_advisories_for_selected_facts(
-        &state,
+        state,
         &projection,
         &scheduling_posture,
         &active_waits,
     );
-    // Reuse the original window allocation, retaining only the exact last
-    // 16 bodies needed by child observability.
-    let mut observability_briefs = briefs;
-    let omitted = observability_briefs.len().saturating_sub(16);
-    observability_briefs.drain(..omitted);
+    Ok((
+        projection,
+        triggers,
+        scheduling_posture,
+        active_waits,
+        advisories,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn derive_observer_scheduler_read(
+    state: Arc<AgentState>,
+    work: CapturedWork,
+    observer: &super::super::resident_state::SchedulerObserverFacts,
+    tasks: super::super::resident_task::CapturedTasks,
+    scheduling: CapturedScheduling,
+    request: &WorkCaptureRequest,
+    queue_len: usize,
+    now: chrono::DateTime<Utc>,
+    metadata: (bool, bool, Option<chrono::DateTime<Utc>>),
+) -> Result<ObserverSchedulerRead> {
+    let scope = work.scope.clone();
+    anyhow::ensure!(
+        observer.belongs_to(&scope)
+            && tasks.scope == scope
+            && scheduling.scope == scope
+            && state.id == scope.agent_id,
+        "scheduler selected domains differ"
+    );
+    let (projection, triggers, scheduling_posture, active_waits, advisories) =
+        derive_scheduler_projection_core(
+            &state,
+            &work,
+            &tasks,
+            &scheduling,
+            request,
+            queue_len,
+            now,
+            metadata,
+            observer.latest_success_at(),
+            observer.execution_snapshot(),
+        )?;
+    Ok(ObserverSchedulerRead {
+        state,
+        projection,
+        triggers,
+        work,
+        scheduling,
+        tasks,
+        scheduling_posture,
+        active_waits,
+        advisories,
+        observability_briefs: observer.observability_briefs(),
+    })
+}
+
+pub(crate) fn derive_scheduler_read(
+    domains: SchedulerReadDomains,
+    request: &WorkCaptureRequest,
+    queue_len: usize,
+    now: chrono::DateTime<Utc>,
+    metadata: (bool, bool, Option<chrono::DateTime<Utc>>),
+    _ledger: &InputEvidenceBudgetLedger,
+) -> Result<PreparedSchedulerRead> {
+    let SchedulerReadDomains {
+        state,
+        work,
+        inputs,
+        tasks,
+        scheduling,
+    } = domains;
+    let scope = work.scope.clone();
+    anyhow::ensure!(
+        inputs.scope == scope
+            && tasks.scope == scope
+            && scheduling.scope == scope
+            && state.id == scope.agent_id,
+        "scheduler selected domains differ"
+    );
+    let briefs = inputs.window(
+        &InputWindowSelector::RecentBriefs,
+        super::super::scheduler::SCHEDULER_BRIEF_LIMIT,
+    )?;
+    let latest_success = briefs
+        .iter()
+        .filter_map(|record| match &record.record {
+            PreparedInputEvidence::Brief(brief) if brief.kind.is_success() => {
+                Some(brief.created_at)
+            }
+            _ => None,
+        })
+        .max();
+    let execution_snapshot = inputs.execution_state_if_initialized()?;
+    let (projection, triggers, scheduling_posture, active_waits, advisories) =
+        derive_scheduler_projection_core(
+            &state,
+            &work,
+            &tasks,
+            &scheduling,
+            request,
+            queue_len,
+            now,
+            metadata,
+            latest_success,
+            execution_snapshot,
+        )?;
+    let omitted = briefs.len().saturating_sub(16);
+    let observability_briefs = briefs
+        .into_iter()
+        .skip(omitted)
+        .filter_map(|record| match &record.record {
+            PreparedInputEvidence::Brief(brief) => Some(Arc::new(brief.clone())),
+            _ => None,
+        })
+        .collect();
     Ok(PreparedSchedulerRead {
         state,
         projection,

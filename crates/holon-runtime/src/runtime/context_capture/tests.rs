@@ -574,39 +574,24 @@ async fn named_preparation_preserves_scheduler_briefs_and_prompt_window() {
     // Recent Briefs render through their actual Turn; independent Turns
     // keep the oldest result outside both original prompt windows.
     publish_prompt_history(&runtime, brief_count).await;
-    let narrow = {
+    {
         let mut mutation = runtime.begin_mutation().await.unwrap();
-        let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy().unwrap();
-        let narrow = InputEvidenceLoadRequest {
-            query: None,
-            windows: vec![InputWindowRequest {
-                selector: InputWindowSelector::RecentBriefs,
-                limit: 1,
-            }],
-            mandatory_roots: Default::default(),
-            interrupted_sources: Default::default(),
-            selected_completion_brief_ids: Default::default(),
-            record_limit,
-            byte_limit,
-        };
         // A larger Episode request forces real named sidecar preparation;
-        // public preparation must also retain the fixed scheduler dependency.
+        // observer preparation must also retain the fixed scheduler brief window.
         mutation
-            .prepare_owner_input_request(&narrow, config.recent_episode_candidates + 1)
+            .prepare_owner_episodes(config.recent_episode_candidates + 1)
             .await
             .unwrap();
-        let inputs = mutation.capture_input_evidence().unwrap();
+        mutation.prepare_owner_scheduler_observer().await.unwrap();
         assert_eq!(
-            inputs
-                .window(
-                    &InputWindowSelector::RecentBriefs,
-                    scheduler::SCHEDULER_BRIEF_LIMIT,
-                )
+            mutation
+                .scheduler_observer
+                .as_ref()
                 .unwrap()
+                .recent_briefs
                 .len(),
             brief_count,
         );
-        narrow
     };
     let message = MessageEnvelope::new(
         "context-capture",
@@ -634,36 +619,27 @@ async fn named_preparation_preserves_scheduler_briefs_and_prompt_window() {
         .rendered_context_attachment
         .contains(&format!("scheduler-window-sentinel-{}", brief_count - 1)));
     let mut mutation = runtime.begin_mutation().await.unwrap();
-    let inputs = mutation.capture_input_evidence().unwrap();
     assert_eq!(
-        inputs
-            .window(
-                &InputWindowSelector::RecentBriefs,
-                scheduler::SCHEDULER_BRIEF_LIMIT
-            )
+        mutation
+            .scheduler_observer
+            .as_ref()
             .unwrap()
+            .recent_briefs
             .len(),
         brief_count,
     );
-    drop(inputs);
-    // The non-context production wrapper has the same independent policy;
-    // it must not shrink the window on a later owner/domain reprepare.
+    // Re-preparing episodes or scheduler observer must preserve the full brief window.
     mutation
-        .prepare_owner_input_request(&narrow, config.recent_episode_candidates + 2)
+        .prepare_owner_episodes(config.recent_episode_candidates + 2)
         .await
         .unwrap();
-    mutation
-        .prepare_owner_inputs(Default::default(), Default::default())
-        .await
-        .unwrap();
-    let inputs = mutation.capture_input_evidence().unwrap();
+    mutation.prepare_owner_scheduler_observer().await.unwrap();
     assert_eq!(
-        inputs
-            .window(
-                &InputWindowSelector::RecentBriefs,
-                scheduler::SCHEDULER_BRIEF_LIMIT
-            )
+        mutation
+            .scheduler_observer
+            .as_ref()
             .unwrap()
+            .recent_briefs
             .len(),
         brief_count,
     );
@@ -1013,12 +989,11 @@ async fn input_evidence_preparation_write_failure_surfaces_root_cause_in_context
     };
 
     // Prepare once so episodes, work, tasks, and scheduling are resident, then
-    // explicitly unprepare only the resident input domain to test read-side errors.
+    // explicitly unprepare `scheduler_observer` to verify single-layer context capture
+    // and write-failure diagnostics remain independent of resident input state.
     {
         let mut mutation = runtime.begin_mutation().await?;
-        mutation
-            .prepare_owner_inputs(Default::default(), Default::default())
-            .await?;
+        mutation.prepare_owner_scheduler_observer().await?;
         mutation.unprepare_input_evidence_fixture().await?;
     }
 
@@ -1042,47 +1017,8 @@ async fn input_evidence_preparation_write_failure_surfaces_root_cause_in_context
         mutation.unprepare_input_evidence_fixture().await?;
     }
 
-    // 1. Direct resident domain capture (no prior failure recorded) reports
-    //    NotPreparedYet with agent/scope identifiers and retryable Interrupted
-    //    settlement, while Stage 6 single-layer `capture_ready_turn_context`
-    //    succeeds directly from SQLite + `VersionedEvidenceCache` without
-    //    needing `AgentSnapshot.input_evidence`.
-    let not_prepared_err = {
-        let mutation = runtime.begin_mutation().await?;
-        mutation
-            .capture_input_evidence()
-            .expect_err("unprepared resident input domain must report NotPreparedYet")
-    };
-    assert!(
-        matches!(
-            not_prepared_err.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::NotPreparedYet { .. })
-        ),
-        "expected NotPreparedYet, got: {not_prepared_err:#}"
-    );
-    let not_prepared_msg = not_prepared_err.to_string();
-    assert!(
-        not_prepared_msg.contains("agent=context-capture")
-            && not_prepared_msg
-                .contains(&format!("scope=incarnation:{}", scope.identity_incarnation))
-            && not_prepared_msg.contains("not yet prepared"),
-        "unexpected NotPreparedYet message: {not_prepared_msg}"
-    );
-    assert!(
-        !not_prepared_msg.contains("has not been prepared"),
-        "bare legacy wording must not appear: {not_prepared_msg}"
-    );
-    let not_prepared_desc = crate::runtime_error::describe_runtime_error(&not_prepared_err);
-    assert!(not_prepared_desc.retryable);
-    assert_eq!(not_prepared_desc.code, "input_evidence_not_prepared");
-    assert_eq!(
-        super::super::runtime_error_queue_settlement(
-            &MessageKind::OperatorPrompt,
-            false,
-            &not_prepared_err,
-        ),
-        (QueueEntryStatus::Interrupted, "input_evidence_not_prepared")
-    );
+    // 1. Single-layer `capture_ready_turn_context` succeeds directly from SQLite
+    //    + `VersionedEvidenceCache` without any resident input domain.
     let admission_plan = ContextAdmissionPlan {
         work_item_id: None,
         token_budget: context_config().prompt_budget_estimated_tokens,
@@ -1090,7 +1026,7 @@ async fn input_evidence_preparation_write_failure_surfaces_root_cause_in_context
     runtime
         .capture_ready_turn_context(&message, None, None, Some(admission_plan), None)
         .await
-        .expect("Stage 6 single-layer Admission capture succeeds without resident input_evidence");
+        .expect("single-layer Admission capture succeeds without resident input_evidence");
 
     // 2. Inject a real SQLite storage write failure on `audit_events` so
     //    `runtime_db.prepared_input.audit` fails across multiple attempts.
@@ -1152,21 +1088,6 @@ async fn input_evidence_preparation_write_failure_surfaces_root_cause_in_context
         "context capture must not return bare unprepared wording: {rendered}"
     );
 
-    {
-        let mutation = runtime.begin_mutation().await?;
-        let direct_err = mutation
-            .capture_input_evidence()
-            .expect_err("mutation capture must also carry recorded failure");
-        assert!(
-            direct_err
-                .to_string()
-                .contains("injected audit storage failure")
-                && direct_err.to_string().contains("agent=context-capture")
-                && direct_err.to_string().contains("attempts=3"),
-            "direct capture error missing failure detail: {direct_err}"
-        );
-    }
-
     // 3. Verify environmental SQLITE_FULL (code 13) classification avoids
     //    settling as a non-retryable terminal `runtime_error`.
     runtime
@@ -1226,7 +1147,7 @@ async fn input_evidence_preparation_write_failure_surfaces_root_cause_in_context
         )
     );
 
-    // 4. Removing the trigger and preparing inputs clears the recorded failure.
+    // 4. Removing the trigger and succeeding a write clears the recorded failure.
     runtime.inner.runtime_db.transaction(|tx| {
         tx.execute_batch("DROP TRIGGER fail_audit_insert_for_test;")?;
         Ok(())
@@ -1234,7 +1155,10 @@ async fn input_evidence_preparation_write_failure_surfaces_root_cause_in_context
     {
         let mut mutation = runtime.begin_mutation().await?;
         mutation
-            .prepare_owner_inputs(Default::default(), Default::default())
+            .append_original_audit_event(AuditEvent::legacy(
+                "recovered_audit_after_trigger_drop",
+                serde_json::json!({}),
+            ))
             .await?;
         assert!(
             runtime
@@ -1242,23 +1166,9 @@ async fn input_evidence_preparation_write_failure_surfaces_root_cause_in_context
                 .runtime_db
                 .last_input_preparation_failure(&scope)
                 .is_none(),
-            "successful preparation must clear recorded failure"
+            "successful write must clear recorded write failure"
         );
-        mutation.unprepare_input_evidence_fixture().await?;
     }
-    let after_recovery_err = {
-        let mutation = runtime.begin_mutation().await?;
-        mutation
-            .capture_input_evidence()
-            .expect_err("unprepared resident domain after recovery should report NotPreparedYet")
-    };
-    assert!(
-        matches!(
-            after_recovery_err.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(InputEvidenceSnapshotError::NotPreparedYet { .. })
-        ),
-        "stale failure leaked after recovery: {after_recovery_err:#}"
-    );
     runtime
         .capture_ready_turn_context(&message, None, None, Some(admission_plan), None)
         .await

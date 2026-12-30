@@ -60,7 +60,7 @@ use crate::runtime_db::task_snapshot::{TaskInputReadAuthorization, TaskOutputRea
 /// Only this read actor constructs a recall. Locators carry accepted read
 /// versions; no corresponding generic D3 alias is created by this path.
 pub(crate) struct TaskOutputInputRecall {
-    domain: ResidentInputEvidence,
+    domain: ValidatedInputEvidenceCut,
     task: TaskFactLocator,
     ledger: Option<crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger>,
 }
@@ -76,7 +76,7 @@ impl TaskOutputInputRecall {
     pub(crate) fn into_parts(
         self,
     ) -> Result<(
-        ResidentInputEvidence,
+        ValidatedInputEvidenceCut,
         TaskFactLocator,
         crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
     )> {
@@ -170,7 +170,7 @@ pub(in crate::runtime_db) fn prepare_authorized_task_output_domain_tx(
     authorization: &mut TaskOutputReadAuthorization<'_, '_, '_, '_>,
     record_limit: usize,
     byte_limit: usize,
-) -> Result<ResidentInputEvidence> {
+) -> Result<ValidatedInputEvidenceCut> {
     authorization.read().validates_tx(tx)?;
 
     let scope = authorization.scope().clone();
@@ -251,7 +251,7 @@ pub(in crate::runtime_db) fn prepare_authorized_task_output_domain_tx(
             ensure!(records.get(key).is_some_and(|record| matches!(&record.record,PreparedInputEvidence::Transcript(entry) if entry.data.get("turn_id").and_then(serde_json::Value::as_str)==Some(turn.as_str()))), "Output Transcript relation differs from its canonical accepted version");
         }
     }
-    ResidentInputEvidence::bootstrap(
+    ValidatedInputEvidenceCut::bootstrap(
         scope,
         records.into_values().collect(),
         InputEvidenceCoverage {
@@ -596,37 +596,4 @@ fn observed_related_key(
 ) -> Result<bool> {
     Ok(canonical_input::revision_on(tx, scope, key)?.is_some()
         || canonical_input::prune_revision_on(tx, scope, key)?.is_some())
-}
-
-/// Denial-only cache observation, minted by the original actual prune actor.
-/// It carries neither a body locator nor mutation/Ready authority.
-#[derive(Debug, Clone)]
-pub(crate) struct OutputRecallInvalidation {
-    scope: InputEvidenceScope,
-}
-impl OutputRecallInvalidation {
-    pub(crate) fn belongs_to(&self, scope: &InputEvidenceScope) -> bool {
-        &self.scope == scope
-    }
-    pub(crate) fn merge(&self, other: &Self) -> Result<()> {
-        ensure!(
-            self.scope == other.scope,
-            "mixed Output recall invalidation scopes"
-        );
-        Ok(())
-    }
-}
-pub(super) fn register_pruned_focused_input_tx(
-    tx: &Transaction<'_>,
-    scope: &InputEvidenceScope,
-    key: &Key,
-) -> Result<Option<OutputRecallInvalidation>> {
-    ensure!(
-        canonical_input::prune_revision_on(tx, scope, key)?.is_some()
-            && canonical_input::revision_on(tx, scope, key)?.is_none(),
-        "Output recall invalidation requires a canonical InputEvidence tombstone"
-    );
-    Ok(Some(OutputRecallInvalidation {
-        scope: scope.clone(),
-    }))
 }

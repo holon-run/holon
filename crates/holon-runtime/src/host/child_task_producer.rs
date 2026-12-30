@@ -67,7 +67,7 @@ impl RuntimeHostBridge {
                             &reservations[0],
                             root.state.clone(),
                             root.episodes.clone(),
-                            root.input_evidence.clone(),
+                            root.scheduler_observer.clone(),
                         )
                         .await?,
                 ));
@@ -264,7 +264,7 @@ impl RuntimeHostBridge {
                                 reservation,
                                 root.state.clone(),
                                 root.episodes.clone(),
-                                root.input_evidence.clone(),
+                                root.scheduler_observer.clone(),
                             )
                             .await?,
                     ));

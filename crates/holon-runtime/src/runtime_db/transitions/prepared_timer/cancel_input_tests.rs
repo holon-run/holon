@@ -5,7 +5,7 @@ use crate::domain::execution_protocol::{
 };
 use crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger;
 use crate::runtime::resident_input_evidence::{
-    InputEvidenceFamily, InputEvidenceKey, ResidentInputEvidence,
+    InputEvidenceFamily, InputEvidenceKey, ValidatedInputEvidenceCut,
 };
 use crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest;
 use crate::types::{TimerRecord, TimerStatus};
@@ -141,7 +141,7 @@ fn observed(
     f: &Fixture,
     ledger: &InputEvidenceBudgetLedger,
     work_id: &str,
-) -> Result<(ResidentInputEvidence, InputEvidenceLoadRequest)> {
+) -> Result<(ValidatedInputEvidenceCut, InputEvidenceLoadRequest)> {
     let (owner, request) =
         crate::runtime_db::input_evidence_snapshot::prepare_complete_query_for_fixture(
             &f.db, &f.scope, ledger,
@@ -160,7 +160,7 @@ fn commit(
     f: &Fixture,
     prepared: &PreparedInputTransition,
     ledger: &InputEvidenceBudgetLedger,
-    owner: &ResidentInputEvidence,
+    _owner: &ValidatedInputEvidenceCut,
 ) -> Result<InputMutationExecution<TransitionCommit>> {
     let work = crate::runtime_db::work_snapshot::WorkDomainLoadRequest {
         capture: crate::runtime::resident_work::WorkCaptureRequest::current(),
@@ -175,14 +175,7 @@ fn commit(
         byte_limit: work.byte_limit,
     };
     f.db.transitions_in_scope(&f.scope)
-        .commit_prepared_transition_with_input_query(
-            prepared,
-            &work,
-            ledger,
-            &tasks,
-            owner.original_query_source()?.as_ref(),
-            None,
-        )
+        .commit_prepared_transition_with_input_query(prepared, &work, ledger, &tasks, None)
 }
 
 fn saved(f: &Fixture) -> Result<BTreeMap<String, Vec<String>>> {
@@ -233,12 +226,10 @@ fn timer_cancel_original_receipt_replays_lost_ack_without_rewriting_input() -> R
     assert!(value
         .effects
         .input_evidence_delta
-        .records
+        .revisions
         .iter()
-        .any(|row| row.locator.key == key));
-    let next = owner
-        .with_committed(&value.effects.input_evidence_delta, Default::default())?
-        .context("original cancellation publication")?;
+        .any(|(registered, _)| registered == &key));
+    let (next, _) = observed(&f, &ledger, &work_id)?;
     assert_ne!(
         old.lookup(&key)?,
         next.capture_for_request(&request)?.lookup(&key)?

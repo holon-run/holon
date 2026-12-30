@@ -67,11 +67,18 @@ impl RuntimeMutation {
                         && read.facts().control_revision.is_some(),
                     "scoped input root read differs from the held State"
                 );
+                let liveness = if read.facts().identity.as_ref().is_some_and(|identity| {
+                    identity.status == crate::types::AgentRegistryStatus::Deleting
+                }) {
+                    ScopeLiveness::ActiveOrDeletingRecovery
+                } else {
+                    ScopeLiveness::ActiveOnly
+                };
                 let mut reader = CachedScopedEvidenceReader::new(
                     tx,
                     scope.clone(),
                     &read,
-                    ScopeLiveness::ActiveOnly,
+                    liveness,
                     read.facts().control_revision,
                 )?;
                 if let Some(work_revision) = expected_work_revision {
@@ -85,7 +92,7 @@ impl RuntimeMutation {
                     tx,
                     &scope,
                     &request,
-                    ScopeLiveness::ActiveOnly,
+                    liveness,
                     &read,
                     include_live_execution_roots,
                     budget,

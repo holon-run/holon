@@ -482,7 +482,7 @@ fn joint_receipt_recovery_prepares_tasks_work_inputs_and_episodes_from_one_view(
             )?;
         assert_eq!(prepared.facts.state.as_deref(), Some(&state));
         assert!(prepared.episodes.belongs_to(&scope().agent_id, 1));
-        assert!(prepared.inputs.belongs_to(&scope()));
+        assert!(prepared.scheduler_observer.belongs_to(&scope()));
         let canonical = ContextDurableRead::new(tx, &scope().agent_id).scope_facts()?;
         assert_eq!(prepared.facts.identity, canonical.identity);
         assert_eq!(prepared.facts.state, canonical.state);

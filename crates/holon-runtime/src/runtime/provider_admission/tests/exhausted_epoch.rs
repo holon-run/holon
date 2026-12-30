@@ -119,18 +119,13 @@ async fn exhausted_epoch(case: ExhaustedEpochCase) {
     assert_eq!(episode.request_count, u32::from(sent));
     assert_eq!(episode.not_before, None);
     let inputs = {
-        let mut mutation = runtime.begin_mutation().await.unwrap();
+        let mutation = runtime.begin_mutation().await.unwrap();
         mutation
-            .prepare_owner_inputs(
-                std::collections::BTreeSet::from([
-                    Key::new(Family::Message, &message.id),
-                    Key::new(Family::Attempt, &attempt.attempt_id),
-                ]),
-                Default::default(),
-            )
-            .await
-            .unwrap();
-        mutation.capture_input_evidence().unwrap()
+            .capture_test_input_evidence(std::collections::BTreeSet::from([
+                Key::new(Family::Message, &message.id),
+                Key::new(Family::Attempt, &attempt.attempt_id),
+            ]))
+            .unwrap()
     };
     let protocol = inputs.execution_state_if_initialized().unwrap().unwrap();
     let mut selection_attempt = attempt.clone();

@@ -274,7 +274,6 @@ fn assert_deferred_task_roots_preserve_replay(
                 &ledger,
                 &load_request(),
                 None,
-                None,
                 bases,
             )
     };

@@ -638,6 +638,13 @@ fn prepare(
     })
 }
 
+#[cfg(all(test, holon_lib_test_shard = "d", unix))]
+pub(crate) fn current_input_dependencies_for_published_tasks(
+    tasks: &ResidentTaskDomain,
+) -> Result<BTreeSet<InputEvidenceKey>> {
+    current_dependencies(tasks, Default::default()).map(|(inputs, _)| inputs)
+}
+
 fn current_dependencies(
     tasks: &ResidentTaskDomain,
     binding_tasks: BTreeSet<TaskKey>,

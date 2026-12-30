@@ -5,19 +5,14 @@ use anyhow::{Context, Result};
 use super::*;
 use crate::{
     runtime::{
-        resident_input_evidence::{
-            InputEvidenceFamily as Family, InputEvidenceKey as Key, InputWindowSelector,
-        },
+        resident_input_evidence::{InputEvidenceFamily as Family, InputEvidenceKey as Key},
         resident_scheduling::SchedulingCaptureRequest,
         scheduler_executor::{RunLoopPoll, SchedulerDecisionExecutor},
         tests::support::{context_config, isolate_test_user_home, tempdir, StubProvider},
     },
     runtime_db::{
         cached_scoped_evidence_reader::ScopedEvidenceReadError,
-        input_evidence_snapshot::{
-            register_committed_input_evidence_tx, CanonicalInputEvidence, InputEvidenceLoadRequest,
-            InputWindowRequest,
-        },
+        input_evidence_snapshot::{register_committed_input_evidence_tx, CanonicalInputEvidence},
         prepared_input_evidence::PreparedInputEvidence as PreparedDbWrite,
         repositories::upsert_turn_record_tx,
     },
@@ -76,8 +71,8 @@ async fn prepare_scheduler_read_and_scheduling_only_preserve_context_publication
         (scope, brief_id)
     };
 
-    // Seed 6 historical turns and publish a full context-window `input_evidence`
-    // cut on `AgentSnapshot` under a fresh owner reservation.
+    // Seed 6 historical turns in SQLite and prepare work/task publications under
+    // a fresh owner reservation without storing any resident turns on `AgentSnapshot`.
     runtime.inner.runtime_db.transaction(|tx| {
         for index in 1..=6 {
             let turn = TurnRecord::new(&scope.agent_id, format!("stage4-ctx-turn-{index}"), index);
@@ -91,26 +86,7 @@ async fn prepare_scheduler_read_and_scheduling_only_preserve_context_publication
         Ok(())
     })?;
     let mut mutation = runtime.begin_mutation().await?;
-    // Clear the pre-raw-insert resident baseline so `prepare_owner_input_request`
-    // loads the 6 newly seeded historical turns from SQLite.
-    mutation.unprepare_input_evidence_fixture().await?;
-    let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
-    let mut ctx_request = InputEvidenceLoadRequest {
-        query: None,
-        windows: vec![InputWindowRequest {
-            selector: InputWindowSelector::GlobalTurns,
-            limit: 6,
-        }],
-        mandatory_roots: Default::default(),
-        interrupted_sources: Default::default(),
-        selected_completion_brief_ids: Default::default(),
-        record_limit,
-        byte_limit,
-    };
-    crate::runtime::scheduler::include_scheduler_brief_window(&mut ctx_request.windows);
-    mutation
-        .prepare_owner_input_request(&ctx_request, 2)
-        .await?;
+    mutation.prepare_owner_scheduler_observer().await?;
     mutation
         .prepare_owner_work_request(&WorkCaptureRequest::current())
         .await?;
@@ -119,17 +95,10 @@ async fn prepare_scheduler_read_and_scheduling_only_preserve_context_publication
         .await?;
 
     let turn6_key = Key::new(Family::Turn, "stage4-ctx-turn-6");
-    assert!(mutation
-        .capture_input_evidence()?
-        .lookup(&turn6_key)?
-        .is_some());
     drop(mutation);
 
     // Enqueue an external webhook message through the real ingress path: this
     // advances `input_evidence_revisions` / `birth_cursor` and `owner_epoch`.
-    // Before Stage 4, the next `prepare_scheduler_read` triggered `OwnerChange`
-    // and overwrote `AgentSnapshot.input_evidence` with a narrow `RecentBriefs`
-    // cut, wiping out `stage4-ctx-turn-1..=6` and forcing `CoverageMiss` on Turn N+1!
     let external = runtime
         .enqueue(MessageEnvelope::new(
             &scope.agent_id,
@@ -149,22 +118,18 @@ async fn prepare_scheduler_read_and_scheduling_only_preserve_context_publication
     let mut mutation = runtime.begin_mutation().await?;
     let now = runtime.now();
     // Pre-warm `work`, `tasks` (including recovery source coverage for `external`),
-    // and `scheduling` once, then verify `AgentSnapshot.input_evidence` still holds
-    // all 6 context turns and its `Arc` + `PublicationToken` never churn across
-    // warm, evicted, and re-warmed `prepare_scheduler_read` calls.
+    // and `scheduling` once, then verify `AgentSnapshot.scheduler_observer` and
+    // `PublicationToken` never churn across warm, evicted, and re-warmed
+    // `prepare_scheduler_read` calls.
     let warm_read = mutation
         .prepare_scheduler_read(Some(&external), Default::default(), Default::default(), now)
         .await?;
     let root_before = mutation.capture_published_root()?;
-    let context_inputs_before = root_before
-        .input_evidence
+    let observer_before = root_before
+        .scheduler_observer
         .as_ref()
-        .context("published context input_evidence missing after enqueue + scheduler read")?
+        .context("published scheduler_observer missing after enqueue + scheduler read")?
         .clone();
-    assert!(
-        mutation.capture_input_evidence()?.lookup(&turn6_key)?.is_some(),
-        "Stage 4 prepare_scheduler_read after external enqueue must not wipe out 6-turn context input_evidence"
-    );
     mutation
         .prepare_owner_scheduling_only_request(&SchedulingCaptureRequest::current())
         .await?;
@@ -172,7 +137,7 @@ async fn prepare_scheduler_read_and_scheduling_only_preserve_context_publication
     assert!(warm_read
         .observability_briefs
         .iter()
-        .any(|row| row.locator.key.id == brief_id));
+        .any(|row| row.id == brief_id));
     assert_eq!(
         crate::runtime::provider_recovery::captured_message(&warm_read.inputs, &external.id)?
             .map(|msg| msg.id),
@@ -200,7 +165,7 @@ async fn prepare_scheduler_read_and_scheduling_only_preserve_context_publication
     );
     assert_eq!(evicted_read.projection, warm_read.projection);
 
-    // 3. Re-run warm again and verify zero new body misses + preserved context root!
+    // 3. Re-run warm again and verify zero new body misses + preserved observer root!
     let misses_before_rewarm = runtime.inner.runtime_db.evidence_cache().stats().misses;
     let hits_before_rewarm = runtime.inner.runtime_db.evidence_cache().stats().hits;
     let rewarm_read = mutation
@@ -218,15 +183,11 @@ async fn prepare_scheduler_read_and_scheduling_only_preserve_context_publication
     );
     assert!(
         Arc::ptr_eq(
-            root_after.input_evidence.as_ref().unwrap(),
-            &context_inputs_before
+            root_after.scheduler_observer.as_ref().unwrap(),
+            &observer_before
         ),
-        "Stage 4 scheduler read must not overwrite resident 6-window context input_evidence"
+        "Stage 4 scheduler read must not churn resident scheduler_observer"
     );
-    assert!(mutation
-        .capture_input_evidence()?
-        .lookup(&turn6_key)?
-        .is_some());
 
     drop(mutation);
     runtime.cancel_timer(&timer.id).await?;
@@ -497,7 +458,7 @@ async fn task_result_routing_succeeds_without_published_resident_input_evidence(
         .complete_work_item(work_owner.id.clone(), Vec::new())
         .await?;
 
-    // Unprepare `AgentSnapshot.input_evidence` completely and verify both
+    // Unprepare `AgentSnapshot.scheduler_observer` completely and verify both
     // `acquire_task_result_owner` and `acquire_task_result_routing` succeed!
     {
         let mut mutation = runtime.begin_mutation().await?;
@@ -508,7 +469,7 @@ async fn task_result_routing_succeeds_without_published_resident_input_evidence(
         .mutation_owner
         .capture()?
         .unwrap()
-        .input_evidence
+        .scheduler_observer
         .is_none());
 
     let owner_read = runtime.acquire_task_result_owner(&settlement).await?;
@@ -528,9 +489,9 @@ async fn task_result_routing_succeeds_without_published_resident_input_evidence(
             .mutation_owner
             .capture()?
             .unwrap()
-            .input_evidence
+            .scheduler_observer
             .is_none(),
-        "TaskResult routing must never require or populate AgentSnapshot.input_evidence"
+        "TaskResult routing must never require or populate AgentSnapshot.scheduler_observer"
     );
     Ok(())
 }

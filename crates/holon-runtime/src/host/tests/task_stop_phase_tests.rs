@@ -84,7 +84,7 @@ async fn host_incomplete_result_actual_domains_publish_once_after_known_fault() 
     let root = owner.capture()?.unwrap();
     assert!(root.tasks.is_none());
     assert_eq!(root.state.pending, 1);
-    assert!(root.input_evidence.is_some() && root.episodes.is_some());
+    assert!(root.scheduler_observer.is_some() && root.episodes.is_some());
     let captured = root
         .work
         .as_ref()

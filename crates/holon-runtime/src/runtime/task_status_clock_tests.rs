@@ -84,16 +84,18 @@ fn clock_input_projection(path: &std::path::Path, id: &str) -> String {
         Err(error) => format!("projection observation failed: {error:#}"),
     }
 }
-async fn prepare_accepted_running_source(
-    owner: &mut crate::runtime::state_mutation::RuntimeMutation,
+fn capture_running_source(
+    owner: &crate::runtime::state_mutation::RuntimeMutation,
     id: &str,
-) -> Result<()> {
-    owner
-        .prepare_owner_inputs(
-            [InputEvidenceKey::new(InputEvidenceFamily::Message, id)].into(),
-            Default::default(),
-        )
-        .await
+) -> Result<crate::runtime::resident_input_evidence::CapturedInputEvidence> {
+    owner.capture_scoped_input_roots_read(
+        "test.task_status_clock",
+        [InputEvidenceKey::new(InputEvidenceFamily::Message, id)].into(),
+        Default::default(),
+        false,
+        None,
+        None,
+    )
 }
 
 // enqueue returns its normalized admission DTO; the writer allocates the
@@ -102,9 +104,8 @@ async fn actual_accepted_running_message(
     runtime: &RuntimeHandle,
     id: &str,
 ) -> Result<MessageEnvelope> {
-    let mut owner = runtime.begin_mutation().await?;
-    prepare_accepted_running_source(&mut owner, id).await?;
-    let inputs = owner.capture_input_evidence()?;
+    let owner = runtime.begin_mutation().await?;
+    let inputs = capture_running_source(&owner, id)?;
     let key = InputEvidenceKey::new(InputEvidenceFamily::Message, id);
     let qualified = inputs
         .lookup(&key)?
@@ -432,7 +433,7 @@ fn actual_restart_clock() -> std::pin::Pin<Box<dyn std::future::Future<Output = 
         {
             let owner = parent.begin_mutation().await?;
             let tasks = owner.capture_tasks(&TaskCaptureRequest::current())?;
-            let inputs = owner.capture_input_evidence()?;
+            let inputs = capture_running_source(&owner, &old.id)?;
             let parsed = crate::runtime::tasks::task_from_message(old, "default")?;
             assert_ne!(
                 parsed.created_at, born,
@@ -474,7 +475,7 @@ fn actual_restart_clock() -> std::pin::Pin<Box<dyn std::future::Future<Output = 
                     "{case}"
                 );
             }
-            let mut pruned = owner.capture_input_evidence()?;
+            let mut pruned = capture_running_source(&owner, &old.id)?;
             let old_key = InputEvidenceKey::new(InputEvidenceFamily::Message, &old.id);
             pruned
                 .records
@@ -664,10 +665,9 @@ fn wait_stop_birth(
         assert_eq!(original.work_item_id, work);
         assert_eq!(running.work_item_id, original.work_item_id, "the original producer must stamp typed Work ownership even with inherited operator authority");
         if work_scoped {
-            let mut owner = parent.begin_mutation().await?;
-            prepare_accepted_running_source(&mut owner, &running.id).await?;
+            let owner = parent.begin_mutation().await?;
             let tasks = owner.capture_tasks(&TaskCaptureRequest::current())?;
-            let inputs = owner.capture_input_evidence()?;
+            let inputs = capture_running_source(&owner, &running.id)?;
             let accepted = inputs
                 .lookup(&InputEvidenceKey::new(
                     InputEvidenceFamily::Message,
@@ -787,10 +787,9 @@ async fn accepted_running_expected_birth_cannot_borrow_a_later_actual_task_gener
     let admitted = runtime.enqueue(message).await?;
     let accepted = actual_accepted_running_message(&runtime, &admitted.id).await?;
     {
-        let mut owner = runtime.begin_mutation().await?;
-        prepare_accepted_running_source(&mut owner, &accepted.id).await?;
+        let owner = runtime.begin_mutation().await?;
         let tasks = owner.capture_tasks(&TaskCaptureRequest::current())?;
-        let inputs = owner.capture_input_evidence()?;
+        let inputs = capture_running_source(&owner, &accepted.id)?;
         let parsed = crate::runtime::tasks::task_from_message(&accepted, "default")?;
         assert_eq!(
             qualify(&inputs, &tasks, &accepted, &parsed, None)?
@@ -849,10 +848,9 @@ async fn accepted_running_expected_birth_cannot_borrow_a_later_actual_task_gener
         }
         let admitted = runtime.enqueue(bad).await?;
         let actual = actual_accepted_running_message(&runtime, &admitted.id).await?;
-        let mut owner = runtime.begin_mutation().await?;
-        prepare_accepted_running_source(&mut owner, &actual.id).await?;
+        let owner = runtime.begin_mutation().await?;
         let tasks = owner.capture_tasks(&TaskCaptureRequest::current())?;
-        let inputs = owner.capture_input_evidence()?;
+        let inputs = capture_running_source(&owner, &actual.id)?;
         let parsed = crate::runtime::tasks::task_from_message(&actual, "default")?;
         let error = qualify(&inputs, &tasks, &actual, &parsed, None)
             .err()
@@ -886,10 +884,9 @@ async fn accepted_running_expected_birth_cannot_borrow_a_later_actual_task_gener
     runtime
         .persist_task_transition(&changed, "actual_new_task_birth_ack")
         .await?;
-    let mut owner = runtime.begin_mutation().await?;
-    prepare_accepted_running_source(&mut owner, &accepted.id).await?;
+    let owner = runtime.begin_mutation().await?;
     let tasks = owner.capture_tasks(&TaskCaptureRequest::current())?;
-    let inputs = owner.capture_input_evidence()?;
+    let inputs = capture_running_source(&owner, &accepted.id)?;
     let parsed = crate::runtime::tasks::task_from_message(&accepted, "default")?;
     let error = qualify(&inputs, &tasks, &accepted, &parsed, None)
         .err()
@@ -1265,7 +1262,7 @@ fn v81_running_restart() -> std::pin::Pin<Box<dyn std::future::Future<Output = R
         {
             let owner = parent.begin_mutation().await?;
             let selected = owner.capture_tasks(&TaskCaptureRequest::current())?;
-            let inputs = owner.capture_input_evidence()?;
+            let inputs = capture_running_source(&owner, &old.id)?;
             let parsed = crate::runtime::tasks::task_from_message(old, "default")?;
             let error = qualify(&inputs, &selected, old, &parsed, None)
                 .err()

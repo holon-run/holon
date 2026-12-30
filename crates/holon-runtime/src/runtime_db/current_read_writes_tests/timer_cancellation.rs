@@ -92,7 +92,7 @@ fn current_timer_cancellation_addresses_use_original_unadmitted_wait_selection()
             }
             Ok(())
         })?;
-        native.finish_delta_tx(tx, &mut Default::default())?;
+        native.finish_tx(tx, &Default::default())?;
         Ok(ack)
     })?;
     for (index, id) in ids.iter().enumerate() {

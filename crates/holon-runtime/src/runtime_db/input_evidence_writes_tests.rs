@@ -377,10 +377,7 @@ fn scoped_message_ack_uses_actual_sequence_and_replay_row() -> Result<()> {
         f.db.messages()
             .append_with_index_changes_in_scope(&f.scope, &m, &[])?;
     assert_eq!(first.record, second.record);
-    assert_eq!(
-        first.input_delta.records[0].locator,
-        second.input_delta.records[0].locator
-    );
+    assert_eq!(first.input_delta.revisions, second.input_delta.revisions);
     assert_eq!(f.qualified_rows(1)?, 1);
     Ok(())
 }
@@ -496,9 +493,7 @@ fn retention_same_tx_prunes_only_actual_deleted_current_evidence() -> Result<()>
     assert_eq!(ack.input_deltas.len(), 1);
     let (scope, delta) = &ack.input_deltas[0];
     assert_eq!(scope, &f.scope);
-    assert_eq!(delta.removals.len(), 1);
-    assert_eq!(delta.removals[0].key, old);
-    assert_eq!(delta.removals[0].revision, old_revision + 1);
+    assert_eq!(delta.pruned_keys, vec![old.clone()]);
     assert_eq!(f.revision(&old)?, None);
     assert_eq!(f.prune_revision(&old)?, Some(old_revision + 1));
     assert_eq!(f.revision(&new)?, Some(new_revision));
@@ -796,10 +791,7 @@ fn scoped_transcript_append_retry_keeps_original_qualification() -> Result<()> {
         f.db.transcript_entries()
             .append_in_scope(&f.scope, &transcript)?;
     assert_eq!(first.record, replay.record);
-    assert_eq!(
-        first.input_delta.records[0].locator,
-        replay.input_delta.records[0].locator
-    );
+    assert_eq!(first.input_delta.revisions, replay.input_delta.revisions);
     assert_eq!(f.qualified_rows(1)?, 1);
     Ok(())
 }
@@ -942,15 +934,19 @@ fn started_posture_turn_and_assignment_commit_together_and_roll_back_together() 
     assert_eq!(f.db.agent_states().latest("agent-a")?, Some(next));
     assert_eq!(committed.effects.turns, vec![turn]);
     assert_eq!(
-        committed.effects.input_evidence_delta.message_turn_keys[&message.id],
-        Some("started-turn".into())
+        f.db.connection()?.query_row(
+            "SELECT turn_id FROM conversation_input_assignments WHERE message_id=?1",
+            [&message.id],
+            |row| row.get::<_, String>(0),
+        )?,
+        "started-turn"
     );
     assert!(committed
         .effects
         .input_evidence_delta
-        .records
+        .revisions
         .iter()
-        .any(|record| record.locator.key == Key::new(Family::Turn, "started-turn")));
+        .any(|(key, _)| *key == Key::new(Family::Turn, "started-turn")));
     Ok(())
 }
 
@@ -1073,14 +1069,9 @@ fn scoped_timer_fire_returns_qualified_actual_wake_and_rolls_back_the_whole_tran
     let actual = acknowledgement.record.message.as_ref().unwrap();
     assert!(actual.message_seq.unwrap_or_default() > 0);
     assert_ne!(actual.message_seq, command.message.message_seq);
-    assert_eq!(acknowledgement.input_delta.records.len(), 1);
     assert_eq!(
-        acknowledgement.input_delta.records[0].locator.key,
-        Key::new(Family::Message, &actual.id)
-    );
-    assert_eq!(
-        acknowledgement.input_delta.message_turn_keys[&actual.id],
-        None
+        acknowledgement.input_delta.revisions,
+        vec![(Key::new(Family::Message, &actual.id), 1)]
     );
     let state = acknowledgement.agent_state.as_ref().unwrap();
     assert_eq!(state.expected.as_deref(), Some(&command.agent_state.0));
@@ -1116,11 +1107,11 @@ fn scoped_timer_fire_returns_qualified_actual_wake_and_rolls_back_the_whole_tran
         None,
     )?;
     assert!(!replay.record.advanced && !replay.record.wake_created);
-    assert!(replay.input_delta.records.is_empty());
+    assert!(replay.input_delta.revisions.is_empty());
     assert_eq!(f.qualified_rows(1)?, 1);
     assert_eq!(
         f.revision(&Key::new(Family::Message, &actual.id))?,
-        Some(acknowledgement.input_delta.records[0].locator.revision)
+        Some(acknowledgement.input_delta.revisions[0].1)
     );
     assert_eq!(
         f.db.timers()
@@ -1222,30 +1213,28 @@ fn same_tx_brief_linkage_and_acp_round_settle_register_once_while_followup_tx_in
         fault: None,
         brief_evidence: vec![brief.clone()],
     };
-    let mut commit = f.db.transaction(|tx| {
+    let commit = f.db.transaction(|tx| {
         let native = NativeInputWriteProof::prepare_tx(tx, &f.scope, |visit| {
             visit(Family::Message, &msg.id)?;
             visit(Family::Brief, &brief.id)
         })?;
-        let mut commit =
+        let commit =
             f.db.transitions_in_scope(&f.scope)
                 .commit_queue_tx(tx, &cmd)?;
         if let Some(native) = native {
-            native.finish_delta_tx(tx, &mut commit.effects.input_evidence_delta)?;
+            native.finish_tx(tx, &commit.effects.input_evidence_delta)?;
         }
         Ok(commit)
     })?;
     assert!(commit.applied);
     let brief_key = Key::new(Family::Brief, &brief.id);
     assert_eq!(f.revision(&brief_key)?, Some(1));
-    let advance = commit
-        .effects
-        .input_evidence_delta
-        .query_advance
-        .take()
-        .expect("native birth advance");
-    assert_eq!(advance.base_cursor(), 0);
-    assert_eq!(advance.cursor(), 2);
+    assert_eq!(
+        f.db.transaction(|tx| {
+            crate::runtime_db::input_evidence_snapshot::native_birth::cursor_tx(tx, &f.scope)
+        })?,
+        Some(2)
+    );
     let stored_brief =
         f.db.evidence()
             .brief_by_id(&f.scope.agent_id, &brief.id)?
@@ -1275,14 +1264,18 @@ fn same_tx_brief_linkage_and_acp_round_settle_register_once_while_followup_tx_in
         now,
         acp_round.clone(),
     )?;
-    let v1 = match f.db.evidence().commit_prepared_input_evidence(&p1)? {
-        crate::runtime_db::transitions::InputMutationExecution::Committed { value, .. } => value,
+    match f.db.evidence().commit_prepared_input_evidence(&p1)? {
+        crate::runtime_db::transitions::InputMutationExecution::Committed { .. } => {}
         _ => panic!("expected committed stream round"),
-    };
+    }
     let round_key = Key::new(Family::Transcript, &acp_round.id);
     assert_eq!(f.revision(&round_key)?, Some(1));
-    let adv1 = v1.input_delta.query_advance.as_ref().unwrap();
-    assert_eq!(adv1.cursor() - adv1.base_cursor(), 1);
+    assert_eq!(
+        f.db.transaction(|tx| {
+            crate::runtime_db::input_evidence_snapshot::native_birth::cursor_tx(tx, &f.scope)
+        })?,
+        Some(3)
+    );
 
     let mut settled_round = acp_round.clone();
     settled_round.stop_reason = Some("end_turn".into());
@@ -1292,15 +1285,16 @@ fn same_tx_brief_linkage_and_acp_round_settle_register_once_while_followup_tx_in
         now + Duration::seconds(1),
         settled_round.clone(),
     )?;
-    let v2 = match f.db.evidence().commit_prepared_input_evidence(&p2)? {
-        crate::runtime_db::transitions::InputMutationExecution::Committed { value, .. } => value,
+    match f.db.evidence().commit_prepared_input_evidence(&p2)? {
+        crate::runtime_db::transitions::InputMutationExecution::Committed { .. } => {}
         _ => panic!("expected committed settled round"),
-    };
+    }
     assert_eq!(f.revision(&round_key)?, Some(2));
-    let adv2 = v2.input_delta.query_advance.as_ref().unwrap();
     assert_eq!(
-        adv2.cursor(),
-        adv2.base_cursor(),
+        f.db.transaction(|tx| {
+            crate::runtime_db::input_evidence_snapshot::native_birth::cursor_tx(tx, &f.scope)
+        })?,
+        Some(3),
         "updating an already-born ACP round must not allocate a duplicate birth seq"
     );
 
@@ -1308,7 +1302,7 @@ fn same_tx_brief_linkage_and_acp_round_settle_register_once_while_followup_tx_in
         f.db.transcript_entries()
             .append_in_scope(&f.scope, &settled_round)?;
     assert_eq!(f.revision(&round_key)?, Some(2));
-    assert_eq!(replay.input_delta.records[0].locator.revision, 2);
+    assert_eq!(replay.input_delta.revisions[0], (round_key, 2));
     Ok(())
 }
 
@@ -1402,27 +1396,31 @@ fn savepoint_rollback_never_adopts_historical_null_and_bodyless_prune_tombstone_
         agent_id: "agent-a".into(),
         identity_incarnation: 2,
     };
-    let delta_v2 = f.db.transaction(|tx| {
+    let cursor_before_v2 = f.db.transaction(|tx| {
+        crate::runtime_db::input_evidence_snapshot::native_birth::cursor_tx(tx, &scope_v2)
+    })?;
+    f.db.transaction(|tx| {
         let native = NativeInputWriteProof::prepare_tx(tx, &scope_v2, |visit| {
             visit(Family::Transcript, &pruned_entry.id)
         })?;
         let mut writer = ScopedInputWriter::new(tx, Some(&scope_v2), None);
         let (actual, inserted) = writer.append_transcript_entry(tx, &pruned_entry)?;
         assert!(inserted);
-        let mut delta = register_committed_input_evidence_tx(
+        let delta = register_committed_input_evidence_tx(
             tx,
             &scope_v2,
             &[CanonicalInputEvidence::Transcript(actual)],
         )?;
         if let Some(native) = native {
-            native.finish_delta_tx(tx, &mut delta)?;
+            native.finish_tx(tx, &delta)?;
         }
-        Ok(delta)
+        Ok(())
     })?;
-    let adv_v2 = delta_v2.query_advance.as_ref().unwrap();
+    let cursor_after_v2 = f.db.transaction(|tx| {
+        crate::runtime_db::input_evidence_snapshot::native_birth::cursor_tx(tx, &scope_v2)
+    })?;
     assert_eq!(
-        adv_v2.cursor(),
-        adv_v2.base_cursor(),
+        cursor_after_v2, cursor_before_v2,
         "cross-scope known historical tombstone ID must not be counted as newly born"
     );
     Ok(())
@@ -1442,8 +1440,35 @@ fn require_current_scope_skips_agent_state_decode_and_readonly_reference_require
     let committed =
         f.db.messages()
             .append_with_index_changes_in_scope(&f.scope, &msg, &[])?;
-    let locator = committed.input_delta.records[0].locator.clone();
     let owned_key = Key::new(Family::Message, &msg.id);
+    let locator = f.db.transaction(|tx| {
+        use crate::runtime_db::input_evidence_snapshot::{
+            load_input_evidence_snapshot_tx, InputEvidenceBootstrapSnapshot,
+            InputEvidenceLoadRequest,
+        };
+        let req = InputEvidenceLoadRequest {
+            query: None,
+            windows: Vec::new(),
+            mandatory_roots: [owned_key.clone()].into(),
+            selected_completion_brief_ids: Default::default(),
+            interrupted_sources: Default::default(),
+            record_limit: 16,
+            byte_limit: 1024 * 1024,
+        };
+        let InputEvidenceBootstrapSnapshot::Current(snap) =
+            load_input_evidence_snapshot_tx(tx, &f.scope, &req)?
+        else {
+            anyhow::bail!("scope retired");
+        };
+        Ok(snap
+            .resident
+            .capture()?
+            .lookup(&owned_key)?
+            .unwrap()
+            .locator
+            .clone())
+    })?;
+    let _ = committed;
 
     // Corrupt `agent_states.payload_json` so any accidental `scope_facts()` decode would fail.
     f.db.connection()?.execute(

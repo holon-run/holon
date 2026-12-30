@@ -146,23 +146,13 @@ fn pruning_a_native_attempt_preserves_the_allocation_ordinal_after_reload() -> R
          VALUES('agent',1,'attempt',?1,2)",
         [id],
     )?;
-    let delta = prune_tx(
-        &tx,
-        &scope(1),
-        &Binding { seed_id: None },
-        &[Key::new(Family::Attempt, id)],
-    )?;
-    let replacement = &delta.sources["input"];
+    let replacement = canonical_source_on(&tx, &scope(1), "input")?.unwrap();
     assert!(replacement.attempts[id].pruned);
     assert_eq!(
         replacement.next_attempt_id()?,
         "activation:message:input:attempt:5"
     );
     assert!(replacement.revision > original.revision);
-    assert_eq!(
-        &canonical_source_on(&tx, &scope(1), "input")?.unwrap(),
-        replacement
-    );
     Ok(())
 }
 

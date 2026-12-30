@@ -23,7 +23,6 @@ fn message(text: &str) -> MessageEnvelope {
 }
 fn captured(agent: &AgentState, limit: usize) -> CapturedAgentContext {
     CapturedAgentContext {
-        input_evidence: None,
         work: None,
         tasks: None,
         scheduling: None,

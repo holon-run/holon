@@ -1208,29 +1208,6 @@ pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
                     source_chain,
                 };
             }
-            InputEvidenceSnapshotError::NotPreparedYet { scope, detail } => {
-                let safe_context = BTreeMap::from([
-                    ("agent_id".into(), scope.agent_id.clone()),
-                    (
-                        "identity_incarnation".into(),
-                        scope.identity_incarnation.to_string(),
-                    ),
-                    ("preparation_state".into(), "not_prepared".into()),
-                    ("detail".into(), (*detail).to_string()),
-                ]);
-                return RuntimeErrorDescriptor {
-                    domain: RuntimeErrorDomain::Runtime,
-                    code: "input_evidence_not_prepared".into(),
-                    retryable: true,
-                    operator_message: sanitize_runtime_error_text(&input_error.to_string()),
-                    recovery_hint: Some(
-                        "retry after input-evidence preparation completes for this agent scope"
-                            .into(),
-                    ),
-                    safe_context,
-                    source_chain,
-                };
-            }
             InputEvidenceSnapshotError::NeedsPreparation { scope, .. } => {
                 let mut safe_context =
                     BTreeMap::from([("preparation_state".into(), "record_unqualified".into())]);

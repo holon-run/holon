@@ -128,7 +128,7 @@ impl RuntimeHandle {
                 && root.work.is_some()
                 && root.tasks.is_some()
                 && root.scheduling.is_some()
-                && root.input_evidence.is_some(),
+                && root.scheduler_observer.is_some(),
             unavailable()
         );
         let mut read = self
@@ -223,6 +223,7 @@ pub(in crate::runtime) fn state_domains_need_publication(error: &anyhow::Error) 
     use super::{
         resident_input_evidence::{InputEvidenceReadError, InputQueryError},
         resident_scheduling::SchedulingReadError,
+        resident_state::SchedulerObserverReadError,
         resident_task::TaskReadError,
         resident_work::WorkReadError,
     };
@@ -253,16 +254,14 @@ pub(in crate::runtime) fn state_domains_need_publication(error: &anyhow::Error) 
                 | SchedulingReadError::NeedsHistory
                 | SchedulingReadError::NeedsPreparation(_)
         )
-    ) || error.is::<InputEvidenceReadError>()
+    ) || error.is::<SchedulerObserverReadError>()
+        || error.is::<InputEvidenceReadError>()
         || matches!(
             error.downcast_ref::<InputQueryError>(),
             Some(InputQueryError::NeedsPreparation)
         )
         || matches!(
             error.downcast_ref::<InputEvidenceSnapshotError>(),
-            Some(
-                InputEvidenceSnapshotError::NeedsPreparation { .. }
-                    | InputEvidenceSnapshotError::NotPreparedYet { .. }
-            )
+            Some(InputEvidenceSnapshotError::NeedsPreparation { .. })
         )
 }

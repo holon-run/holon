@@ -24,13 +24,12 @@ mod output_recall;
 mod queries;
 pub(crate) use queries::{
     CapturedBirthInputs, InputQueryCoverage, InputQueryError, InputQueryRead, InputQuerySelection,
-    OriginalInputQuerySource,
 };
 
 #[path = "input_evidence_execution.rs"]
 mod execution;
 pub(crate) use execution::{
-    ExecutionInputCoverage, ExecutionInputDelta, ExecutionSourceCoverage, ExecutionWorkObservation,
+    ExecutionInputCoverage, ExecutionSourceCoverage, ExecutionWorkObservation,
     ExecutionWorkPresence, ObservedWorkExecution, SourceAttemptObservation,
 };
 
@@ -532,58 +531,31 @@ pub(crate) struct CommittedEvidenceRemoval {
     pub revision: u64,
     pub previous_content_digest: Option<String>,
 }
-#[derive(Debug, Clone, Default)]
-pub(crate) struct CommittedInputEvidenceDelta {
-    pub query_advance:
-        Option<Arc<crate::runtime_db::input_evidence_snapshot::CommittedInputQueryAdvance>>,
-    pub output_recall_invalidation:
-        Option<crate::runtime_db::input_evidence_snapshot::OutputRecallInvalidation>,
-    pub execution: ExecutionInputDelta,
-    pub records: Vec<Arc<QualifiedInputEvidence>>,
-    pub removals: Vec<CommittedEvidenceRemoval>,
-    pub replay_source_absences: BTreeMap<String, ReplaySourceAbsence>,
-    /// Complete coverage established by this commit for newly current Turns.
-    pub turn_transcript_keys: BTreeMap<String, BTreeSet<InputEvidenceKey>>,
-    /// None is an actual same-view unassigned input, not a missing preparation.
-    pub message_turn_keys: BTreeMap<String, Option<String>>,
+
+/// Lightweight write-transaction acknowledgement of canonical SQLite
+/// `input_evidence_revision` and tombstone assignments (`#6049`, Stage 7),
+/// replacing closed-world `CommittedInputEvidenceDelta` resident sync glue.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct CommittedInputRegistration {
+    pub scopes: Vec<InputEvidenceScope>,
+    pub revisions: Vec<(InputEvidenceKey, u64)>,
+    pub pruned_keys: Vec<InputEvidenceKey>,
+    pub observer_briefs: Vec<crate::types::BriefRecord>,
+    pub observer_work_executions: Vec<(
+        String,
+        crate::domain::execution_protocol::WorkItemExecutionRecord,
+    )>,
+    pub execution_partition_initialized: bool,
 }
 
-impl CommittedInputEvidenceDelta {
-    pub(super) fn is_empty(&self) -> bool {
-        let Self {
-            query_advance,
-            output_recall_invalidation,
-            execution,
-            records,
-            removals,
-            replay_source_absences,
-            turn_transcript_keys,
-            message_turn_keys,
-        } = self;
-        let ExecutionInputDelta {
-            initialized,
-            sources,
-            open_attempts,
-            nonterminal_work_items,
-            work_items,
-        } = execution;
-        query_advance.is_none()
-            && output_recall_invalidation.is_none()
-            && initialized.is_none()
-            && sources.is_empty()
-            && open_attempts.is_empty()
-            && nonterminal_work_items.is_empty()
-            && work_items.is_empty()
-            && records.is_empty()
-            && removals.is_empty()
-            && replay_source_absences.is_empty()
-            && turn_transcript_keys.is_empty()
-            && message_turn_keys.is_empty()
+impl CommittedInputRegistration {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.revisions.is_empty() && self.pruned_keys.is_empty()
     }
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ResidentInputEvidence {
+pub(crate) struct ValidatedInputEvidenceCut {
     query: Option<Arc<InputQueryCoverage>>,
     output_recall_roots: BTreeSet<InputEvidenceKey>,
     output_recall_task: Option<super::resident_task::TaskFactLocator>,
@@ -596,22 +568,8 @@ pub(crate) struct ResidentInputEvidence {
     /// this snapshot; selector/limit (and output) changes fail the equality check.
     window_projection: Option<Arc<Vec<InputWindowCoverage>>>,
     budget: Option<InputEvidenceBudgetLedger>,
-    /// Key set proven by this instance's last full validation. A published
-    /// instance is immutable until `with_committed` clones it, so the cache is
-    /// exact evidence of prior validation, never a substitute for it.
+    /// Key set proven by this instance's last full validation.
     validated_keys: Option<Arc<BTreeSet<InputEvidenceKey>>>,
-    /// `MutationOwner` epoch under which this resident domain was prepared or
-    /// recovered, distinguishing genuine `OwnerChange` transitions from
-    /// same-owner window/mandatory-root `CoverageMiss` expansions (#5810).
-    prepared_owner_epoch: Option<u64>,
-    /// Durable SQLite `runtime_sequences(domain='input_evidence_mutation')`
-    /// cursor observed inside the preparation transaction's WAL snapshot or
-    /// advanced via `CommittedInputQueryAdvance`, keeping the incremental
-    /// fence strictly MVCC-aligned with `tx` (#5810).
-    verified_mutation_cursor: Option<u64>,
-    /// Canonical `input_evidence_birth` sequence observed when this snapshot
-    /// was prepared or advanced via `CommittedInputQueryAdvance`.
-    verified_birth_cursor: Option<u64>,
 }
 /// This object retains selected allocations, not the domain map or published root.
 #[derive(Debug)]
@@ -811,7 +769,7 @@ impl CapturedInputEvidence {
         Ok(state)
     }
 }
-impl ResidentInputEvidence {
+impl ValidatedInputEvidenceCut {
     pub(crate) fn bootstrap(
         scope: InputEvidenceScope,
         records: Vec<Arc<QualifiedInputEvidence>>,
@@ -852,9 +810,6 @@ impl ResidentInputEvidence {
             window_projection: None,
             budget: None,
             validated_keys: None,
-            prepared_owner_epoch: None,
-            verified_mutation_cursor: None,
-            verified_birth_cursor: None,
         };
         result.trim_and_validate()?;
         Ok(result)
@@ -862,28 +817,6 @@ impl ResidentInputEvidence {
     pub(crate) fn with_budget(mut self, budget: InputEvidenceBudgetLedger) -> Result<Self> {
         self.budget = Some(budget);
         Ok(self)
-    }
-    pub(crate) fn with_owner_epoch(mut self, owner_epoch: u64) -> Self {
-        self.prepared_owner_epoch = Some(owner_epoch);
-        self
-    }
-    pub(crate) fn prepared_owner_epoch(&self) -> Option<u64> {
-        self.prepared_owner_epoch
-    }
-    pub(crate) fn with_incremental_fence(
-        mut self,
-        mutation_cursor: Option<u64>,
-        birth_cursor: Option<u64>,
-    ) -> Self {
-        self.verified_mutation_cursor = mutation_cursor;
-        self.verified_birth_cursor = birth_cursor;
-        self
-    }
-    pub(crate) fn incremental_fence(&self) -> (Option<u64>, Option<u64>) {
-        (self.verified_mutation_cursor, self.verified_birth_cursor)
-    }
-    pub(crate) fn optional_query_coverage(&self) -> Option<&Arc<InputQueryCoverage>> {
-        self.query.as_ref()
     }
     pub(crate) fn records_map(&self) -> &BTreeMap<InputEvidenceKey, Arc<QualifiedInputEvidence>> {
         self.domain.records()
@@ -918,42 +851,6 @@ impl ResidentInputEvidence {
                     .iter()
                     .map(|id| (InputEvidenceFamily::WorkExecution, id.as_str())),
             )
-    }
-    pub(crate) fn nonterminal_execution_roots_after(
-        &self,
-        delta: &CommittedInputEvidenceDelta,
-    ) -> Result<BTreeSet<InputEvidenceKey>> {
-        use crate::domain::execution_protocol::{ExecutionAttemptState, WorkItemExecutionState};
-        let selected = self.validated_required_keys()?;
-        // Index this commit only. Later records win, including over removals,
-        // without rescanning the delta for every selected record and suffix.
-        let replacements = delta
-            .records
-            .iter()
-            .map(|record| (&record.locator.key, record))
-            .collect::<BTreeMap<_, _>>();
-        let removals = delta
-            .removals
-            .iter()
-            .map(|removed| &removed.key)
-            .collect::<BTreeSet<_>>();
-        let effective = selected
-            .iter()
-            .filter(|key| !removals.contains(key) && !replacements.contains_key(key))
-            .filter_map(|key| self.domain.records().get(key))
-            .chain(replacements.values().copied());
-        Ok(effective
-            .filter(|record| match &record.record {
-                PreparedInputEvidence::Attempt(attempt) => {
-                    attempt.state != ExecutionAttemptState::Settled
-                }
-                PreparedInputEvidence::WorkExecution { record, .. } => {
-                    !matches!(record.state, WorkItemExecutionState::Terminal { .. })
-                }
-                _ => false,
-            })
-            .map(|record| record.locator.key.clone())
-            .collect())
     }
     pub(crate) fn capture(&self) -> Result<CapturedInputEvidence> {
         self.capture_inner()
@@ -1414,349 +1311,6 @@ impl ResidentInputEvidence {
             captured.execution_interrupted_attempts_for_source(source)?;
         }
         Ok(Some(captured))
-    }
-    /// `mandatory_roots` is the actual committed queue/protocol/root selection,
-    /// supplied by the owner installer, never inferred from command arguments.
-    /// No Input write or selection change means the original publication and
-    /// its allocation guards are still exact, not a new candidate to validate.
-    pub(super) fn can_retain_after(
-        &self,
-        delta: &CommittedInputEvidenceDelta,
-        mandatory_roots: &BTreeSet<InputEvidenceKey>,
-    ) -> bool {
-        self.validated_keys.is_some()
-            && delta.is_empty()
-            && *mandatory_roots == self.coverage().mandatory_roots
-    }
-
-    pub(crate) fn with_committed(
-        &self,
-        delta: &CommittedInputEvidenceDelta,
-        mandatory_roots: BTreeSet<InputEvidenceKey>,
-    ) -> Result<Option<Self>> {
-        if let Some(advance) = &delta.query_advance {
-            advance.validate_delta(self.scope(), &delta.records)?;
-        }
-        let query_publication = delta
-            .query_advance
-            .as_ref()
-            .map(|advance| advance.install_query(self.query.as_ref(), self.budget.as_ref()))
-            .transpose()?
-            .flatten();
-        let mut next = self.clone();
-        // The merged candidate is not the validated publication of `self`.
-        next.validated_keys = None;
-        // Until the original writer supplies its complete query publication,
-        // an acknowledged cut must never preserve stale query completeness.
-        // Existing captures retain their original cut.
-        let mut removed_query_roots = false;
-        if query_publication.is_none()
-            && (delta.query_advance.is_some()
-                || !delta.records.is_empty()
-                || !delta.removals.is_empty()
-                || delta.output_recall_invalidation.is_some())
-        {
-            removed_query_roots = next.query.take().is_some();
-        }
-        // A real D3 write invalidates read-only recall. Old captures keep their
-        // pinned bytes; the old locator cannot recreate durable qualification.
-        if let Some(invalidation) = &delta.output_recall_invalidation {
-            ensure!(
-                invalidation.belongs_to(self.scope()),
-                "Output invalidation scope differs"
-            );
-        }
-        if delta.output_recall_invalidation.is_some()
-            || !delta.records.is_empty()
-            || !delta.removals.is_empty()
-            || delta.execution.initialized.is_some()
-            || !delta.execution.sources.is_empty()
-            || !delta.execution.open_attempts.is_empty()
-            || !delta.execution.nonterminal_work_items.is_empty()
-            || !delta.execution.work_items.is_empty()
-        {
-            let removed_recall_roots = !next.output_recall_roots.is_empty();
-            next.output_recall_roots.clear();
-            next.output_recall_task = None;
-            // Only a changed selection needs an intermediate trim. Every
-            // merged cut still receives full validation below.
-            if removed_query_roots || removed_recall_roots {
-                next.trim_and_validate()?;
-                next.validated_keys = None;
-            }
-        }
-        let changed = delta
-            .records
-            .iter()
-            .map(|record| &record.locator.key)
-            .chain(delta.removals.iter().map(|removal| &removal.key))
-            .collect::<BTreeSet<_>>();
-        next.domain
-            .coverage_mut()
-            .replay_source_absences
-            .retain(|_, proof| !changed.iter().any(|key| proof.observes_key(key)));
-        next.domain
-            .coverage_mut()
-            .selected_completion_brief_ids
-            .retain(|id| {
-                let head_key = InputEvidenceKey::new(InputEvidenceFamily::Brief, id);
-                if changed.contains(&head_key) {
-                    return false;
-                }
-                if self
-                    .coverage()
-                    .completion_source_observations
-                    .iter()
-                    .any(|proof| {
-                        proof.head.key == head_key
-                            && changed.iter().any(|key| proof.observes_key(key))
-                    })
-                {
-                    return false;
-                }
-                let Some(head) = self.domain.records().get(&head_key) else {
-                    return false;
-                };
-                let PreparedInputEvidence::Brief(brief) = &head.record else {
-                    return false;
-                };
-                if let Some(source) = brief.content_source.transcript_entry_id() {
-                    let source_key = InputEvidenceKey::new(InputEvidenceFamily::Transcript, source);
-                    if changed.contains(&source_key) {
-                        return false;
-                    }
-                    if self
-                        .domain
-                        .records()
-                        .get(&source_key)
-                        .is_some_and(|record| match &record.record {
-                            PreparedInputEvidence::Transcript(entry) => {
-                                entry.related_message_id.as_ref().is_some_and(|id| {
-                                    changed.contains(&InputEvidenceKey::new(
-                                        InputEvidenceFamily::Message,
-                                        id,
-                                    ))
-                                })
-                            }
-                            _ => false,
-                        })
-                    {
-                        return false;
-                    }
-                }
-                true
-            });
-        {
-            let (_, next_coverage, _) = next.domain.parts_mut();
-            let retained_briefs = &next_coverage.selected_completion_brief_ids;
-            next_coverage
-                .completion_source_observations
-                .retain(|proof| retained_briefs.contains(&proof.head.key.id));
-        }
-        // An actual source/body write invalidates only related observations.
-        // The next explicit owner preparation re-observes absence/presence.
-        next.domain
-            .coverage_mut()
-            .recovery_source_absences
-            .retain(|_, proof| {
-                !delta.records.iter().any(|record| {
-                    record.locator.key == proof.recovery_message.key
-                        || record.locator.key
-                            == InputEvidenceKey::new(
-                                InputEvidenceFamily::Message,
-                                &proof.source_message_id,
-                            )
-                        || record.locator.key
-                            == InputEvidenceKey::new(
-                                InputEvidenceFamily::Turn,
-                                &proof.source_turn_id,
-                            )
-                }) && !delta.removals.iter().any(|record| {
-                    record.key == proof.recovery_message.key
-                        || record.key
-                            == InputEvidenceKey::new(
-                                InputEvidenceFamily::Message,
-                                &proof.source_message_id,
-                            )
-                        || record.key
-                            == InputEvidenceKey::new(
-                                InputEvidenceFamily::Turn,
-                                &proof.source_turn_id,
-                            )
-                })
-            });
-        next.domain.coverage_mut().mandatory_roots = mandatory_roots;
-        next.domain
-            .coverage_mut()
-            .execution
-            .apply(&delta.execution)?;
-        for locator in &delta.removals {
-            ensure!(locator.scope == *self.scope(), "removal scope mismatch");
-            if let Some(old) = next.domain.records().get(&locator.key) {
-                ensure!(
-                    locator.revision > old.locator.revision,
-                    "stale evidence removal"
-                );
-                if old.locator.revision > 0
-                    && old.locator.revision.checked_add(1) == Some(locator.revision)
-                {
-                    ensure!(
-                        locator.previous_content_digest.as_ref()
-                            == Some(&old.locator.content_digest),
-                        "evidence removal differs from its immediate predecessor"
-                    );
-                }
-            }
-            if next
-                .coverage()
-                .windows
-                .iter()
-                .any(|window| !window.is_exhaustive && window.keys.contains(&locator.key))
-            {
-                return Ok(None);
-            }
-            next.window_projection = None;
-            next.domain.records_mut().remove(&locator.key);
-            next.domain
-                .coverage_mut()
-                .unavailable
-                .insert(locator.key.clone());
-        }
-        for record in &delta.records {
-            if let PreparedInputEvidence::Message(message) = &record.record {
-                ensure!(
-                    delta.message_turn_keys.contains_key(&message.id),
-                    "committed Message is missing its canonical assignment observation"
-                );
-            }
-            ensure!(
-                record.locator.scope == *self.scope() && record.locator.key == record.record.key(),
-                "committed evidence scope/key mismatch"
-            );
-            if let Some(old) = next.domain.records().get(&record.locator.key) {
-                if old.locator.revision == record.locator.revision {
-                    ensure!(
-                        old.as_ref() == record.as_ref(),
-                        "same revision has different evidence"
-                    );
-                    continue;
-                }
-                ensure!(
-                    old.locator.revision < record.locator.revision,
-                    "stale committed evidence"
-                );
-            }
-            next.domain
-                .coverage_mut()
-                .unavailable
-                .remove(&record.locator.key);
-            next.window_projection = None;
-            next.domain
-                .records_mut()
-                .insert(record.locator.key.clone(), record.clone());
-        }
-        for (message_id, turn) in &delta.message_turn_keys {
-            next.domain
-                .coverage_mut()
-                .message_turn_keys
-                .insert(message_id.clone(), turn.clone());
-        }
-        for (id, proof) in &delta.replay_source_absences {
-            ensure!(
-                delta
-                    .records
-                    .iter()
-                    .any(|record| { record.locator.key.id == *id && proof.matches(record) }),
-                "committed replay absence has no exact final Turn"
-            );
-            next.domain
-                .coverage_mut()
-                .replay_source_absences
-                .insert(id.clone(), proof.clone());
-        }
-        for (turn_id, keys) in &delta.turn_transcript_keys {
-            ensure!(
-                keys.iter()
-                    .all(|key| key.family == InputEvidenceFamily::Transcript),
-                "Turn transcript frontier contains another evidence family"
-            );
-            next.domain
-                .coverage_mut()
-                .turn_transcript_keys
-                .insert(turn_id.clone(), keys.clone());
-        }
-        for evidence in &delta.records {
-            if let PreparedInputEvidence::Transcript(entry) = &evidence.record {
-                for keys in next.domain.coverage_mut().turn_transcript_keys.values_mut() {
-                    keys.remove(&evidence.locator.key);
-                }
-                if let Some(keys) = entry
-                    .data
-                    .get("turn_id")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|turn_id| {
-                        next.domain
-                            .coverage_mut()
-                            .turn_transcript_keys
-                            .get_mut(turn_id)
-                    })
-                {
-                    keys.insert(evidence.locator.key.clone());
-                }
-            }
-        }
-        next.refresh_window_projection();
-        // Keep the old accepted query roots through intermediate recall trim.
-        // The new frontier becomes selectable only after every D3 body merges.
-        if let Some(query) = query_publication {
-            next.query = Some(query);
-        }
-        match &delta.query_advance {
-            Some(advance) => {
-                next.verified_birth_cursor = (self.verified_birth_cursor
-                    == Some(advance.base_cursor()))
-                .then_some(advance.cursor());
-                match advance.mutation_advance() {
-                    Some((prev_mutation, next_mutation)) => {
-                        next.verified_mutation_cursor = (self.verified_mutation_cursor
-                            == Some(prev_mutation))
-                        .then_some(next_mutation);
-                    }
-                    None if !delta.records.is_empty() || !delta.removals.is_empty() => {
-                        next.verified_mutation_cursor = None;
-                    }
-                    None => {}
-                }
-            }
-            None if !delta.records.is_empty() || !delta.removals.is_empty() => {
-                next.verified_mutation_cursor = None;
-                next.verified_birth_cursor = None;
-            }
-            None => {}
-        }
-        if let Err(error) = next.trim_and_validate() {
-            #[cfg(test)]
-            eprintln!(
-                "input commit requires preparation: agent={} validation={error:#}",
-                self.scope().agent_id
-            );
-            #[cfg(not(test))]
-            let _ = error;
-            return Ok(None);
-        }
-        Ok(Some(next))
-    }
-
-    fn refresh_window_projection(&mut self) {
-        if self.window_projection.as_deref() == Some(&self.coverage().windows) {
-            return;
-        }
-        self.window_projection = None;
-        let (_, coverage, records) = self.domain.parts_mut();
-        for window in &mut coverage.windows {
-            window.project_from_records(records.values());
-        }
-        self.window_projection = Some(Arc::new(coverage.windows.clone()));
     }
 
     fn references(&self, record: &QualifiedInputEvidence) -> Result<BTreeSet<InputEvidenceKey>> {

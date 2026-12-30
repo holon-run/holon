@@ -38,7 +38,7 @@ async fn fixture() -> (tempfile::TempDir, RuntimeHandle) {
         .committed_prepared_with_inputs(
             root.state.clone(),
             root.episodes.clone(),
-            root.input_evidence.clone(),
+            root.scheduler_observer.clone(),
             None,
         )
         .unwrap();
@@ -87,8 +87,8 @@ async fn named_work_preparation_preserves_other_domains_and_is_idempotent() -> R
     assert!(after.token.generation > before.token.generation);
     assert_eq!(after.state, before.state);
     assert!(Arc::ptr_eq(
-        after.input_evidence.as_ref().unwrap(),
-        before.input_evidence.as_ref().unwrap()
+        after.scheduler_observer.as_ref().unwrap(),
+        before.scheduler_observer.as_ref().unwrap()
     ));
     assert!(Arc::ptr_eq(
         after.episodes.as_ref().unwrap(),

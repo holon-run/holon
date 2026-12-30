@@ -38,7 +38,7 @@ pub(crate) fn remove_qualified_terminal_queue_for_fixture(
         );
         let current = current.finish(|visit| visit(CurrentFamily::Queue, message_id))?;
         let mut commit = acknowledge_input_evidence_tx(tx, scope, (), &[])?;
-        native.finish_delta_tx(tx, &mut commit.input_delta)?;
+        native.finish_tx(tx, &commit.input_delta)?;
         commit.current_read_writes = Some(current);
         Ok(commit)
     })

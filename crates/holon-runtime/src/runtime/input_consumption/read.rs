@@ -1494,7 +1494,7 @@ impl RuntimeHandle {
     ) -> Result<T> {
         let scope = owner.input_evidence_scope();
         let state = owner.committed_state();
-        super::super::input_preparation::read_owner_input(
+        crate::runtime_db::input_preparation::read_owner_input_with_scheduling_scope(
             &self.inner.runtime_db,
             &scope,
             state,

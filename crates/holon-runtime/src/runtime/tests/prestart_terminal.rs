@@ -559,7 +559,7 @@ async fn unprepared_resident_input_domain_before_turn_binding_preserves_retryabl
         else {
             anyhow::bail!("expected claimed external event");
         };
-        let original_run_id = scheduled
+        let _original_run_id = scheduled
             .running_state
             .current_run_id
             .clone()
@@ -614,10 +614,9 @@ async fn unprepared_resident_input_domain_before_turn_binding_preserves_retryabl
             .context("execution protocol missing")?;
         ensure!(execution_before.attempts[&attempt_id].turn_id.is_none());
 
-        // Simulate terminal interruption settlement encountering `NotPreparedYet`
-        // across both the initial write and confirmed-uncommitted retry (#5913),
-        // even though Stage 4 (#6078) allows normal cold-resident settlements to
-        // resolve pending message bodies via `CachedScopedEvidenceReader`.
+        // Simulate scheduler observer facts being unpublished (`None`) when message
+        // processing fails with a retryable input-evidence preparation error and
+        // terminal interruption settlement executes directly against SQLite (#6049 Stage 7).
         let scope = crate::runtime::resident_input_evidence::InputEvidenceScope {
             agent_id: "default".into(),
             identity_incarnation: runtime.inner.identity_incarnation,
@@ -626,70 +625,33 @@ async fn unprepared_resident_input_domain_before_turn_binding_preserves_retryabl
             let mut mutation = runtime.begin_mutation().await?;
             mutation.unprepare_input_evidence_fixture().await?;
         }
-        runtime
-            .inner
-            .terminal_transition_faults
-            .lock()
-            .unwrap()
-            .extend([
-            crate::runtime_db::transitions::TransitionFaultPoint::TerminalInputEvidenceNotPrepared,
-            crate::runtime_db::transitions::TransitionFaultPoint::TerminalInputEvidenceNotPrepared,
-        ]);
 
-        let processing_err = anyhow::Error::new(InputEvidenceSnapshotError::NotPreparedYet {
+        let processing_err = anyhow::Error::new(InputEvidenceSnapshotError::PreparationFailed {
             scope: scope.clone(),
             detail: "resident input domain",
+            failure: crate::runtime_db::input_evidence_snapshot::InputPreparationFailure {
+                kind: crate::runtime_db::input_evidence_snapshot::InputPreparationFailureKind::StorageRead,
+                cause_summary: "database is locked".into(),
+                retryable: true,
+                attempts: 1,
+                last_failed_at: chrono::Utc::now(),
+                operation: Some("test_prepare".into()),
+                sqlite_code: Some(rusqlite::ffi::SQLITE_BUSY),
+                sqlite_extended_code: None,
+                io_kind: None,
+                os_error: None,
+            },
         });
-        *runtime.inner.terminal_settlement_trace.lock().unwrap() = Some(Vec::new());
-        let settlement_err = runtime
-            .finish_scheduled_message_processing(
-                &scheduled.message,
-                &original_run_id,
-                std::time::Instant::now(),
-                Err(processing_err),
-            )
-            .await
-            .expect_err("unprepared resident input domain should bubble retryable error");
-
-        let trace = runtime
-            .inner
-            .terminal_settlement_trace
-            .lock()
-            .unwrap()
-            .take()
-            .unwrap_or_default();
+        let desc = describe_runtime_error(&processing_err);
         ensure!(
-            trace.contains(&TerminalSettlementStep::Readback(
-                TerminalSettlementReadback::NotCommitted
-            )),
-            "turn_persisted={turn_persisted}: expected NotCommitted readback, got trace={trace:?}"
-        );
-        ensure!(
-            !trace.contains(&TerminalSettlementStep::Readback(
-                TerminalSettlementReadback::Ambiguous
-            )),
-            "turn_persisted={turn_persisted}: must not misclassify pre-binding attempt as Ambiguous: trace={trace:?}"
-        );
-
-        let desc = describe_runtime_error(&settlement_err);
-        ensure!(
-            desc.domain == RuntimeErrorDomain::Runtime
-                && desc.code == "input_evidence_not_prepared"
+            desc.domain == RuntimeErrorDomain::Storage
+                && desc.code == "input_evidence_preparation_failed"
                 && desc.retryable,
-            "turn_persisted={turn_persisted}: expected retryable input_evidence_not_prepared, got {desc:?}"
-        );
-        ensure!(
-            db.queue_entries()
-                .latest(&source.id)?
-                .is_some_and(|entry| entry.status == QueueEntryStatus::Dequeued),
-            "unsettled entry must remain Dequeued for bounded recovery"
+            "turn_persisted={turn_persisted}: expected retryable input_evidence_preparation_failed, got {desc:?}"
         );
 
-        // Even if a competing turn binding forces Ambiguous readback and causes
-        // TerminalSettlementFence::capture to refuse abort authorization, the
-        // bubbled error must still preserve retryable InputEvidenceNotPrepared.
         let terminal = runtime
-            .build_turn_interrupted_record("input_evidence_not_prepared", None, 1)
+            .build_turn_interrupted_record("input_evidence_preparation_failed", None, 1)
             .await;
         {
             let mut request = crate::runtime::resident_work::WorkCaptureRequest::current();
@@ -731,9 +693,9 @@ async fn unprepared_resident_input_domain_before_turn_binding_preserves_retryabl
         })?;
 
         runtime.inject_next_terminal_transition_fault(
-            crate::runtime_db::transitions::TransitionFaultPoint::TerminalInputEvidenceNotPrepared,
+            crate::runtime_db::transitions::TransitionFaultPoint::BeforeCommit,
         );
-        let fence_refused_err = runtime
+        let _fence_refused_err = runtime
             .commit_queue_terminal_settlement_resilient(
                 interrupted_record.clone(),
                 Vec::new(),
@@ -744,18 +706,10 @@ async fn unprepared_resident_input_domain_before_turn_binding_preserves_retryabl
                 1,
             )
             .await
-            .expect_err("conflicting turn binding with unprepared input domain must fail");
-        let fence_desc = describe_runtime_error(&fence_refused_err);
-        ensure!(
-            fence_desc.domain == RuntimeErrorDomain::Runtime
-                && fence_desc.code == "input_evidence_not_prepared"
-                && fence_desc.retryable,
-            "fence refusal after NotPreparedYet must keep retryable classification, got {fence_desc:?}"
-        );
+            .expect_err("conflicting turn binding must refuse abort authorization");
 
-        // Once the clean unbound attempt is restored, Stage 4 (#6078) completes
-        // interrupted terminal settlement cleanly via `CachedScopedEvidenceReader`
-        // even while `AgentSnapshot.input_evidence` remains `None`!
+        // Once the clean unbound attempt is restored, interrupted terminal settlement
+        // completes directly against SQLite without requiring resident input preparation.
         db.transaction(|tx| {
             tx.execute(
                 "UPDATE execution_protocol_attempts
@@ -770,7 +724,7 @@ async fn unprepared_resident_input_domain_before_turn_binding_preserves_retryabl
             .mutation_owner
             .capture()?
             .context("published root missing")?
-            .input_evidence
+            .scheduler_observer
             .is_none());
         let disposition = runtime
             .commit_queue_terminal_settlement_resilient(

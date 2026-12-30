@@ -2,9 +2,8 @@
 //! loader's fresh receipt/absence and coherent-domain proof.
 
 use super::*;
-use crate::runtime::resident_input_evidence::{
-    InputEvidenceCoverage, InputEvidenceScope, ResidentInputEvidence,
-};
+use crate::runtime::resident_input_evidence::InputEvidenceScope;
+use crate::runtime::resident_state::SchedulerObserverFacts;
 use crate::runtime_db::input_mutation_receipts::{
     InputMutationFamily, OriginalInputMutationAttempt, PreparedInputMutation,
 };
@@ -32,29 +31,8 @@ fn input_witness(operation: &str, scopes: Vec<InputEvidenceScope>) -> MutationWi
     .unwrap()
 }
 
-fn inputs(agent_id: &str, incarnation: u64) -> Arc<ResidentInputEvidence> {
-    Arc::new(
-        ResidentInputEvidence::bootstrap(
-            scope(agent_id, incarnation),
-            Vec::new(),
-            InputEvidenceCoverage {
-                selected_completion_brief_ids: Default::default(),
-                completion_source_observations: Default::default(),
-                recovery_source_absences: Default::default(),
-                replay_source_absences: Default::default(),
-                recovery_lineage_messages: Default::default(),
-                execution: Default::default(),
-                windows: Vec::new(),
-                mandatory_roots: Default::default(),
-                turn_transcript_keys: Default::default(),
-                message_turn_keys: Default::default(),
-                unavailable: Default::default(),
-                record_limit: 32,
-                byte_limit: 1024,
-            },
-        )
-        .unwrap(),
-    )
+fn observer(agent_id: &str, incarnation: u64) -> Arc<SchedulerObserverFacts> {
+    Arc::new(SchedulerObserverFacts::empty(scope(agent_id, incarnation)))
 }
 
 fn ready_facts(agent_id: &str, incarnation: u64, pending: usize) -> KnownCommit {
@@ -65,7 +43,7 @@ fn ready_facts(agent_id: &str, incarnation: u64, pending: usize) -> KnownCommit 
         scheduling: None,
         state: scoped_state(agent_id, pending),
         episodes: Some(prepared_episodes(agent_id, incarnation)),
-        input_evidence: Some(inputs(agent_id, incarnation)),
+        scheduler_observer: Some(observer(agent_id, incarnation)),
         runtime: None,
     }
 }
@@ -229,7 +207,7 @@ async fn input_presence_validates_every_domain_before_promoting_any_group_member
             scheduling: None,
             state: scoped_state("agent-b", 4),
             episodes: Some(prepared_episodes("agent-b", 8)),
-            input_evidence: Some(inputs("agent-b", 9)),
+            scheduler_observer: Some(observer("agent-b", 9)),
             runtime: None,
         },
         KnownCommit::Metadata(Arc::new(IdentityMutationFacts {
@@ -287,16 +265,16 @@ async fn input_presence_retains_current_domains_and_retired_metadata_until_whole
         keys
     };
     let current = ready_facts("agent-a", 3, 91);
-    let (exact_state, exact_episodes, exact_inputs) = match &current {
+    let (exact_state, exact_episodes, exact_observer) = match &current {
         KnownCommit::State {
             state,
             episodes,
-            input_evidence,
+            scheduler_observer,
             ..
         } => (
             state.clone(),
             episodes.clone().unwrap(),
-            input_evidence.clone().unwrap(),
+            scheduler_observer.clone().unwrap(),
         ),
         _ => unreachable!(),
     };
@@ -337,8 +315,8 @@ async fn input_presence_retains_current_domains_and_retired_metadata_until_whole
         &exact_episodes
     ));
     assert!(Arc::ptr_eq(
-        restored.input_evidence.as_ref().unwrap(),
-        &exact_inputs
+        restored.scheduler_observer.as_ref().unwrap(),
+        &exact_observer
     ));
     assert_eq!(restored.token.generation, old_a.token.generation + 1);
     assert!(

@@ -356,18 +356,24 @@ async fn independent_audit_turn_barriers_publish_original_qualified_notification
         .unwrap();
     assert!(turn.external_side_effect_possible);
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
-    let captured = root
-        .input_evidence
-        .as_ref()
-        .context("barrier Input domain")?
-        .capture()?;
+    assert!(root.scheduler_observer.is_some());
+    let turn_key = crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+        crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,
+        &turn_id,
+    );
+    let captured = runtime
+        .begin_mutation()
+        .await?
+        .capture_scoped_input_roots_read(
+            "test.current_audit.barrier_turn",
+            std::collections::BTreeSet::from([turn_key.clone()]),
+            Default::default(),
+            false,
+            None,
+            None,
+        )?;
     let input = captured
-        .lookup(
-            &crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-                crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,
-                &turn_id,
-            ),
-        )?
+        .lookup(&turn_key)?
         .context("barrier qualified Turn")?;
     assert!(matches!(
         &input.record,
@@ -522,19 +528,23 @@ async fn independent_audit_turn_barrier_keeps_turn_ack_when_later_audit_fails() 
     );
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
     assert_eq!(root.state, accepted);
-    let inputs = root
-        .input_evidence
-        .as_ref()
-        .context("barrier Input")?
-        .capture()?;
-    let record = inputs
-        .lookup(
-            &crate::runtime::resident_input_evidence::InputEvidenceKey::new(
-                crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,
-                &turn_id,
-            ),
-        )?
-        .context("original Turn ACK")?;
+    assert!(root.scheduler_observer.is_some());
+    let turn_key = crate::runtime::resident_input_evidence::InputEvidenceKey::new(
+        crate::runtime::resident_input_evidence::InputEvidenceFamily::Turn,
+        &turn_id,
+    );
+    let inputs = runtime
+        .begin_mutation()
+        .await?
+        .capture_scoped_input_roots_read(
+            "test.current_audit.rejected_audit_turn",
+            std::collections::BTreeSet::from([turn_key.clone()]),
+            Default::default(),
+            false,
+            None,
+            None,
+        )?;
+    let record = inputs.lookup(&turn_key)?.context("original Turn ACK")?;
     assert!(matches!(
         &record.record,
         crate::runtime::resident_input_evidence::PreparedInputEvidence::Turn(turn)
@@ -636,11 +646,23 @@ async fn tool_result_has_one_receipt_and_publishes_both_audits_with_the_barrier(
             .unwrap()
             .external_side_effect_possible
     );
-    let captured = root.input_evidence.as_ref().unwrap().capture()?;
-    let tool = captured.lookup(&resident_input_evidence::InputEvidenceKey::new(
+    assert!(root.scheduler_observer.is_some());
+    let tool_key = resident_input_evidence::InputEvidenceKey::new(
         resident_input_evidence::InputEvidenceFamily::ToolExecution,
         &record.id,
-    ))?;
+    );
+    let captured = runtime
+        .begin_mutation()
+        .await?
+        .capture_scoped_input_roots_read(
+            "test.current_audit.settled_tool",
+            std::collections::BTreeSet::from([tool_key.clone()]),
+            Default::default(),
+            false,
+            None,
+            None,
+        )?;
+    let tool = captured.lookup(&tool_key)?;
     assert!(tool.is_some());
     let mut kinds = Vec::new();
     while let Ok(published) = rx.try_recv() {

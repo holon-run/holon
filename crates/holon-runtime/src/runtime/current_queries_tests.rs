@@ -63,25 +63,7 @@ async fn input_preparation_keeps_only_live_queue_roles() -> Result<()> {
     drop(mutation);
     drop(exited);
     let mut mutation = runtime.begin_mutation().await?;
-    let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
-    let input = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
-        query: Some(super::resident_input_evidence::InputQueryRead {
-            selection: Default::default(),
-            ledger: runtime.inner.input_evidence_budget.clone(),
-        }),
-        windows: vec![
-            crate::runtime_db::input_evidence_snapshot::InputWindowRequest {
-                selector: super::resident_input_evidence::InputWindowSelector::RecentTranscript,
-                limit: 1,
-            },
-        ],
-        mandatory_roots: Default::default(),
-        interrupted_sources: Default::default(),
-        selected_completion_brief_ids: Default::default(),
-        record_limit,
-        byte_limit,
-    };
-    mutation.prepare_owner_input_request(&input, 0).await?;
+    mutation.prepare_current_query(None).await?;
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
     let query = root
         .current
@@ -113,27 +95,25 @@ async fn input_preparation_releases_exited_current_event_interval() -> Result<()
     assert_eq!(retained.events().count(), 128);
     let body = Arc::downgrade(&retained.current.events[0]);
     drop(session);
-    let mut mutation = runtime.begin_mutation().await?;
-    let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
-    let input = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
-        query: Some(super::resident_input_evidence::InputQueryRead {
-            selection: Default::default(),
-            ledger: runtime.inner.input_evidence_budget.clone(),
-        }),
-        windows: vec![
-            crate::runtime_db::input_evidence_snapshot::InputWindowRequest {
-                selector: super::resident_input_evidence::InputWindowSelector::RecentTranscript,
-                limit: 1,
-            },
-        ],
-        mandatory_roots: Default::default(),
-        interrupted_sources: Default::default(),
-        selected_completion_brief_ids: Default::default(),
-        record_limit,
-        byte_limit,
-    };
     let start = std::time::Instant::now();
-    mutation.prepare_owner_input_request(&input, 0).await?;
+    // Unpublish `current` first so `prepare_current_query(None)` exercises a full
+    // SQLite rebuild to the live lease union, dropping the exited 128-event interval.
+    {
+        let root = runtime.inner.mutation_owner.capture()?.unwrap();
+        let mut reservation = runtime.inner.mutation_owner.reserve().await?;
+        reservation.begin("test-release-exited-current".into())?;
+        reservation.committed_prepared_with_scheduling_domains(
+            root.state.clone(),
+            root.episodes.clone(),
+            root.scheduler_observer.clone(),
+            root.work.clone(),
+            root.tasks.clone(),
+            root.scheduling.clone(),
+        )?;
+        reservation.publish(root.state.clone())?;
+    }
+    let mut mutation = runtime.begin_mutation().await?;
+    mutation.prepare_current_query(None).await?;
     drop(mutation);
     let root = runtime.inner.mutation_owner.capture()?.unwrap();
     let query = root
@@ -242,36 +222,24 @@ async fn current_preparation_keeps_live_union_and_recovers_missing_domain() -> R
     mutation.prepare_current_query(Some(&request)).await?;
     assert_eq!(runtime.capture_run_once(&session)?.events().count(), 1);
 
-    // Expanding Input must prepare the live Current union in the same cut.
-    let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy()?;
-    let input = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
-        query: Some(super::resident_input_evidence::InputQueryRead {
-            selection: Default::default(),
-            ledger: runtime.inner.input_evidence_budget.clone(),
-        }),
-        windows: vec![
-            crate::runtime_db::input_evidence_snapshot::InputWindowRequest {
-                selector: super::resident_input_evidence::InputWindowSelector::RecentTranscript,
-                limit: 1,
-            },
-        ],
-        mandatory_roots: Default::default(),
-        interrupted_sources: Default::default(),
-        selected_completion_brief_ids: Default::default(),
-        record_limit,
-        byte_limit,
-    };
-    assert!(runtime
-        .inner
-        .mutation_owner
-        .capture()?
-        .unwrap()
-        .input_evidence
-        .as_ref()
-        .unwrap()
-        .capture_for_request(&input)
-        .is_err());
-    mutation.prepare_owner_input_request(&input, 0).await?;
+    // Unpublishing `current` and repreparing must preserve the live Current union.
+    drop(mutation);
+    {
+        let root = runtime.inner.mutation_owner.capture()?.unwrap();
+        let mut reservation = runtime.inner.mutation_owner.reserve().await?;
+        reservation.begin("test-recover-missing-current".into())?;
+        reservation.committed_prepared_with_scheduling_domains(
+            root.state.clone(),
+            root.episodes.clone(),
+            root.scheduler_observer.clone(),
+            root.work.clone(),
+            root.tasks.clone(),
+            root.scheduling.clone(),
+        )?;
+        reservation.publish(root.state.clone())?;
+    }
+    let mut mutation = runtime.begin_mutation().await?;
+    mutation.prepare_current_query(None).await?;
     assert_eq!(runtime.capture_run_once(&session)?.events().count(), 1);
     let prepared_root = runtime.inner.mutation_owner.capture()?.unwrap();
     let prepared_query = prepared_root

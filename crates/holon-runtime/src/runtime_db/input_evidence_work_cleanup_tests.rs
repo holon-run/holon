@@ -90,11 +90,11 @@ fn deleting_no_turn_cleanup_derives_only_original_work_brief_and_tool() {
             ],
             &proof,
         )?;
-        assert_eq!(delta.records.len(), 2);
-        assert!(delta.records.iter().all(|record| matches!(
-            record.record,
-            PreparedInputEvidence::Brief(_) | PreparedInputEvidence::ToolExecution(_)
-        )));
+        assert_eq!(delta.revisions.len(), 2);
+        assert!(delta
+            .revisions
+            .iter()
+            .all(|(key, _)| matches!(key.family, Family::Brief | Family::ToolExecution)));
         let turns: u64 = tx.query_row("SELECT COUNT(*) FROM turn_records", [], |row| row.get(0))?;
         assert_eq!(turns, 0, "Work cleanup never fabricates a Turn admission");
         Ok(())

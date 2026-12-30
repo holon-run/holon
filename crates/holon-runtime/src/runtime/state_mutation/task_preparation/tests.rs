@@ -306,7 +306,7 @@ async fn named_task_prepare_publishes_once_and_pure_capture_never_queries_tasks(
     reservation.committed_prepared_with_domains(
         root.state.clone(),
         root.episodes.clone(),
-        root.input_evidence.clone(),
+        root.scheduler_observer.clone(),
         root.work.clone(),
         None,
     )?;
@@ -384,7 +384,7 @@ async fn dispatch_task_preparation_omits_unrequested_history_and_preserves_publi
     reservation.committed_prepared_with_domains(
         root.state.clone(),
         root.episodes.clone(),
-        root.input_evidence.clone(),
+        root.scheduler_observer.clone(),
         root.work.clone(),
         None,
     )?;

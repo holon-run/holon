@@ -208,7 +208,6 @@ async fn task_stale_baseline_reprepares_and_retries_only_the_frozen_command() ->
                 &f.runtime.inner.input_evidence_budget,
                 &load,
                 None,
-                None,
                 &Default::default(),
             )
             .unwrap_err()

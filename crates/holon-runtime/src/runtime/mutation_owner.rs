@@ -24,8 +24,8 @@ use super::{
         PUBLICATION_OPERATION,
     },
     mutation_witness::{MutationWitness, MutationWitnessKind},
-    resident_input_evidence::{InputEvidenceScope, ResidentInputEvidence},
-    resident_state::ResidentEpisodes,
+    resident_input_evidence::InputEvidenceScope,
+    resident_state::{ResidentEpisodes, SchedulerObserverFacts},
 };
 
 use crate::types::{
@@ -78,7 +78,7 @@ pub(crate) enum KnownCommit {
         state: Arc<AgentState>,
         // Explicit prepared domain; None means unprepared, not ready empty.
         episodes: Option<Arc<ResidentEpisodes>>,
-        input_evidence: Option<Arc<ResidentInputEvidence>>,
+        scheduler_observer: Option<Arc<SchedulerObserverFacts>>,
         work: Option<Arc<super::resident_work::ResidentWorkDomain>>,
         tasks: Option<Arc<super::resident_task::ResidentTaskDomain>>,
         scheduling: Option<Arc<super::resident_scheduling::ResidentSchedulingDomain>>,
@@ -101,7 +101,7 @@ impl KnownCommit {
                 Self::State {
                     state: a,
                     episodes: ae,
-                    input_evidence: ai,
+                    scheduler_observer: ai,
                     work: aw,
                     tasks: at,
                     scheduling: asg,
@@ -110,7 +110,7 @@ impl KnownCommit {
                 Self::State {
                     state: b,
                     episodes: be,
-                    input_evidence: bi,
+                    scheduler_observer: bi,
                     work: bw,
                     tasks: bt,
                     scheduling: bsg,
@@ -1138,13 +1138,13 @@ impl MutationReservation {
         Ok(self.owner.capture()?.and_then(|root| root.episodes.clone()))
     }
 
-    pub(crate) fn prepared_inputs_for_state_only_commit(
+    pub(crate) fn prepared_scheduler_observer_for_state_only_commit(
         &self,
-    ) -> Result<Option<Arc<ResidentInputEvidence>>, MutationOwnerError> {
+    ) -> Result<Option<Arc<SchedulerObserverFacts>>, MutationOwnerError> {
         Ok(self
             .owner
             .capture()?
-            .and_then(|root| root.input_evidence.clone()))
+            .and_then(|root| root.scheduler_observer.clone()))
     }
 
     pub(crate) fn prepared_work_for_state_only_commit(
@@ -1266,11 +1266,11 @@ impl MutationReservation {
             }
         }
         if let KnownCommit::State {
-            input_evidence: Some(inputs),
+            scheduler_observer: Some(observer),
             ..
         } = known
         {
-            if !inputs.belongs_to(&InputEvidenceScope {
+            if !observer.belongs_to(&InputEvidenceScope {
                 agent_id: self.owner.agent_id.clone(),
                 identity_incarnation: self.owner.incarnation,
             }) {
@@ -1870,7 +1870,7 @@ impl MutationReservation {
                                 |(crate::runtime_db::task_stop::TaskStopPhaseInstallMode::Retired,crate::runtime_db::task_stop::TaskStopSparseStatePresence::NotReadRetired));
                             if !presence_matches { return false; }
                             let cold=reservation.owner.slot.root.load_full().as_ref().is_none_or(|root|
-                                root.episodes.is_none() && root.input_evidence.is_none() && root.work.is_none() && root.tasks.is_none());
+                                root.episodes.is_none() && root.scheduler_observer.is_none() && root.work.is_none() && root.tasks.is_none());
                             cold && matches!(facts,KnownCommit::Metadata(metadata) if metadata.state.is_none()
                                 && metadata.identity.as_deref()==proof.identity())
                         }
@@ -1918,7 +1918,7 @@ impl MutationReservation {
                 match facts {
                     KnownCommit::State {
                         episodes: Some(_),
-                        input_evidence: Some(_),
+                        scheduler_observer: Some(_),
                         ..
                     } => {}
                     KnownCommit::Metadata(metadata) => {
@@ -1934,7 +1934,7 @@ impl MutationReservation {
                                 reservation.owner.slot.root.load_full().as_ref().is_none_or(
                                     |root| {
                                         root.episodes.is_none()
-                                            && root.input_evidence.is_none()
+                                            && root.scheduler_observer.is_none()
                                             && root.work.is_none()
                                             && root.tasks.is_none()
                                     },
@@ -2397,10 +2397,10 @@ impl MutationReservation {
         &self,
         state: Arc<AgentState>,
         episodes: Option<Arc<ResidentEpisodes>>,
-        input_evidence: Option<Arc<ResidentInputEvidence>>,
+        scheduler_observer: Option<Arc<SchedulerObserverFacts>>,
         tasks: Option<Arc<super::resident_task::ResidentTaskDomain>>,
     ) -> Result<(), MutationOwnerError> {
-        self.committed_prepared_with_domains(state, episodes, input_evidence, None, tasks)
+        self.committed_prepared_with_domains(state, episodes, scheduler_observer, None, tasks)
     }
 
     #[cfg(test)]
@@ -2408,7 +2408,7 @@ impl MutationReservation {
         &self,
         state: Arc<AgentState>,
         episodes: Option<Arc<ResidentEpisodes>>,
-        input_evidence: Option<Arc<ResidentInputEvidence>>,
+        scheduler_observer: Option<Arc<SchedulerObserverFacts>>,
         work: Option<Arc<super::resident_work::ResidentWorkDomain>>,
         tasks: Option<Arc<super::resident_task::ResidentTaskDomain>>,
     ) -> Result<(), MutationOwnerError> {
@@ -2421,7 +2421,7 @@ impl MutationReservation {
         self.committed_prepared_with_scheduling_domains(
             state,
             episodes,
-            input_evidence,
+            scheduler_observer,
             work,
             tasks,
             scheduling,
@@ -2432,7 +2432,7 @@ impl MutationReservation {
         &self,
         state: Arc<AgentState>,
         episodes: Option<Arc<ResidentEpisodes>>,
-        input_evidence: Option<Arc<ResidentInputEvidence>>,
+        scheduler_observer: Option<Arc<SchedulerObserverFacts>>,
         work: Option<Arc<super::resident_work::ResidentWorkDomain>>,
         tasks: Option<Arc<super::resident_task::ResidentTaskDomain>>,
         scheduling: Option<Arc<super::resident_scheduling::ResidentSchedulingDomain>>,
@@ -2440,7 +2440,7 @@ impl MutationReservation {
         self.committed_prepared_domains(
             state,
             episodes,
-            input_evidence,
+            scheduler_observer,
             work,
             tasks,
             scheduling,
@@ -2454,7 +2454,7 @@ impl MutationReservation {
         &self,
         state: Arc<AgentState>,
         episodes: Option<Arc<ResidentEpisodes>>,
-        input_evidence: Option<Arc<ResidentInputEvidence>>,
+        scheduler_observer: Option<Arc<SchedulerObserverFacts>>,
         work: Option<Arc<super::resident_work::ResidentWorkDomain>>,
         tasks: Option<Arc<super::resident_task::ResidentTaskDomain>>,
         scheduling: Option<Arc<super::resident_scheduling::ResidentSchedulingDomain>>,
@@ -2475,7 +2475,7 @@ impl MutationReservation {
         let known = KnownCommit::State {
             state,
             episodes,
-            input_evidence,
+            scheduler_observer,
             work,
             tasks,
             scheduling,
@@ -2730,10 +2730,10 @@ impl MutationReservation {
                 }),
             KnownCommit::Metadata(_) => recovery.prepared_scheduler_events,
         };
-        let (episodes, input_evidence, work, tasks, scheduling, current) = match &known {
+        let (episodes, scheduler_observer, work, tasks, scheduling, current) = match &known {
             KnownCommit::State {
                 episodes,
-                input_evidence,
+                scheduler_observer,
                 work,
                 tasks,
                 scheduling,
@@ -2741,7 +2741,7 @@ impl MutationReservation {
                 ..
             } => (
                 episodes.clone(),
-                input_evidence.clone(),
+                scheduler_observer.clone(),
                 work.clone(),
                 tasks.clone(),
                 scheduling.clone(),
@@ -2753,7 +2753,7 @@ impl MutationReservation {
                     .and_then(|root| root.episodes.clone()),
                 active_metadata_root
                     .as_ref()
-                    .and_then(|root| root.input_evidence.clone()),
+                    .and_then(|root| root.scheduler_observer.clone()),
                 active_metadata_root
                     .as_ref()
                     .and_then(|root| root.work.clone()),
@@ -2778,7 +2778,7 @@ impl MutationReservation {
                 queue_posture,
                 scheduler_events,
                 episodes,
-                input_evidence,
+                scheduler_observer,
                 work,
                 tasks,
                 scheduling,

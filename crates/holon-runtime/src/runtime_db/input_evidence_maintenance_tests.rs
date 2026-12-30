@@ -166,19 +166,9 @@ fn maintenance_updates_current_alias_from_original_transaction_exact_readback() 
         upsert_turn_record_tx(tx, &updated)?;
         prepared.finish_tx(tx)
     })?;
-    let [qualified] = delta.records.as_slice() else {
-        panic!("maintenance must refresh only the repaired Turn");
-    };
-    assert_eq!(qualified.locator.key, key);
-    assert_eq!(qualified.locator.scope, scope());
-    assert_eq!(qualified.locator.revision, before + 1);
-    assert_eq!(
-        qualified.record,
-        PreparedInputEvidence::Turn(updated.clone())
-    );
+    assert_eq!(delta.revisions, vec![(key.clone(), before + 1)]);
     db.transaction(|tx| {
         validate_existing_input_evidence_tx(tx, &scope(), &key)?;
-        assert!(locator_matches_canonical_tx(tx, &qualified.locator)?);
         assert_eq!(
             canonical_input::revision_on(tx, &scope(), &unrelated_key)?,
             Some(unrelated_before)
@@ -210,7 +200,7 @@ fn maintenance_never_qualifies_fresh_same_name_historical_row() -> Result<()> {
         upsert_message_tx(tx, &changed(&original))?;
         prepared.finish_tx(tx)
     })?;
-    assert!(delta.records.is_empty());
+    assert!(delta.revisions.is_empty());
     assert!(!db.transaction(|tx| existing_input_evidence_member_tx(
         tx,
         &scope(),
@@ -329,7 +319,7 @@ fn maintenance_does_not_grant_input_evidence_to_unbound_history() -> Result<()> 
             None,
         )?;
         upsert_message_tx(tx, &changed(&original))?;
-        assert!(prepared.finish_tx(tx)?.records.is_empty());
+        assert!(prepared.finish_tx(tx)?.revisions.is_empty());
         let incarnation: Option<u64> = tx.query_row(
             "SELECT identity_incarnation FROM messages WHERE evidence_id=?1",
             [&original.id],

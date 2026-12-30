@@ -44,7 +44,7 @@ pub(super) fn prepare_known_tx(
     let Some(KnownCommit::State {
         state,
         episodes,
-        input_evidence,
+        scheduler_observer,
         work,
         tasks,
         scheduling,
@@ -71,7 +71,7 @@ pub(super) fn prepare_known_tx(
     Ok(KnownCommit::State {
         state,
         episodes,
-        input_evidence,
+        scheduler_observer,
         work,
         tasks,
         scheduling,

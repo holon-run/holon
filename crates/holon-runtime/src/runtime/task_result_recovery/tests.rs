@@ -301,7 +301,7 @@ async fn consumed_reply_settles_other_owner_observations_without_rearming() {
     // The original Task writer allocated the canonical source sequence.
     // Freeze EnsurePending from that qualified ACK, not its pre-write input.
     let signal_capture = {
-        let mut mutation = runtime.begin_mutation().await.unwrap();
+        let mutation = runtime.begin_mutation().await.unwrap();
         let (_, record_limit, byte_limit) = mutation.context_input_evidence_policy().unwrap();
         let request = crate::runtime_db::input_evidence_snapshot::InputEvidenceLoadRequest {
             query: None,
@@ -322,10 +322,15 @@ async fn consumed_reply_settles_other_owner_observations_without_rearming() {
             byte_limit,
         };
         mutation
-            .prepare_owner_input_request(&request, 0)
-            .await
-            .unwrap();
-        mutation.capture_input_evidence().unwrap()
+            .capture_scoped_input_roots_read(
+                "test.task_result_recovery",
+                request.mandatory_roots,
+                Default::default(),
+                false,
+                None,
+                None,
+            )
+            .unwrap()
     };
     let row = signal_capture
         .lookup(

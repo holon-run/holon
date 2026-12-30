@@ -104,8 +104,8 @@ async fn qualified_terminal_full_members_are_sql_free_and_held_through_last_clon
     let after = runtime.inner.mutation_owner.capture()?.unwrap();
     assert_eq!(before.token, after.token);
     assert!(Arc::ptr_eq(
-        before.input_evidence.as_ref().unwrap(),
-        after.input_evidence.as_ref().unwrap(),
+        before.scheduler_observer.as_ref().unwrap(),
+        after.scheduler_observer.as_ref().unwrap(),
     ));
     match (&before.current, &after.current) {
         (Some(before), Some(after)) => assert!(Arc::ptr_eq(before, after)),

@@ -166,7 +166,7 @@ fn mixed_mandatory_roots_preserve_execution_frontier_and_reject_missing_descenda
     );
     coverage.record_limit = 64;
     coverage.byte_limit = 65536;
-    let resident = ResidentInputEvidence::bootstrap(scope(), records, coverage)?;
+    let resident = ValidatedInputEvidenceCut::bootstrap(scope(), records, coverage)?;
     let expected = [
         (InputEvidenceFamily::Message, "source"),
         (InputEvidenceFamily::Turn, "a"),

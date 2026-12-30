@@ -6238,6 +6238,224 @@ async fn lifecycle_delivery_reentry_tracks_the_current_canonical_activation() {
 
 #[cfg(holon_lib_test_shard = "a")]
 #[tokio::test]
+async fn lifecycle_delivery_superseded_interrupted_attempt_does_not_mask_prepare_error_or_quarantine_leaf_replay(
+) {
+    let dir = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let runtime = RuntimeHandle::new(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        Arc::new(CountingProvider {
+            calls: Mutex::new(0),
+            reply: "unused",
+        }),
+        "default".into(),
+        context_config(),
+    )
+    .unwrap();
+    let message = enqueue_lifecycle_delivery(&runtime, "lifecycle-superseded-replay-probe").await;
+    let first_attempt_id = scheduler_executor::canonical_activation_id(&message.id);
+
+    // 1. Claim `attempt:1`, start a dispatch turn so `first_attempt_id` has a
+    //    canonical `turn_activation_attachments` row, then interrupt via bootstrap recovery.
+    let poll = scheduler_executor::SchedulerDecisionExecutor::new(&runtime)
+        .poll()
+        .await
+        .unwrap();
+    let scheduler_executor::RunLoopPoll::Message(first_scheduled) = poll else {
+        panic!("expected initial lifecycle delivery claim");
+    };
+    assert_eq!(first_scheduled.message.id, message.id);
+    runtime
+        .begin_dispatch_turn(
+            &first_scheduled.message,
+            None,
+            None,
+            first_scheduled.dispatch_plan.execution_admission_provenance,
+            &first_scheduled.dispatch_plan.prior_closure,
+        )
+        .await
+        .unwrap();
+    let first_turn_id = runtime
+        .agent_state()
+        .await
+        .unwrap()
+        .current_turn_id
+        .expect("started first turn");
+    finish_claimed_test_run(&runtime).await;
+    assert_eq!(
+        runtime.recover_scheduler_bootstrap_claims().await.unwrap(),
+        1
+    );
+
+    // 2. Claim `attempt:2` (superseding `attempt:1`) and interrupt it as well so
+    //    both `attempt:1` and `attempt:2` are `ExecutionAttemptState::Interrupted`
+    //    for the same `message.id` while `attempt:2` is the sole leaf replay source.
+    claim_lifecycle_delivery(&runtime, &message.id).await;
+    let second_attempt_id = format!("{first_attempt_id}:attempt:2");
+    assert_eq!(
+        runtime.recover_scheduler_bootstrap_claims().await.unwrap(),
+        1
+    );
+    assert_eq!(
+        runtime
+            .inner
+            .runtime_db
+            .queue_entries()
+            .latest(&message.id)
+            .unwrap()
+            .map(|entry| entry.status),
+        Some(QueueEntryStatus::Interrupted)
+    );
+
+    // 3. Corrupt only superseded `first_turn_id` with a `Completed` terminal and
+    //    `idle_input_batch.activation_id = first_attempt_id` (firing the SQLite
+    //    `turn_activation_attachments_update` trigger so a naive scan that fails
+    //    to exclude superseded attempts would hit `InterruptedReplaySourceInvalid`).
+    let mut superseded_turn = runtime
+        .storage()
+        .read_turn_by_id(&first_turn_id)
+        .unwrap()
+        .expect("first turn");
+    superseded_turn.idle_input_batch = Some(crate::types::IdleInputBatchRecord {
+        anchor_message_id: message.id.clone(),
+        activation_id: Some(first_attempt_id.clone()),
+        sender_agent_id: "caller-agent".into(),
+        cutoff: runtime.now(),
+        max_items: 1,
+        max_bytes: 24 * 1024,
+        rendered_bytes: 0,
+        items: Vec::new(),
+    });
+    superseded_turn.terminal = Some(crate::types::TurnTerminalSummary {
+        kind: TurnTerminalKind::Completed,
+        reason: None,
+        no_brief_reason: None,
+        completed_at: runtime.now(),
+        duration_ms: 0,
+    });
+    assert_eq!(
+        runtime
+            .inner
+            .runtime_db
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE turn_records SET payload_json = ?1 WHERE turn_id = ?2",
+                rusqlite::params![
+                    serde_json::to_string(&superseded_turn).unwrap(),
+                    first_turn_id,
+                ],
+            )
+            .unwrap(),
+        1
+    );
+    let direct_superseded_err = runtime
+        .inner
+        .runtime_db
+        .task_result_settlements()
+        .interrupted_attached_turn_id("default", &first_attempt_id, &message.id)
+        .expect_err("corrupted superseded attempt would fail direct replay check");
+    assert!(
+        direct_superseded_err
+            .downcast_ref::<
+                crate::runtime_db::task_result_settlement::live_turn::InterruptedReplaySourceInvalid,
+            >()
+            .is_some(),
+        "expected InterruptedReplaySourceInvalid on superseded attempt, got: {direct_superseded_err:#}"
+    );
+    assert_eq!(
+        runtime
+            .inner
+            .runtime_db
+            .task_result_settlements()
+            .interrupted_attached_turn_id("default", &second_attempt_id, &message.id)
+            .unwrap(),
+        None
+    );
+
+    // 4. Inject an unrelated `prepare_scheduler_read` failure (`SchedulingPublicationMismatch`)
+    //    and verify `probe_invalid_interrupted_replay_source` ignores superseded `attempt:1`,
+    //    propagates the prepare error, and leaves `message.id` `Interrupted` (not quarantined).
+    let _refresh = runtime.hold_resource_refresh_for_test().await.unwrap();
+    assert_eq!(
+        runtime
+            .inner
+            .runtime_db
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE scheduling_domain_current SET revision = revision + 1 WHERE agent_id = 'default'",
+                [],
+            )
+            .unwrap(),
+        1
+    );
+    let poll_err = scheduler_executor::SchedulerDecisionExecutor::new(&runtime)
+        .poll()
+        .await
+        .err()
+        .expect("unrelated prepare_scheduler_read error must propagate when leaf replay attempt is valid");
+    assert!(
+        matches!(
+            poll_err.downcast_ref::<
+                crate::runtime_db::cached_scoped_evidence_reader::ScopedEvidenceReadError,
+            >(),
+            Some(
+                crate::runtime_db::cached_scoped_evidence_reader::ScopedEvidenceReadError::SchedulingPublicationMismatch { .. },
+            )
+        ),
+        "expected SchedulingPublicationMismatch, got: {poll_err:#}"
+    );
+    assert_eq!(
+        runtime
+            .inner
+            .runtime_db
+            .queue_entries()
+            .latest(&message.id)
+            .unwrap()
+            .map(|entry| entry.status),
+        Some(QueueEntryStatus::Interrupted)
+    );
+
+    // 5. Restore `scheduling_domain_current.revision` and verify leaf `attempt:2`
+    //    replays cleanly into `attempt:3` without quarantine.
+    assert_eq!(
+        runtime
+            .inner
+            .runtime_db
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE scheduling_domain_current SET revision = revision - 1 WHERE agent_id = 'default'",
+                [],
+            )
+            .unwrap(),
+        1
+    );
+    drop(_refresh);
+
+    claim_lifecycle_delivery(&runtime, &message.id).await;
+    let third_attempt_id = format!("{first_attempt_id}:attempt:3");
+    let third_execution = runtime
+        .inner
+        .runtime_db
+        .transitions()
+        .load_execution_protocol_state_if_initialized("default")
+        .unwrap()
+        .expect("third lifecycle execution");
+    assert_eq!(
+        third_execution.attempts[&third_attempt_id]
+            .recovery_of_attempt_id
+            .as_deref(),
+        Some(second_attempt_id.as_str())
+    );
+}
+
+#[cfg(holon_lib_test_shard = "a")]
+#[tokio::test]
 async fn lifecycle_delivery_reentry_rejects_an_invalid_canonical_predecessor() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();
@@ -6891,7 +7109,14 @@ async fn bootstrap_task_result_claim_with_business_blocker_recovers_exact_wait_o
             .unwrap();
         {
             let mutation = fixture.runtime.begin_mutation().await.unwrap();
-            let inputs = mutation.capture_input_evidence().unwrap();
+            let inputs = mutation
+                .capture_test_input_evidence(std::collections::BTreeSet::from([
+                    resident_input_evidence::InputEvidenceKey::new(
+                        resident_input_evidence::InputEvidenceFamily::Message,
+                        &canonical.id,
+                    ),
+                ]))
+                .unwrap();
             let source = inputs
                 .lookup_borrowed(
                     resident_input_evidence::InputEvidenceFamily::Message,

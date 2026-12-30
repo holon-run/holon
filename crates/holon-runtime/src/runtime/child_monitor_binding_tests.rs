@@ -218,9 +218,9 @@ async fn original_binding_whole_ack_precedes_any_running_input_and_survives_lost
             .zip(original.work.as_ref())
             .is_none_or(|(a, b)| Arc::ptr_eq(a, b)));
         assert!(root
-            .input_evidence
+            .scheduler_observer
             .as_ref()
-            .zip(original.input_evidence.as_ref())
+            .zip(original.scheduler_observer.as_ref())
             .is_none_or(|(a, b)| Arc::ptr_eq(a, b)));
         let actual = f.runtime.capture_current_task_record(&f.task.id)?;
         let task = actual.record().unwrap();

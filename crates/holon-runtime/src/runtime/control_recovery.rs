@@ -143,7 +143,7 @@ fn resolve_control_recovery_with_run(
                     scheduling: Some(domains.scheduling),
                     state,
                     episodes: Some(episodes),
-                    input_evidence: Some(domains.inputs),
+                    scheduler_observer: Some(domains.scheduler_observer),
                     runtime: Some(Arc::new(runtime)),
                 })
             }

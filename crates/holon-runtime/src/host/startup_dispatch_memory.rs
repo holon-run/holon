@@ -547,7 +547,7 @@ impl RuntimeHost {
                 if let Some(root) = reservation.capture_ready_snapshot()? {
                     anyhow::ensure!(
                         root.episodes.is_none()
-                            && root.input_evidence.is_none()
+                            && root.scheduler_observer.is_none()
                             && root.work.is_none()
                             && root.tasks.is_none(),
                         "startup recovery cannot replace a prepared resident root"

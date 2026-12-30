@@ -87,7 +87,7 @@ impl RuntimeHost {
                             reservation,
                             root.state.clone(),
                             root.episodes.clone(),
-                            root.input_evidence.clone(),
+                            root.scheduler_observer.clone(),
                         )
                         .await?,
                 ));

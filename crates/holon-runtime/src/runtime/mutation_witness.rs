@@ -162,7 +162,7 @@ impl MutationWitness {
                     super::mutation_owner::KnownCommit::State {
                         state: root.state.clone(),
                         episodes: root.episodes.clone(),
-                        input_evidence: root.input_evidence.clone(),
+                        scheduler_observer: root.scheduler_observer.clone(),
                         work: root.work.clone(),
                         tasks: root.tasks.clone(),
                         scheduling: root.scheduling.clone(),
@@ -199,7 +199,7 @@ impl MutationWitness {
                 Some(super::mutation_owner::KnownCommit::State {
                     state: root.state.clone(),
                     episodes: root.episodes.clone(),
-                    input_evidence: root.input_evidence.clone(),
+                    scheduler_observer: root.scheduler_observer.clone(),
                     work: root.work.clone(),
                     tasks: root.tasks.clone(),
                     scheduling: root.scheduling.clone(),
@@ -328,7 +328,7 @@ impl MutationWitness {
                 self.input_stop_parent = Some(super::mutation_owner::KnownCommit::State {
                     state: root.state.clone(),
                     episodes: root.episodes.clone(),
-                    input_evidence: root.input_evidence.clone(),
+                    scheduler_observer: root.scheduler_observer.clone(),
                     work: root.work.clone(),
                     tasks: None,
                     scheduling: root.scheduling.clone(),
@@ -369,7 +369,7 @@ impl MutationWitness {
             self.input_status_parent = Some(super::mutation_owner::KnownCommit::State {
                 state: root.state.clone(),
                 episodes: root.episodes.clone(),
-                input_evidence: root.input_evidence.clone(),
+                scheduler_observer: root.scheduler_observer.clone(),
                 work: root.work.clone(),
                 tasks: root.tasks.clone(),
                 scheduling: root.scheduling.clone(),
