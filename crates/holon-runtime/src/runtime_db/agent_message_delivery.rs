@@ -20,13 +20,13 @@ use crate::{
     runtime_db::AgentMessageDeliveryRepository,
     runtime_error::RuntimeError,
     types::{
-        AdmissionContext, AgentCanonicalDurability, AgentIdentityLifecycle, AgentIdentityRecord,
-        AgentLifecycleAttachment, AgentMessageAdmissionEvidence, AgentMessageDeliveryError,
-        AgentMessageDeliveryOutcome, AgentMessageDeliveryReceipt, AgentMessageDeliveryRecord,
-        AgentMessageDeliveryRejectionCode, AgentMessageDeliveryState, AgentMessageDerivedGrant,
-        AgentMessagePrincipalKind, AgentMessageRoutingContext, AgentPolicyEffect,
-        AgentRegistryStatus, AgentState, AgentStatus, MessageDeliverySurface, MessageEnvelope,
-        MessageKind, MessageOrigin, TurnRecord,
+        AdmissionContext, AgentCanonicalResolution, AgentIdentityLifecycle, AgentIdentityRecord,
+        AgentMessageAdmissionEvidence, AgentMessageDeliveryError, AgentMessageDeliveryOutcome,
+        AgentMessageDeliveryReceipt, AgentMessageDeliveryRecord, AgentMessageDeliveryRejectionCode,
+        AgentMessageDeliveryState, AgentMessageDerivedGrant, AgentMessagePrincipalKind,
+        AgentMessageRoutingContext, AgentPolicyEffect, AgentRegistryStatus, AgentState,
+        AgentStatus, MessageDeliverySurface, MessageEnvelope, MessageKind, MessageOrigin,
+        TurnRecord,
     },
 };
 
@@ -795,31 +795,26 @@ pub(crate) fn prepare_delivery_admission_tx(
                     .is_none_or(|expected| expected == candidate.caller.route)
         })
     });
-    let derived_grant = (matched_rule.is_none()
+    // A rejected supervision follow-up never falls back to a local peer route.
+    let derived_grant = if matched_rule.is_none()
         && identity
             .as_ref()
             .is_some_and(|identity| identity.status == AgentRegistryStatus::Active)
+        && relations
+            .as_ref()
+            .is_some_and(|r| r.resolution == AgentCanonicalResolution::Resolved)
         && candidate.caller.principal_kind == AgentMessagePrincipalKind::PeerAgent
-        && matches!(
-            candidate.caller.route.as_str(),
-            "agent_invocation" | "agent_message"
-        )
-        && relations.as_ref().is_some_and(|relations| {
-            relations
-                .durability
-                .as_ref()
-                .is_some_and(|record| record.durability == AgentCanonicalDurability::Persistent)
-                && relations
-                    .lifecycle_attachment
-                    .as_ref()
-                    .is_some_and(|record| {
-                        record.attachment == AgentLifecycleAttachment::Independent
-                    })
-        }))
-    .then(|| match candidate.caller.route.as_str() {
-        "agent_message" => AgentMessageDerivedGrant::PersistentIndependentPeerMessage,
-        _ => AgentMessageDerivedGrant::PersistentIndependentPeerInvocation,
-    });
+        && candidate.caller.caller_agent_id.is_some()
+        && candidate.caller.admission_context == AdmissionContext::RuntimeOwned
+    {
+        match candidate.caller.route.as_str() {
+            "agent_message" => Some(AgentMessageDerivedGrant::LocalPeerMessage),
+            "agent_invocation" => Some(AgentMessageDerivedGrant::LocalPeerInvocation),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let allowed = matched_rule.map_or_else(
         || {
             derived_grant.is_some()

@@ -1,1 +1,3 @@
 Invoke an agent and return its `agent_id` and `TaskHandle`. Set `target.kind` to `existing_agent` or `new_subagent` (supervised child; no nested subagents); `initial_message` is required. Existing-agent waits end on the first later durable message, not business completion; child handles are result-bearing and accept follow-up input. See `holon docs agents` for options, lifecycle, failure recovery, and cleanup.
+
+Like SendAgentMessage, `existing_agent` reaches local peers across trees by default unless denied or unavailable. It may wake a sleeping agent and consume tokens, without granting management rights.

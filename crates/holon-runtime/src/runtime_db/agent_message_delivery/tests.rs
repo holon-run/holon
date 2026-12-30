@@ -2429,7 +2429,7 @@ fn persistent_independent_peer_invocation_uses_auditable_derived_grant() -> Resu
     assert_eq!(stored.admission_evidence.matched_rule_index, None);
     assert_eq!(
         stored.admission_evidence.derived_grant,
-        Some(AgentMessageDerivedGrant::PersistentIndependentPeerInvocation)
+        Some(AgentMessageDerivedGrant::LocalPeerInvocation)
     );
 
     let database_path = dir.path().join("state/runtime.sqlite");
@@ -2443,7 +2443,7 @@ fn persistent_independent_peer_invocation_uses_auditable_derived_grant() -> Resu
             .context("peer delivery did not survive restart")?
             .admission_evidence
             .derived_grant,
-        Some(AgentMessageDerivedGrant::PersistentIndependentPeerInvocation)
+        Some(AgentMessageDerivedGrant::LocalPeerInvocation)
     );
     Ok(())
 }
@@ -2523,6 +2523,57 @@ fn seed_routed_source_delivery(db: &RuntimeDb) -> Result<()> {
 }
 
 #[test]
+fn local_peer_default_excludes_declarations_and_non_runtime_sources() -> Result<()> {
+    let (_dir, db) = runtime_db()?;
+    seed_target(&db, AgentStatus::Asleep)?;
+    db.agent_canonical_relations()
+        .upsert_message_policy(&AgentMessagePolicyRecord {
+            agent_id: "target-agent".into(),
+            revision: 1,
+            default_effect: AgentPolicyEffect::Deny,
+            rules: vec![],
+            created_at: Utc::now(),
+        })?;
+    for declared in [None, Some("caller-agent"), Some("target-agent")] {
+        for invoke in [false, true] {
+            let remote = crate::host::RuntimeHost::prepare_remote_message(
+                "remote".into(),
+                "target-agent".into(),
+                1,
+                "agent:caller-agent".into(),
+                declared.map(str::to_string),
+                invoke,
+            )?;
+            let denied = db
+                .agent_message_deliveries()
+                .admit_without_queue(&remote.record)?;
+            assert_eq!(
+                denied.rejection_code,
+                Some(AgentMessageDeliveryRejectionCode::MessageNotAuthorized)
+            );
+            assert_eq!(denied.lifecycle_snapshot.derived_grant, None);
+            assert!(db.queue_entries().latest(&remote.message.id)?.is_none());
+        }
+    }
+    for route in ["agent_invocation", "agent_message"] {
+        let mut peer = peer_caller();
+        peer.route = route.into();
+        peer.admission_context = AdmissionContext::ExternalTriggerCapability;
+        let external =
+            AgentMessageDeliveryService::prepare(request(route, "claimed local caller"), peer)?;
+        let denied = db
+            .agent_message_deliveries()
+            .admit_without_queue(&external.record)?;
+        assert_eq!(
+            denied.rejection_code,
+            Some(AgentMessageDeliveryRejectionCode::MessageNotAuthorized)
+        );
+        assert!(db.queue_entries().latest(&external.message.id)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn explicit_peer_deny_overrides_the_derived_grant() -> Result<()> {
     let (_dir, db) = runtime_db()?;
     seed_target(&db, AgentStatus::AwakeIdle)?;
@@ -2538,31 +2589,36 @@ fn explicit_peer_deny_overrides_the_derived_grant() -> Result<()> {
             rules: vec![AgentMessagePolicyRule {
                 principal_kind: AgentMessagePrincipalKind::PeerAgent,
                 principal_id: Some("caller-agent".into()),
-                route: Some("agent_invocation".into()),
+                route: None,
                 effect: AgentPolicyEffect::Deny,
             }],
             created_at: identity.created_at,
         })?;
 
-    let prepared = prepare_from_peer("peer-deny", "delegate work")?;
-    let rejected = db
-        .agent_message_deliveries()
-        .admit_without_queue(&prepared.record)?;
-    assert_eq!(
-        rejected.rejection_code,
-        Some(AgentMessageDeliveryRejectionCode::MessageNotAuthorized)
-    );
-    let stored = db
-        .agent_message_deliveries()
-        .latest(&rejected.delivery_id)?
-        .context("missing rejected peer delivery")?;
-    assert_eq!(stored.admission_evidence.matched_rule_index, Some(0));
-    assert_eq!(stored.admission_evidence.derived_grant, None);
+    for route in ["agent_invocation", "agent_message"] {
+        let mut peer = peer_caller();
+        peer.route = route.into();
+        let prepared = AgentMessageDeliveryService::prepare(request(route, "delegate work"), peer)?;
+        let rejected = db
+            .agent_message_deliveries()
+            .admit_without_queue(&prepared.record)?;
+        assert_eq!(
+            rejected.rejection_code,
+            Some(AgentMessageDeliveryRejectionCode::MessageNotAuthorized)
+        );
+        let stored = db
+            .agent_message_deliveries()
+            .latest(&rejected.delivery_id)?
+            .context("missing rejected peer delivery")?;
+        assert_eq!(stored.admission_evidence.matched_rule_index, Some(0));
+        assert_eq!(stored.admission_evidence.derived_grant, None);
+        assert!(db.queue_entries().latest(&prepared.message.id)?.is_none());
+    }
     Ok(())
 }
 
 #[test]
-fn ephemeral_independent_target_has_no_peer_invocation_default() -> Result<()> {
+fn ephemeral_independent_target_accepts_local_peer_invocation() -> Result<()> {
     let (_dir, db) = runtime_db()?;
     seed_target(&db, AgentStatus::AwakeIdle)?;
     let identity = db
@@ -2586,18 +2642,16 @@ fn ephemeral_independent_target_has_no_peer_invocation_default() -> Result<()> {
     )?;
 
     let prepared = prepare_from_peer("peer-ephemeral", "delegate work")?;
-    let rejected = db
-        .agent_message_deliveries()
-        .admit_without_queue(&prepared.record)?;
+    let accepted = db
+        .transitions()
+        .commit_delivery_admission(&admission_command(&prepared), &prepared.record)?
+        .delivery_receipt
+        .context("missing ephemeral peer receipt")?;
+    assert_eq!(accepted.outcome, AgentMessageDeliveryOutcome::Accepted);
     assert_eq!(
-        rejected.rejection_code,
-        Some(AgentMessageDeliveryRejectionCode::MessageNotAuthorized)
+        accepted.lifecycle_snapshot.derived_grant,
+        Some(AgentMessageDerivedGrant::LocalPeerInvocation)
     );
-    let stored = db
-        .agent_message_deliveries()
-        .latest(&rejected.delivery_id)?
-        .context("missing ephemeral rejection")?;
-    assert_eq!(stored.admission_evidence.derived_grant, None);
     Ok(())
 }
 

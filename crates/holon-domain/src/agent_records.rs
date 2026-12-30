@@ -308,8 +308,11 @@ pub struct AgentMessageCallerContext {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentMessageDerivedGrant {
+    // Historical receipts retain the stronger lifecycle claims they recorded.
     PersistentIndependentPeerInvocation,
     PersistentIndependentPeerMessage,
+    LocalPeerInvocation,
+    LocalPeerMessage,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
