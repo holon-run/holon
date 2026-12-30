@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+mod publication_tests;
+
 fn open_derived_db(temp: &tempfile::TempDir) -> Result<RuntimeDb> {
     RuntimeDb::open_and_migrate(
         temp.path().join("runtime.sqlite"),
