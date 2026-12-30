@@ -4769,48 +4769,6 @@
       "source": "conservative_builtin"
     },
     {
-      "model_ref": "qianfan/glm-5.1",
-      "display_name": "glm-5.1",
-      "description": "Qianfan Chat glm-5.1; exact context and output default unconfirmed.",
-      "context_window_tokens": null,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": null,
-      "max_output_tokens_upper_limit": 131072,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": false,
-        "interactive_exec": false
-      },
-      "source": "conservative_builtin"
-    },
-    {
-      "model_ref": "qianfan/glm-5.2",
-      "display_name": "glm-5.2",
-      "description": "Qianfan Chat glm-5.2; exact context and output default unconfirmed.",
-      "context_window_tokens": null,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": null,
-      "max_output_tokens_upper_limit": 131072,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": false,
-        "interactive_exec": false
-      },
-      "source": "conservative_builtin"
-    },
-    {
       "model_ref": "qianfan/glm-5.3",
       "display_name": "glm-5.3",
       "description": "Qianfan Chat glm-5.3; exact context and output default unconfirmed.",
@@ -4869,90 +4827,6 @@
         "image_input": false,
         "image_generation": false,
         "supports_reasoning": false,
-        "interactive_exec": false
-      },
-      "source": "conservative_builtin"
-    },
-    {
-      "model_ref": "qianfan/qwen3.5-122b-a10b",
-      "display_name": "qwen3.5-122b-a10b",
-      "description": "Qianfan Chat qwen3.5-122b-a10b; exact context and output default unconfirmed.",
-      "context_window_tokens": null,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": null,
-      "max_output_tokens_upper_limit": 65536,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "conservative_builtin"
-    },
-    {
-      "model_ref": "qianfan/qwen3.5-27b",
-      "display_name": "qwen3.5-27b",
-      "description": "Qianfan Chat qwen3.5-27b; exact context and output default unconfirmed.",
-      "context_window_tokens": null,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": null,
-      "max_output_tokens_upper_limit": 65536,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "conservative_builtin"
-    },
-    {
-      "model_ref": "qianfan/qwen3.5-35b-a3b",
-      "display_name": "qwen3.5-35b-a3b",
-      "description": "Qianfan Chat qwen3.5-35b-a3b; exact context and output default unconfirmed.",
-      "context_window_tokens": null,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": null,
-      "max_output_tokens_upper_limit": 65536,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": true,
-        "interactive_exec": false
-      },
-      "source": "conservative_builtin"
-    },
-    {
-      "model_ref": "qianfan/qwen3.5-397b-a17b",
-      "display_name": "qwen3.5-397b-a17b",
-      "description": "Qianfan Chat qwen3.5-397b-a17b; exact context and output default unconfirmed.",
-      "context_window_tokens": null,
-      "effective_context_window_percent": 95,
-      "auto_compact_token_limit": null,
-      "default_max_output_tokens": null,
-      "max_output_tokens_upper_limit": 65536,
-      "default_verbosity": null,
-      "tool_output_truncation_estimated_tokens": 2500,
-      "capabilities": {
-        "agent_turn": true,
-        "parallel_tool_calls": false,
-        "image_input": false,
-        "image_generation": false,
-        "supports_reasoning": true,
         "interactive_exec": false
       },
       "source": "conservative_builtin"
@@ -11895,26 +11769,6 @@
       }
     },
     {
-      "route_ref": "qianfan@default/glm-5.1",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
-      "route_ref": "qianfan@default/glm-5.2",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
       "route_ref": "qianfan@default/glm-5.3",
       "policy": {
         "display_name": null,
@@ -11936,46 +11790,6 @@
     },
     {
       "route_ref": "qianfan@default/glm-5.4",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
-      "route_ref": "qianfan@default/qwen3.5-122b-a10b",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
-      "route_ref": "qianfan@default/qwen3.5-27b",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
-      "route_ref": "qianfan@default/qwen3.5-35b-a3b",
-      "policy": {
-        "display_name": null,
-        "description": null,
-        "effective_context_window_percent": null,
-        "capabilities": {},
-        "reasoning_effort_options": null
-      }
-    },
-    {
-      "route_ref": "qianfan@default/qwen3.5-397b-a17b",
       "policy": {
         "display_name": null,
         "description": null,
@@ -16387,14 +16201,6 @@
       "route_ref": "qianfan@default/ernie-light-dt-1.0"
     },
     {
-      "model_ref": "qianfan/glm-5.1",
-      "route_ref": "qianfan@default/glm-5.1"
-    },
-    {
-      "model_ref": "qianfan/glm-5.2",
-      "route_ref": "qianfan@default/glm-5.2"
-    },
-    {
       "model_ref": "qianfan/glm-5.3",
       "route_ref": "qianfan@default/glm-5.3"
     },
@@ -16405,22 +16211,6 @@
     {
       "model_ref": "qianfan/glm-5.4",
       "route_ref": "qianfan@default/glm-5.4"
-    },
-    {
-      "model_ref": "qianfan/qwen3.5-122b-a10b",
-      "route_ref": "qianfan@default/qwen3.5-122b-a10b"
-    },
-    {
-      "model_ref": "qianfan/qwen3.5-27b",
-      "route_ref": "qianfan@default/qwen3.5-27b"
-    },
-    {
-      "model_ref": "qianfan/qwen3.5-35b-a3b",
-      "route_ref": "qianfan@default/qwen3.5-35b-a3b"
-    },
-    {
-      "model_ref": "qianfan/qwen3.5-397b-a17b",
-      "route_ref": "qianfan@default/qwen3.5-397b-a17b"
     },
     {
       "model_ref": "stepfun/step-3.5-flash",

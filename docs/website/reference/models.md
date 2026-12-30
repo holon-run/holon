@@ -7,7 +7,7 @@ generated: auto-generated from holon source — do not edit directly
 # Supported Models
 
 Holon includes built-in configuration for **41 provider accounts**
-across **55 endpoints** and **408 static models**.
+across **55 endpoints** and **402 static models**.
 
 This page is auto-generated from the Holon source code
 ([`crates/holon-model-catalog/src/lib.rs`](https://github.com/holon-run/holon/blob/main/crates/holon-model-catalog/src/lib.rs) and
@@ -337,15 +337,9 @@ and capabilities.
 | `qianfan` | `ernie-5.0-thinking-exp` | `qianfan/ernie-5.0-thinking-exp` | — | — | — | — |
 | `qianfan` | `ernie-5.1` | `qianfan/ernie-5.1` | — | — | — | — |
 | `qianfan` | `ernie-light-dt-1.0` | `qianfan/ernie-light-dt-1.0` | — | 65536 | ✅ | — |
-| `qianfan` | `glm-5.1` | `qianfan/glm-5.1` | — | — | — | — |
-| `qianfan` | `glm-5.2` | `qianfan/glm-5.2` | — | — | — | — |
 | `qianfan` | `glm-5.3` | `qianfan/glm-5.3` | — | — | — | — |
 | `qianfan` | `glm-5.3-flash` | `qianfan/glm-5.3-flash` | — | — | — | — |
 | `qianfan` | `glm-5.4` | `qianfan/glm-5.4` | — | — | — | — |
-| `qianfan` | `qwen3.5-122b-a10b` | `qianfan/qwen3.5-122b-a10b` | — | — | ✅ | — |
-| `qianfan` | `qwen3.5-27b` | `qianfan/qwen3.5-27b` | — | — | ✅ | — |
-| `qianfan` | `qwen3.5-35b-a3b` | `qianfan/qwen3.5-35b-a3b` | — | — | ✅ | — |
-| `qianfan` | `qwen3.5-397b-a17b` | `qianfan/qwen3.5-397b-a17b` | — | — | ✅ | — |
 | `stepfun` | `deepseek-v4.1-flash` | `stepfun/deepseek-v4.1-flash` | 1000000 | — | ✅ | ✅ |
 | `stepfun` | `step-3.5-flash` | `stepfun/step-3.5-flash` | 262144 | — | ✅ | — |
 | `stepfun` | `step-3.5-flash-2603` | `stepfun/step-3.5-flash-2603` | 262144 | — | ✅ | — |

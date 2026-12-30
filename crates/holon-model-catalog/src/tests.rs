@@ -1857,15 +1857,9 @@ fn qianfan_catalog_tracks_current_v2_models_limits_and_modalities() {
             "ernie-5.0-thinking-exp",
             "ernie-5.1",
             "ernie-light-dt-1.0",
-            "glm-5.1",
-            "glm-5.2",
             "glm-5.3",
             "glm-5.3-flash",
             "glm-5.4",
-            "qwen3.5-122b-a10b",
-            "qwen3.5-27b",
-            "qwen3.5-35b-a3b",
-            "qwen3.5-397b-a17b",
         ]
     );
 
@@ -3607,14 +3601,21 @@ fn opencode_go_retired_glm_52_routes_stay_absent_without_touching_other_glm_endp
             let route = ModelRouteRef::parse(&format!("opencode-go@{endpoint}/glm-5.3")).unwrap();
             assert!(catalog.get_route(&route).is_some(), "{endpoint}");
         }
+        // Qianfan's own GLM-5.2 retirement on 2026-12-31 is separate from the
+        // earlier OpenCode Go retirement.
+        let qianfan_route = ModelRouteRef::parse("qianfan@default/glm-5.2").unwrap();
+        assert!(
+            catalog.get_route(&qianfan_route).is_none(),
+            "retired Qianfan glm-5.2 route must stay absent"
+        );
         // The retirement is endpoint-specific: the native GLM providers and the
-        // other gateways keep their own live glm-5.2 evidence and routes.
+        // other gateways keep their own live glm-5.2 evidence and routes, except
+        // for Qianfan which has its own dated retirement.
         for route_ref in [
             "zai@default/glm-5.2",
             "bigmodel@default/glm-5.2",
             "dashscope@default/glm-5.2",
             "volcengine@plan/glm-5.2",
-            "qianfan@default/glm-5.2",
         ] {
             let route = ModelRouteRef::parse(route_ref).unwrap();
             assert!(
