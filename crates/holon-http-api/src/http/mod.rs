@@ -32,7 +32,7 @@ pub(crate) use holon_server::credentials::{
 };
 pub(crate) use holon_server::error::{
     bad_request, forbidden, http_error, not_found, runtime_error_status, service_unavailable,
-    HttpErrorCommitState, HttpErrorEnvelope, HttpServerErrorMetadata,
+    HttpErrorCommitState, HttpErrorEnvelope, HttpJsonRejection, HttpServerErrorMetadata,
 };
 #[cfg(unix)]
 pub use holon_server::serve_unix;
@@ -212,7 +212,7 @@ where
     T: serde::de::DeserializeOwned,
     S: Send + Sync,
 {
-    type Rejection = (StatusCode, Json<Value>);
+    type Rejection = HttpJsonRejection;
 
     async fn from_request(
         request: AxumRequest<Body>,

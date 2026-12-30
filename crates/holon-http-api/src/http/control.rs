@@ -1128,14 +1128,14 @@ pub async fn create_agent(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<ApiJson<CreateAgentRequest>, (StatusCode, Json<Value>)>,
-) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    body: Result<ApiJson<CreateAgentRequest>, HttpJsonRejection>,
+) -> Result<impl IntoResponse, HttpJsonRejection> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
     // Unknown driver kinds are rejected by serde before host validation.
     // Give both kinds of invalid create requests the same 400 status.
-    let ApiJson(request) = body.map_err(|(status, error)| match status {
-        StatusCode::UNPROCESSABLE_ENTITY => (StatusCode::BAD_REQUEST, error),
-        _ => (status, error),
+    let ApiJson(request) = body.map_err(|rejection| match rejection.status() {
+        StatusCode::UNPROCESSABLE_ENTITY => rejection.with_status(StatusCode::BAD_REQUEST),
+        _ => rejection,
     })?;
     let admission_context = control_admission_context(&state);
     let provided_trust = request.authority_class;
@@ -2703,7 +2703,7 @@ pub async fn revoke_external_trigger(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,
     request: AxumRequest<Body>,
-) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+) -> Result<impl IntoResponse, HttpJsonRejection> {
     authorize_control(request.headers(), &state).map_err(authentication_error_response)?;
     authorize_external_trigger_target(request.headers(), &state, &agent_id).await?;
     let (parts, body) = request.into_parts();
@@ -2727,9 +2727,7 @@ pub async fn revoke_external_trigger(
         .await
         .map_err(error_response)?;
     if let (None, Some(external_trigger_id)) = (&revoked, request.external_trigger_id) {
-        return Err(not_found(format!(
-            "external trigger {external_trigger_id} not found"
-        )));
+        return Err(not_found(format!("external trigger {external_trigger_id} not found")).into());
     }
     Ok(Json(ExternalTriggerRevokeResponse {
         ok: true,

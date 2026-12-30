@@ -9,6 +9,7 @@ use axum::{
         FromRequest, Request,
     },
     http::StatusCode,
+    response::{IntoResponse, Response},
     Json,
 };
 use holon_domain::{RuntimeErrorContext, RuntimeErrorDescriptor, RuntimeErrorDomain};
@@ -193,10 +194,12 @@ impl HttpServerErrorMetadata {
     }
 }
 
-/// Static, request-isolated metadata for 4xx responses produced by
-/// `extract_json` rejections. Every value is a compile-time constant, so the
-/// unified response layer can label a rejection without reading the request
-/// body, the underlying body error, or the raw URI.
+/// Static metadata for the 4xx response produced by an `extract_json`
+/// rejection. Every value is a compile-time constant, so the unified response
+/// layer can label a rejection without reading the request body, the
+/// underlying body error, or the raw URI. It travels with the rejection
+/// response as an extension (see [`HttpJsonRejection`]) and never with the
+/// request, so a response the handler builds itself is never labeled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpRequestBodyRejection {
     /// Public envelope `code`, reused verbatim as the response log
@@ -240,13 +243,14 @@ fn sanitize_safe_log_token(raw: &str) -> Option<String> {
     }
 }
 
-/// Per-request handoff space shared by `http_error`, `extract_json` rejections,
-/// and the unified response layer. Each request owns its own slot, so metadata
-/// recorded for one request can never label another.
+/// Per-request handoff space shared by `http_error` and the unified response
+/// layer. Each request owns its own slot, so metadata recorded for one request
+/// can never label another. `extract_json` rejections deliberately stay out of
+/// it: a request-scoped marker cannot tell the rejection response from a
+/// response the handler substituted for it.
 #[derive(Debug, Default)]
 pub(crate) struct HttpErrorMetadataSlot {
     pub(crate) server_error: Option<HttpServerErrorMetadata>,
-    pub(crate) request_body_rejection: Option<HttpRequestBodyRejection>,
 }
 
 tokio::task_local! {
@@ -269,17 +273,6 @@ pub fn record_http_error_metadata(metadata: HttpServerErrorMetadata) {
     let _ = HTTP_ERROR_METADATA_SLOT.try_with(|slot| {
         if let Ok(mut guard) = slot.lock() {
             guard.server_error = Some(metadata);
-        }
-    });
-}
-
-/// Record the static classification of an `extract_json` rejection for the
-/// active HTTP request. Only a 4xx response handed back through the unified
-/// response layer picks it up.
-fn record_http_request_body_rejection(rejection: HttpRequestBodyRejection) {
-    let _ = HTTP_ERROR_METADATA_SLOT.try_with(|slot| {
-        if let Ok(mut guard) = slot.lock() {
-            guard.request_body_rejection = Some(rejection);
         }
     });
 }
@@ -362,7 +355,9 @@ impl HttpErrorEnvelope {
     }
 }
 
-pub async fn extract_json<T, S>(request: Request, state: &S) -> Result<T, (StatusCode, Json<Value>)>
+/// Extract a JSON body. A rejection is returned as an [`HttpJsonRejection`],
+/// whose response carries its own log label.
+pub async fn extract_json<T, S>(request: Request, state: &S) -> Result<T, HttpJsonRejection>
 where
     T: serde::de::DeserializeOwned,
     S: Send + Sync,
@@ -373,7 +368,57 @@ where
         .map_err(json_rejection_response)
 }
 
-fn json_rejection_response(rejection: JsonRejection) -> (StatusCode, Json<Value>) {
+/// Error response of a handler that extracts a JSON body. A rejection from
+/// [`extract_json`] carries its static request-body classification; converting
+/// it into a response attaches that classification as an extension, so the
+/// `stage="request_body"` log label belongs to this response only. Any other
+/// `(StatusCode, Json<Value>)` error converts into it unlabeled, so a handler
+/// that swallows the rejection and answers on its own — even a 4xx with the
+/// same status — gets no label.
+#[derive(Debug, Clone)]
+pub struct HttpJsonRejection {
+    status: StatusCode,
+    body: Json<Value>,
+    rejection: Option<HttpRequestBodyRejection>,
+}
+
+impl HttpJsonRejection {
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// The JSON envelope that will be sent, without the response log label.
+    pub fn body(&self) -> &Value {
+        &self.body.0
+    }
+
+    /// Answer this rejection with another status, keeping its envelope and label.
+    pub fn with_status(self, status: StatusCode) -> Self {
+        Self { status, ..self }
+    }
+}
+
+impl From<(StatusCode, Json<Value>)> for HttpJsonRejection {
+    fn from((status, body): (StatusCode, Json<Value>)) -> Self {
+        Self {
+            status,
+            body,
+            rejection: None,
+        }
+    }
+}
+
+impl IntoResponse for HttpJsonRejection {
+    fn into_response(self) -> Response {
+        let mut response = (self.status, self.body).into_response();
+        if let Some(rejection) = self.rejection {
+            response.extensions_mut().insert(rejection);
+        }
+        response
+    }
+}
+
+fn json_rejection_response(rejection: JsonRejection) -> HttpJsonRejection {
     let status = rejection.status();
     let detail = rejection.to_string();
     // Classify by rejection type only. The status stays whatever Axum produced;
@@ -422,8 +467,12 @@ fn json_rejection_response(rejection: JsonRejection) -> (StatusCode, Json<Value>
     if include_detail {
         envelope.context.insert("detail".to_owned(), detail);
     }
-    record_http_request_body_rejection(body_rejection);
-    http_error(status, envelope)
+    let (status, body) = http_error(status, envelope);
+    HttpJsonRejection {
+        status,
+        body,
+        rejection: Some(body_rejection),
+    }
 }
 
 pub fn runtime_error_status(descriptor: &RuntimeErrorDescriptor) -> StatusCode {

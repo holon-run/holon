@@ -766,7 +766,7 @@ impl<S> axum::extract::FromRequest<S> for JsonProbe
 where
     S: Send + Sync,
 {
-    type Rejection = (StatusCode, axum::Json<serde_json::Value>);
+    type Rejection = crate::error::HttpJsonRejection;
 
     async fn from_request(
         request: Request<Body>,
@@ -817,7 +817,7 @@ fn assert_request_body_label(event: &CapturedEvent, reason_code: &str) {
 
 #[tokio::test]
 async fn request_body_rejections_label_response_logs_without_cross_labeling() {
-    use crate::error::{bad_request, http_error, HttpErrorEnvelope};
+    use crate::error::{bad_request, http_error, HttpErrorEnvelope, HttpJsonRejection};
     use axum::routing::{get, post};
     use holon_config::ApiCorsConfigFile;
 
@@ -837,15 +837,43 @@ async fn request_body_rejections_label_response_logs_without_cross_labeling() {
         .route(
             "/swallow",
             // A handler that consumes the rejection and answers 5xx: the
-            // recorded label must not leak onto that server error.
+            // rejection's label must not leak onto that server error.
             post(
-                |result: std::result::Result<
-                    JsonProbe,
-                    (StatusCode, axum::Json<serde_json::Value>),
-                >| async move {
+                |result: std::result::Result<JsonProbe, HttpJsonRejection>| async move {
                     match result {
                         Ok(_) => StatusCode::OK,
                         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                    }
+                },
+            ),
+        )
+        .route(
+            "/swallow-bad-request",
+            // A handler that consumes the rejection and answers a business 400
+            // of its own: same status, but a different response, so it must
+            // carry no request_body label.
+            post(
+                |result: std::result::Result<JsonProbe, HttpJsonRejection>| async move {
+                    match result {
+                        Ok(_) => (StatusCode::OK, axum::Json(serde_json::Value::Null)),
+                        Err(_) => bad_request("business validation failed"),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/swallow-conflict",
+            // A handler that drops the rejection and answers a business 409:
+            // the review's example of a different 4xx in the same request,
+            // which must not inherit the rejection's label.
+            post(
+                |result: std::result::Result<JsonProbe, HttpJsonRejection>| async move {
+                    match result {
+                        Ok(_) => (StatusCode::OK, axum::Json(serde_json::Value::Null)),
+                        Err(_) => http_error(
+                            StatusCode::CONFLICT,
+                            HttpErrorEnvelope::new("conflict", "business conflict"),
+                        ),
                     }
                 },
             ),
@@ -1032,9 +1060,39 @@ async fn request_body_rejections_label_response_logs_without_cross_labeling() {
     assert_no_request_body_label(&event_for(&business.2));
     assert_eq!(business_writes.load(Ordering::SeqCst), 1);
 
-    // Exactly one event per request: 11 requests, 11 events.
+    // 11. A handler that swallows the rejection and answers a business 400 of
+    //     its own: the same status as the rejection, but a different response,
+    //     so no request_body label.
+    let (status, body, req_11) =
+        send(&app, json_to("/api/swallow-bad-request", Body::from("{"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.contains(r#""code":"bad_request""#) && !body.contains("invalid_json"),
+        "{body}"
+    );
+    let event = event_for(&req_11);
+    assert_eq!(event.level, tracing::Level::INFO);
+    assert_no_request_body_label(&event);
+    assert_eq!(business_writes.load(Ordering::SeqCst), 1);
+
+    // 12. The review's example: a business 409 built after the rejection was
+    //     dropped. Only the rejection response itself carries the label, so
+    //     any other final 4xx in that request stays bare.
+    let (status, body, req_12) =
+        send(&app, json_to("/api/swallow-conflict", Body::from("{"))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        body.contains(r#""code":"conflict""#) && !body.contains("invalid_json"),
+        "{body}"
+    );
+    let event = event_for(&req_12);
+    assert_eq!(event.level, tracing::Level::INFO);
+    assert_no_request_body_label(&event);
+    assert_eq!(business_writes.load(Ordering::SeqCst), 1);
+
+    // Exactly one event per request: 13 requests, 13 events.
     let events = holon_http_events(&capture);
-    assert_eq!(events.len(), 11, "{events:#?}");
+    assert_eq!(events.len(), 13, "{events:#?}");
     assert_eq!(
         events
             .iter()
@@ -1067,14 +1125,16 @@ async fn request_body_rejections_label_response_logs_without_cross_labeling() {
 
 #[tokio::test]
 async fn rejection_without_response_scope_does_not_panic() {
-    // `extract_json` outside the response layer has no slot to record into.
+    // `extract_json` outside the response layer needs no request-scoped slot:
+    // the label travels with the rejection response itself.
     let request = Request::post("/probe")
         .header(axum::http::header::CONTENT_TYPE, "application/json")
         .body(Body::from("{"))
         .unwrap();
-    let rejection = crate::error::extract_json::<serde_json::Value, ()>(request, &()).await;
-    assert_eq!(
-        rejection.err().map(|(status, _)| status),
-        Some(StatusCode::BAD_REQUEST)
-    );
+    let rejection = crate::error::extract_json::<serde_json::Value, ()>(request, &())
+        .await
+        .expect_err("request must be rejected");
+    assert_eq!(rejection.status(), StatusCode::BAD_REQUEST);
+    let response = axum::response::IntoResponse::into_response(rejection);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }

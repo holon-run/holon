@@ -4,7 +4,6 @@ use axum::{
     body::{Body, Bytes},
     extract::Request,
     http::header,
-    Json,
 };
 use serde_json::Value;
 
@@ -46,16 +45,16 @@ fn failing_body(kind: std::io::ErrorKind) -> Body {
     }))
 }
 
-async fn extract_probe(request: Request<Body>) -> Result<Probe, (StatusCode, Json<Value>)> {
+async fn extract_probe(request: Request<Body>) -> Result<Probe, HttpJsonRejection> {
     extract_json(request, &()).await
 }
 
 async fn reject(request: Request<Body>) -> (StatusCode, Value) {
-    let (status, Json(body)) = extract_probe(request)
+    let rejection = extract_probe(request)
         .await
         .expect_err("request must be rejected");
-    assert_eq!(body["ok"], false);
-    (status, body)
+    assert_eq!(rejection.body()["ok"], false);
+    (rejection.status(), rejection.body().clone())
 }
 
 #[test]
@@ -149,4 +148,18 @@ async fn valid_json_still_extracts() {
         .await
         .expect("valid JSON extracts");
     assert_eq!(probe, Probe { count: 2 });
+}
+
+#[tokio::test]
+async fn json_rejection_response_carries_its_label_as_an_extension() {
+    let rejection = extract_probe(json_request(Body::from("{")))
+        .await
+        .expect_err("request must be rejected");
+    assert_eq!(rejection.status(), StatusCode::BAD_REQUEST);
+    let response = rejection.into_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.extensions().get::<HttpRequestBodyRejection>(),
+        Some(&HttpRequestBodyRejection::INVALID_JSON)
+    );
 }

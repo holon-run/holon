@@ -209,13 +209,15 @@ elapsed time, or error text:
 | any other rejection | unchanged | `request_body_rejected` | omitted |
 
 An omitted `retryable` means unknown, not permission to resend; a slow `400`
-alone cannot prove a disconnect. A 4xx that still carries such a rejection
-adds `stage="request_body"` and its `reason_code` to the existing ordinary
-`INFO` or slow/large `WARN` response event. The `reason`, thresholds, level,
-event count, `x-request-id`, and single-`ERROR` `5xx` contract are unchanged.
-A handler that turns a rejection into a `2xx` or `5xx` drops the label. Request
-bodies, parse details, underlying errors, raw URIs, and credentials are never
-logged.
+alone cannot prove a disconnect. The rejection response itself carries the
+classification as a response extension, and that extension adds
+`stage="request_body"` and its `reason_code` to the existing ordinary `INFO` or
+slow/large `WARN` response event. The `reason`, thresholds, level, event count,
+`x-request-id`, and single-`ERROR` `5xx` contract are unchanged. The label never
+travels with the request: a handler that swallows the rejection and answers
+with its own response — a `2xx`, `5xx`, or even a 4xx with the same status — is
+logged without it. Request bodies, parse details, underlying errors, raw URIs,
+and credentials are never logged.
 
 For Agent State reads, an owned projection can serve multiple requests. Only
 the failure stage and category, domain and existing error contract cross that

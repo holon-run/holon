@@ -78,23 +78,6 @@ async fn http_request_diagnostics_middleware(
             response.extensions_mut().insert(metadata);
         }
     }
-    // Only a 4xx picks up the static `extract_json` rejection label. A handler
-    // that turned the rejection into a 2xx/5xx leaves it behind so unrelated
-    // responses are never cross-labeled.
-    if response.status().is_client_error()
-        && response
-            .extensions()
-            .get::<HttpRequestBodyRejection>()
-            .is_none()
-    {
-        if let Some(rejection) = metadata_slot
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.request_body_rejection.take())
-        {
-            response.extensions_mut().insert(rejection);
-        }
-    }
     response.extensions_mut().insert(HttpRequestCorrelation {
         request_id,
         method,
