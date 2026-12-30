@@ -531,6 +531,42 @@ fn media_discovery_keeps_capability_when_credentials_are_missing() {
 }
 
 #[test]
+fn gpt_6_3_astra_generate_image_discovery_keeps_codex_gated() {
+    let fixture = test_config(Some("openai-key"));
+    let openai_models = resolved_provider_models(&fixture, "openai");
+    let openai_astra = openai_models
+        .iter()
+        .find(|entry| entry.model_ref == "openai@default/gpt-6.3-astra")
+        .expect("openai@default/gpt-6.3-astra entry");
+    assert_eq!(openai_astra.metadata_source, "built_in_catalog");
+    assert_eq!(
+        openai_astra.media.image_output,
+        super::super::media::MediaSupport::Supported
+    );
+    assert!(openai_astra.media.generate_image.call_selectable);
+    assert_eq!(openai_astra.media.generate_image.unavailable_reason, None);
+
+    let codex_models = resolved_provider_models(&fixture, "openai-codex");
+    let codex_astra = codex_models
+        .iter()
+        .find(|entry| entry.model_ref == "openai-codex@default/gpt-6.3-astra")
+        .expect("openai-codex@default/gpt-6.3-astra entry");
+    assert_eq!(
+        codex_astra.media.image_output,
+        super::super::media::MediaSupport::Unsupported
+    );
+    assert!(!codex_astra.media.generate_image.call_selectable);
+    assert_eq!(
+        codex_astra
+            .media
+            .generate_image
+            .unavailable_reason
+            .as_deref(),
+        Some("media_capability_mismatch")
+    );
+}
+
+#[test]
 fn resolved_provider_models_includes_codex_reasoning_contract_models() {
     struct CodexContractCase {
         case: &'static str,
