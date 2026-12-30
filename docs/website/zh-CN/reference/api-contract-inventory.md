@@ -113,7 +113,7 @@ order: 25
 | `404 Not Found` | 资源/游标缺失 | 未知的公共 agent、已归档的公共 agent、未知的兼容路由，或事件游标落在重放窗口之外。 |
 | `409 Conflict` | 状态冲突 | agent 已停止、abort 的当前 run 过期或缺失、重复安装 skill、以冲突形式出现的活跃工作区 detach 冲突。 |
 | `413 Payload Too Large` | 载荷限制 | 请求体超过大小限制。 |
-| `415 Unsupported Media Type` | 媒体类型 | 请求没有使用 `Content-Type: application/json`。 |
+| `415 Unsupported Media Type` | 媒体类型 | 请求没有使用受支持的 JSON 媒体类型（`application/json` 或 `application/*+json`）。 |
 | `422 Unprocessable Entity` | 校验 | 合法的 JSON 请求体与期望的结构或字段类型不匹配。 |
 | `424 Failed Dependency` | 依赖不可用 | skill manager 不可用。 |
 | `502 Bad Gateway` | 上游失败 | 远程 skill 安装器失败。 |
@@ -150,7 +150,7 @@ order: 25
 | `request_body_too_large` | `413` | 请求体超过大小限制（`retryable: false`）。 |
 | `request_body_read_failed` | `400` | 请求体无法读取，例如读取超时或连接中断（省略 `retryable`；结果未知）。 |
 | `invalid_json` | `400` / `422` | JSON 语法错误（`400`），或 JSON 数据与期望结构不匹配（`422`）；`retryable: false`。 |
-| `missing_json_content_type` | `415` | 请求没有使用 `Content-Type: application/json`（`retryable: false`）。 |
+| `missing_json_content_type` | `415` | 请求缺少受支持的 JSON 媒体类型，例如 `application/json` 或 `application/*+json`（`retryable: false`）。 |
 | `request_body_rejected` | 视拒绝类型而定 | 其他任何 `extract_json` 请求体拒绝的通用兜底；保留 Axum 状态码（省略 `retryable`）。 |
 
 `crates/holon-client/src/lib.rs` 以兼容方式解码该信封：显示时只要求 `error`，并在

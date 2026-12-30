@@ -121,7 +121,7 @@ Status-code mapping:
 | `404 Not Found` | Missing resource/cursor | Unknown public agent, archived public agent, unknown compatibility route, or event cursor outside the replay window. |
 | `409 Conflict` | State conflict | Stopped agent, stale or missing current run for abort, duplicate skill install, active workspace detach conflict when surfaced as a conflict. |
 | `413 Payload Too Large` | Payload limit | Request body exceeds the size limit. |
-| `415 Unsupported Media Type` | Media type | Request does not use `Content-Type: application/json`. |
+| `415 Unsupported Media Type` | Media type | Request does not use a supported JSON media type (`application/json` or `application/*+json`). |
 | `422 Unprocessable Entity` | Validation | Valid JSON request body does not match the expected shape or field types. |
 | `424 Failed Dependency` | Dependency unavailable | Skill manager is unavailable. |
 | `502 Bad Gateway` | Upstream failure | Remote skill installer failed. |
@@ -158,7 +158,7 @@ Known stable error `code` values:
 | `request_body_too_large` | `413` | Request body exceeds the size limit (`retryable: false`). |
 | `request_body_read_failed` | `400` | Request body could not be read, such as on a read timeout or disconnect (`retryable` omitted; outcome unknown). |
 | `invalid_json` | `400` / `422` | Malformed JSON syntax (`400`) or valid JSON that does not match the expected shape (`422`); `retryable: false`. |
-| `missing_json_content_type` | `415` | Request does not use `Content-Type: application/json` (`retryable: false`). |
+| `missing_json_content_type` | `415` | Request is missing a supported JSON media type such as `application/json` or `application/*+json` (`retryable: false`). |
 | `request_body_rejected` | varies | Generic fallback for any other `extract_json` request-body rejection; keeps the Axum status (`retryable` omitted). |
 
 `crates/holon-client/src/lib.rs` decodes this envelope compatibly: it requires only `error` for
