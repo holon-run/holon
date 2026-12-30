@@ -4,7 +4,10 @@ use std::{
 };
 
 use axum::{
-    extract::{rejection::JsonRejection, FromRequest, Request},
+    extract::{
+        rejection::{BytesRejection, FailedToBufferBody, JsonRejection},
+        FromRequest, Request,
+    },
     http::StatusCode,
     Json,
 };
@@ -190,6 +193,38 @@ impl HttpServerErrorMetadata {
     }
 }
 
+/// Static, request-isolated metadata for 4xx responses produced by
+/// `extract_json` rejections. Every value is a compile-time constant, so the
+/// unified response layer can label a rejection without reading the request
+/// body, the underlying body error, or the raw URI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpRequestBodyRejection {
+    /// Public envelope `code`, reused verbatim as the response log
+    /// `reason_code` so the two can never diverge.
+    pub reason_code: &'static str,
+}
+
+impl HttpRequestBodyRejection {
+    /// `stage` shared by every `extract_json` rejection.
+    pub const STAGE: &'static str = "request_body";
+
+    pub const INVALID_JSON: Self = Self {
+        reason_code: "invalid_json",
+    };
+    pub const MISSING_JSON_CONTENT_TYPE: Self = Self {
+        reason_code: "missing_json_content_type",
+    };
+    pub const REQUEST_BODY_TOO_LARGE: Self = Self {
+        reason_code: "request_body_too_large",
+    };
+    pub const REQUEST_BODY_READ_FAILED: Self = Self {
+        reason_code: "request_body_read_failed",
+    };
+    pub const REQUEST_BODY_REJECTED: Self = Self {
+        reason_code: "request_body_rejected",
+    };
+}
+
 fn sanitize_safe_log_token(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
@@ -205,12 +240,21 @@ fn sanitize_safe_log_token(raw: &str) -> Option<String> {
     }
 }
 
+/// Per-request handoff space shared by `http_error`, `extract_json` rejections,
+/// and the unified response layer. Each request owns its own slot, so metadata
+/// recorded for one request can never label another.
+#[derive(Debug, Default)]
+pub(crate) struct HttpErrorMetadataSlot {
+    pub(crate) server_error: Option<HttpServerErrorMetadata>,
+    pub(crate) request_body_rejection: Option<HttpRequestBodyRejection>,
+}
+
 tokio::task_local! {
-    static HTTP_ERROR_METADATA_SLOT: Arc<Mutex<Option<HttpServerErrorMetadata>>>;
+    static HTTP_ERROR_METADATA_SLOT: Arc<Mutex<HttpErrorMetadataSlot>>;
 }
 
 pub(crate) async fn scope_http_error_metadata<F, T>(
-    slot: Arc<Mutex<Option<HttpServerErrorMetadata>>>,
+    slot: Arc<Mutex<HttpErrorMetadataSlot>>,
     future: F,
 ) -> T
 where
@@ -224,7 +268,18 @@ where
 pub fn record_http_error_metadata(metadata: HttpServerErrorMetadata) {
     let _ = HTTP_ERROR_METADATA_SLOT.try_with(|slot| {
         if let Ok(mut guard) = slot.lock() {
-            *guard = Some(metadata);
+            guard.server_error = Some(metadata);
+        }
+    });
+}
+
+/// Record the static classification of an `extract_json` rejection for the
+/// active HTTP request. Only a 4xx response handed back through the unified
+/// response layer picks it up.
+fn record_http_request_body_rejection(rejection: HttpRequestBodyRejection) {
+    let _ = HTTP_ERROR_METADATA_SLOT.try_with(|slot| {
+        if let Ok(mut guard) = slot.lock() {
+            guard.request_body_rejection = Some(rejection);
         }
     });
 }
@@ -321,28 +376,53 @@ where
 fn json_rejection_response(rejection: JsonRejection) -> (StatusCode, Json<Value>) {
     let status = rejection.status();
     let detail = rejection.to_string();
-    let (code, error, include_detail) = match rejection {
+    // Classify by rejection type only. The status stays whatever Axum produced;
+    // status, elapsed time, and error text are never used to infer the reason.
+    // `retryable` is stated only for deterministic rejections: a failed body
+    // read and unknown rejections omit it because the outcome is unknown, and
+    // an omitted value is not permission to resend.
+    let (body_rejection, error, include_detail, retryable) = match rejection {
         JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => (
-            "invalid_json",
+            HttpRequestBodyRejection::INVALID_JSON,
             "request body must be valid JSON matching the expected shape",
             true,
+            Some(false),
         ),
         JsonRejection::MissingJsonContentType(_) => (
-            "missing_json_content_type",
+            HttpRequestBodyRejection::MISSING_JSON_CONTENT_TYPE,
             "request must use Content-Type: application/json",
             false,
+            Some(false),
         ),
-        JsonRejection::BytesRejection(_) => (
-            "request_body_rejected",
+        JsonRejection::BytesRejection(BytesRejection::FailedToBufferBody(
+            FailedToBufferBody::LengthLimitError(_),
+        )) => (
+            HttpRequestBodyRejection::REQUEST_BODY_TOO_LARGE,
+            "request body exceeds the size limit",
+            false,
+            Some(false),
+        ),
+        JsonRejection::BytesRejection(BytesRejection::FailedToBufferBody(
+            FailedToBufferBody::UnknownBodyError(_),
+        )) => (
+            HttpRequestBodyRejection::REQUEST_BODY_READ_FAILED,
             "request body could not be read",
             false,
+            None,
         ),
-        _ => ("request_body_rejected", "request body was rejected", false),
+        _ => (
+            HttpRequestBodyRejection::REQUEST_BODY_REJECTED,
+            "request body was rejected",
+            false,
+            None,
+        ),
     };
-    let mut envelope = HttpErrorEnvelope::new(code, error);
+    let mut envelope = HttpErrorEnvelope::new(body_rejection.reason_code, error);
+    envelope.retryable = retryable;
     if include_detail {
         envelope.context.insert("detail".to_owned(), detail);
     }
+    record_http_request_body_rejection(body_rejection);
     http_error(status, envelope)
 }
 

@@ -195,6 +195,28 @@ without metadata fall back to static safe defaults (`stage="unknown"`,
 `retryable=false`, `commit_state="unknown"`). Raw URIs, query strings, bodies,
 credentials, attachment contents, and unfiltered error chains are never logged.
 
+Request bodies rejected by JSON extraction (`extract_json`) keep the Axum
+status and are classified by rejection type only, never by bare status,
+elapsed time, or error text:
+
+| Rejection | Status | Public `code`, also the `reason_code` of that 4xx | `retryable` |
+| --- | --- | --- | --- |
+| body over the size limit | 413 | `request_body_too_large` | `false` |
+| body read failed, including timeout and disconnect | 400 | `request_body_read_failed` | omitted |
+| JSON syntax error | 400 | `invalid_json` | `false` |
+| JSON data type mismatch | 422 | `invalid_json` | `false` |
+| required JSON media type missing | 415 | `missing_json_content_type` | `false` |
+| any other rejection | unchanged | `request_body_rejected` | omitted |
+
+An omitted `retryable` means unknown, not permission to resend; a slow `400`
+alone cannot prove a disconnect. A 4xx that still carries such a rejection
+adds `stage="request_body"` and its `reason_code` to the existing ordinary
+`INFO` or slow/large `WARN` response event. The `reason`, thresholds, level,
+event count, `x-request-id`, and single-`ERROR` `5xx` contract are unchanged.
+A handler that turns a rejection into a `2xx` or `5xx` drops the label. Request
+bodies, parse details, underlying errors, raw URIs, and credentials are never
+logged.
+
 For Agent State reads, an owned projection can serve multiple requests. Only
 the failure stage and category, domain and existing error contract cross that
 boundary; each waiter attaches its own diagnostics (`commit_state=not_applicable`).
@@ -262,6 +284,11 @@ records already contain the required identifiers or adjacency.
 - Old clients can ignore new fields; new clients accept old envelopes.
 - Existing metadata remains readable, but taxonomy facts should not only exist
   in metadata.
+- Clients that exactly match the former generic `request_body_rejected` for an
+  oversized or unreadable request body must also accept
+  `request_body_too_large` and `request_body_read_failed`, while keeping
+  fallbacks for older servers that still emit the generic code and for unknown
+  codes.
 
 ## Non-goals
 
@@ -284,3 +311,5 @@ Tests must cover:
 - provider upstream code detection without message substring matching;
 - runtime, provider, and task failure artifact taxonomy and correlation fields;
 - state bootstrap bounds for added artifact fields.
+- request-body rejection codes, `false` versus omitted `retryable`, and
+  request-isolated response log labels.
