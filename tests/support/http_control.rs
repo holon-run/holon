@@ -4172,7 +4172,8 @@ pub async fn control_prompt_rejects_oversized_body() -> Result<()> {
     let bytes = axum::body::to_bytes(response.into_body(), 32 * 1024).await?;
     let body: serde_json::Value = serde_json::from_slice(&bytes)?;
     assert_eq!(body["ok"], false);
-    assert_eq!(body["code"], "request_body_rejected");
+    assert_eq!(body["code"], "request_body_too_large");
+    assert_eq!(body["retryable"], false);
     Ok(())
 }
 

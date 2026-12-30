@@ -20,7 +20,10 @@ use tower_http::{
 use tracing::{error, info, warn, Span};
 
 use crate::{
-    error::{runtime_error_domain_str, scope_http_error_metadata, HttpServerErrorMetadata},
+    error::{
+        runtime_error_domain_str, scope_http_error_metadata, HttpErrorMetadataSlot,
+        HttpRequestBodyRejection, HttpServerErrorMetadata,
+    },
     response::{
         add_retry_after_to_service_unavailable, classify_slow_or_large_response,
         large_response_warn_bytes,
@@ -53,7 +56,7 @@ async fn http_request_diagnostics_middleware(
         .unwrap_or_else(|| "<unmatched>".to_owned());
     Span::current().record("request_id", request_id.as_str());
 
-    let metadata_slot = Arc::new(Mutex::new(None));
+    let metadata_slot = Arc::new(Mutex::new(HttpErrorMetadataSlot::default()));
     let mut response = scope_http_error_metadata(metadata_slot.clone(), next.run(request)).await;
 
     if let Ok(header_value) = HeaderValue::from_str(&request_id) {
@@ -67,7 +70,11 @@ async fn http_request_diagnostics_middleware(
             .get::<HttpServerErrorMetadata>()
             .is_none()
     {
-        if let Some(metadata) = metadata_slot.lock().ok().and_then(|mut guard| guard.take()) {
+        if let Some(metadata) = metadata_slot
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.server_error.take())
+        {
             response.extensions_mut().insert(metadata);
         }
     }
@@ -200,28 +207,55 @@ where
                                 .get::<HttpRequestCorrelation>()
                                 .map(|c| c.route.as_str())
                                 .unwrap_or("<unmatched>");
+                            let rejection = response.extensions().get::<HttpRequestBodyRejection>();
                             if let Some(reason) =
                                 classify_slow_or_large_response(route, elapsed, response_bytes)
                             {
-                                warn!(
-                                    target: "holon::http",
-                                    status = status.as_u16(),
-                                    reason = reason.as_str(),
-                                    elapsed_ms,
-                                    response_bytes,
-                                    large_threshold_bytes = large_response_warn_bytes(route),
-                                    in_flight,
-                                    "slow or large HTTP response"
-                                );
+                                match rejection {
+                                    Some(rejection) => warn!(
+                                        target: "holon::http",
+                                        status = status.as_u16(),
+                                        reason = reason.as_str(),
+                                        elapsed_ms,
+                                        response_bytes,
+                                        large_threshold_bytes = large_response_warn_bytes(route),
+                                        in_flight,
+                                        stage = HttpRequestBodyRejection::STAGE,
+                                        reason_code = rejection.reason_code,
+                                        "slow or large HTTP response"
+                                    ),
+                                    None => warn!(
+                                        target: "holon::http",
+                                        status = status.as_u16(),
+                                        reason = reason.as_str(),
+                                        elapsed_ms,
+                                        response_bytes,
+                                        large_threshold_bytes = large_response_warn_bytes(route),
+                                        in_flight,
+                                        "slow or large HTTP response"
+                                    ),
+                                }
                             } else {
-                                info!(
-                                    target: "holon::http",
-                                    status = status.as_u16(),
-                                    elapsed_ms,
-                                    response_bytes,
-                                    in_flight,
-                                    "HTTP response"
-                                );
+                                match rejection {
+                                    Some(rejection) => info!(
+                                        target: "holon::http",
+                                        status = status.as_u16(),
+                                        elapsed_ms,
+                                        response_bytes,
+                                        in_flight,
+                                        stage = HttpRequestBodyRejection::STAGE,
+                                        reason_code = rejection.reason_code,
+                                        "HTTP response"
+                                    ),
+                                    None => info!(
+                                        target: "holon::http",
+                                        status = status.as_u16(),
+                                        elapsed_ms,
+                                        response_bytes,
+                                        in_flight,
+                                        "HTTP response"
+                                    ),
+                                }
                             }
                         }
                     },

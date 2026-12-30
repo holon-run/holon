@@ -4,8 +4,12 @@ use std::{
 };
 
 use axum::{
-    extract::{rejection::JsonRejection, FromRequest, Request},
+    extract::{
+        rejection::{BytesRejection, FailedToBufferBody, JsonRejection},
+        FromRequest, Request,
+    },
     http::StatusCode,
+    response::{IntoResponse, Response},
     Json,
 };
 use holon_domain::{RuntimeErrorContext, RuntimeErrorDescriptor, RuntimeErrorDomain};
@@ -190,6 +194,40 @@ impl HttpServerErrorMetadata {
     }
 }
 
+/// Static metadata for the 4xx response produced by an `extract_json`
+/// rejection. Every value is a compile-time constant, so the unified response
+/// layer can label a rejection without reading the request body, the
+/// underlying body error, or the raw URI. It travels with the rejection
+/// response as an extension (see [`HttpJsonRejection`]) and never with the
+/// request, so a response the handler builds itself is never labeled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpRequestBodyRejection {
+    /// Public envelope `code`, reused verbatim as the response log
+    /// `reason_code` so the two can never diverge.
+    pub reason_code: &'static str,
+}
+
+impl HttpRequestBodyRejection {
+    /// `stage` shared by every `extract_json` rejection.
+    pub const STAGE: &'static str = "request_body";
+
+    pub const INVALID_JSON: Self = Self {
+        reason_code: "invalid_json",
+    };
+    pub const MISSING_JSON_CONTENT_TYPE: Self = Self {
+        reason_code: "missing_json_content_type",
+    };
+    pub const REQUEST_BODY_TOO_LARGE: Self = Self {
+        reason_code: "request_body_too_large",
+    };
+    pub const REQUEST_BODY_READ_FAILED: Self = Self {
+        reason_code: "request_body_read_failed",
+    };
+    pub const REQUEST_BODY_REJECTED: Self = Self {
+        reason_code: "request_body_rejected",
+    };
+}
+
 fn sanitize_safe_log_token(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
@@ -205,12 +243,22 @@ fn sanitize_safe_log_token(raw: &str) -> Option<String> {
     }
 }
 
+/// Per-request handoff space shared by `http_error` and the unified response
+/// layer. Each request owns its own slot, so metadata recorded for one request
+/// can never label another. `extract_json` rejections deliberately stay out of
+/// it: a request-scoped marker cannot tell the rejection response from a
+/// response the handler substituted for it.
+#[derive(Debug, Default)]
+pub(crate) struct HttpErrorMetadataSlot {
+    pub(crate) server_error: Option<HttpServerErrorMetadata>,
+}
+
 tokio::task_local! {
-    static HTTP_ERROR_METADATA_SLOT: Arc<Mutex<Option<HttpServerErrorMetadata>>>;
+    static HTTP_ERROR_METADATA_SLOT: Arc<Mutex<HttpErrorMetadataSlot>>;
 }
 
 pub(crate) async fn scope_http_error_metadata<F, T>(
-    slot: Arc<Mutex<Option<HttpServerErrorMetadata>>>,
+    slot: Arc<Mutex<HttpErrorMetadataSlot>>,
     future: F,
 ) -> T
 where
@@ -224,7 +272,7 @@ where
 pub fn record_http_error_metadata(metadata: HttpServerErrorMetadata) {
     let _ = HTTP_ERROR_METADATA_SLOT.try_with(|slot| {
         if let Ok(mut guard) = slot.lock() {
-            *guard = Some(metadata);
+            guard.server_error = Some(metadata);
         }
     });
 }
@@ -307,7 +355,9 @@ impl HttpErrorEnvelope {
     }
 }
 
-pub async fn extract_json<T, S>(request: Request, state: &S) -> Result<T, (StatusCode, Json<Value>)>
+/// Extract a JSON body. A rejection is returned as an [`HttpJsonRejection`],
+/// whose response carries its own log label.
+pub async fn extract_json<T, S>(request: Request, state: &S) -> Result<T, HttpJsonRejection>
 where
     T: serde::de::DeserializeOwned,
     S: Send + Sync,
@@ -318,32 +368,111 @@ where
         .map_err(json_rejection_response)
 }
 
-fn json_rejection_response(rejection: JsonRejection) -> (StatusCode, Json<Value>) {
+/// Error response of a handler that extracts a JSON body. A rejection from
+/// [`extract_json`] carries its static request-body classification; converting
+/// it into a response attaches that classification as an extension, so the
+/// `stage="request_body"` log label belongs to this response only. Any other
+/// `(StatusCode, Json<Value>)` error converts into it unlabeled, so a handler
+/// that swallows the rejection and answers on its own — even a 4xx with the
+/// same status — gets no label.
+#[derive(Debug, Clone)]
+pub struct HttpJsonRejection {
+    status: StatusCode,
+    body: Json<Value>,
+    rejection: Option<HttpRequestBodyRejection>,
+}
+
+impl HttpJsonRejection {
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    /// The JSON envelope that will be sent, without the response log label.
+    pub fn body(&self) -> &Value {
+        &self.body.0
+    }
+
+    /// Answer this rejection with another status, keeping its envelope and label.
+    pub fn with_status(self, status: StatusCode) -> Self {
+        Self { status, ..self }
+    }
+}
+
+impl From<(StatusCode, Json<Value>)> for HttpJsonRejection {
+    fn from((status, body): (StatusCode, Json<Value>)) -> Self {
+        Self {
+            status,
+            body,
+            rejection: None,
+        }
+    }
+}
+
+impl IntoResponse for HttpJsonRejection {
+    fn into_response(self) -> Response {
+        let mut response = (self.status, self.body).into_response();
+        if let Some(rejection) = self.rejection {
+            response.extensions_mut().insert(rejection);
+        }
+        response
+    }
+}
+
+fn json_rejection_response(rejection: JsonRejection) -> HttpJsonRejection {
     let status = rejection.status();
     let detail = rejection.to_string();
-    let (code, error, include_detail) = match rejection {
+    // Classify by rejection type only. The status stays whatever Axum produced;
+    // status, elapsed time, and error text are never used to infer the reason.
+    // `retryable` is stated only for deterministic rejections: a failed body
+    // read and unknown rejections omit it because the outcome is unknown, and
+    // an omitted value is not permission to resend.
+    let (body_rejection, error, include_detail, retryable) = match rejection {
         JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => (
-            "invalid_json",
+            HttpRequestBodyRejection::INVALID_JSON,
             "request body must be valid JSON matching the expected shape",
             true,
+            Some(false),
         ),
         JsonRejection::MissingJsonContentType(_) => (
-            "missing_json_content_type",
+            HttpRequestBodyRejection::MISSING_JSON_CONTENT_TYPE,
             "request must use Content-Type: application/json",
             false,
+            Some(false),
         ),
-        JsonRejection::BytesRejection(_) => (
-            "request_body_rejected",
+        JsonRejection::BytesRejection(BytesRejection::FailedToBufferBody(
+            FailedToBufferBody::LengthLimitError(_),
+        )) => (
+            HttpRequestBodyRejection::REQUEST_BODY_TOO_LARGE,
+            "request body exceeds the size limit",
+            false,
+            Some(false),
+        ),
+        JsonRejection::BytesRejection(BytesRejection::FailedToBufferBody(
+            FailedToBufferBody::UnknownBodyError(_),
+        )) => (
+            HttpRequestBodyRejection::REQUEST_BODY_READ_FAILED,
             "request body could not be read",
             false,
+            None,
         ),
-        _ => ("request_body_rejected", "request body was rejected", false),
+        _ => (
+            HttpRequestBodyRejection::REQUEST_BODY_REJECTED,
+            "request body was rejected",
+            false,
+            None,
+        ),
     };
-    let mut envelope = HttpErrorEnvelope::new(code, error);
+    let mut envelope = HttpErrorEnvelope::new(body_rejection.reason_code, error);
+    envelope.retryable = retryable;
     if include_detail {
         envelope.context.insert("detail".to_owned(), detail);
     }
-    http_error(status, envelope)
+    let (status, body) = http_error(status, envelope);
+    HttpJsonRejection {
+        status,
+        body,
+        rejection: Some(body_rejection),
+    }
 }
 
 pub fn runtime_error_status(descriptor: &RuntimeErrorDescriptor) -> StatusCode {

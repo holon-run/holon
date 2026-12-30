@@ -47,6 +47,7 @@ libc = { version = "0.2", optional = true }
 image = { version = "0.25.9", default-features = false, features = ["png"] }
 tempfile = "3.14"
 tokio = { version = "1.43", features = ["macros", "test-util"] }
+tracing-core = "0.1"
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

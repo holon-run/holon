@@ -3,7 +3,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     task::Context,
@@ -233,14 +233,42 @@ struct CapturedEvent {
     level: tracing::Level,
     target: String,
     fields: std::collections::BTreeMap<String, String>,
+    /// `request_id` recorded on the span that was current when the event was
+    /// emitted. Ordinary INFO and slow/large WARN response events carry the
+    /// request identity on the `http_request` span, not as event fields.
+    span_request_id: Option<String>,
 }
+
+impl CapturedEvent {
+    /// The request this record belongs to, if any.
+    fn request_id(&self) -> Option<&str> {
+        self.fields
+            .get("request_id")
+            .map(String::as_str)
+            .or(self.span_request_id.as_deref())
+    }
+}
+
+type FieldMap = std::collections::BTreeMap<String, String>;
 
 #[derive(Clone, Default)]
 struct CaptureSubscriber {
     events: Arc<std::sync::Mutex<Vec<CapturedEvent>>>,
+    // Fields recorded per span and the stack of currently entered spans, so
+    // an event can be tied back to the `http_request` span it fired inside.
+    spans: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                tracing::span::Id,
+                (FieldMap, &'static tracing::Metadata<'static>),
+            >,
+        >,
+    >,
+    next_span_id: Arc<AtomicU64>,
+    entered: Arc<std::sync::Mutex<Vec<tracing::span::Id>>>,
 }
 
-struct FieldRecorder(std::collections::BTreeMap<String, String>);
+struct FieldRecorder(FieldMap);
 
 impl tracing::field::Visit for FieldRecorder {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
@@ -264,22 +292,64 @@ impl tracing::Subscriber for CaptureSubscriber {
     fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
         true
     }
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let id = tracing::span::Id::from_u64(self.next_span_id.fetch_add(1, Ordering::SeqCst) + 1);
+        let mut recorder = FieldRecorder(FieldMap::new());
+        span.record(&mut recorder);
+        self.spans
+            .lock()
+            .unwrap()
+            .insert(id.clone(), (recorder.0, span.metadata()));
+        id
     }
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record(&self, span: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        let mut recorder = FieldRecorder(FieldMap::new());
+        values.record(&mut recorder);
+        if let Some((fields, _)) = self.spans.lock().unwrap().get_mut(span) {
+            fields.append(&mut recorder.0);
+        }
+    }
     fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        let mut recorder = FieldRecorder(std::collections::BTreeMap::new());
+        let mut recorder = FieldRecorder(FieldMap::new());
         event.record(&mut recorder);
+        let current = self.entered.lock().unwrap().last().cloned();
+        let span_request_id = current.as_ref().and_then(|id| {
+            self.spans
+                .lock()
+                .unwrap()
+                .get(id)
+                .and_then(|(fields, _)| fields.get("request_id").cloned())
+        });
         self.events.lock().unwrap().push(CapturedEvent {
             level: *event.metadata().level(),
             target: event.metadata().target().to_owned(),
             fields: recorder.0,
+            span_request_id,
         });
     }
-    fn enter(&self, _span: &tracing::span::Id) {}
-    fn exit(&self, _span: &tracing::span::Id) {}
+    fn enter(&self, span: &tracing::span::Id) {
+        self.entered.lock().unwrap().push(span.clone());
+    }
+    fn exit(&self, _span: &tracing::span::Id) {
+        self.entered.lock().unwrap().pop();
+    }
+    // `Span::current()` asks the subscriber, so the diagnostics middleware can
+    // record `request_id` on the entered `http_request` span like it does under
+    // the real registry.
+    fn current_span(&self) -> tracing_core::span::Current {
+        let current = self.entered.lock().unwrap().last().cloned();
+        current
+            .and_then(|id| {
+                self.spans
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .map(|(_, metadata)| (id, *metadata))
+            })
+            .map(|(id, metadata)| tracing_core::span::Current::new(id, metadata))
+            .unwrap_or_else(tracing_core::span::Current::none)
+    }
 }
 
 #[tokio::test]
@@ -681,4 +751,390 @@ async fn trace_layer_uses_route_aware_slow_and_large_thresholds() {
     );
     assert_eq!(warns[2].target, "holon::http");
     assert_eq!(warns[2].fields["reason"], "slow");
+}
+
+/// Mirrors `holon_http_api::ApiJson`: a rejected `extract_json` short-circuits
+/// the handler, so the rejection response is the final response.
+#[derive(serde::Deserialize)]
+struct Probe {
+    count: u32,
+}
+
+struct JsonProbe(Probe);
+
+impl<S> axum::extract::FromRequest<S> for JsonProbe
+where
+    S: Send + Sync,
+{
+    type Rejection = crate::error::HttpJsonRejection;
+
+    async fn from_request(
+        request: Request<Body>,
+        state: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        crate::error::extract_json(request, state)
+            .await
+            .map(JsonProbe)
+    }
+}
+
+const SECRET_BODY_ERROR: &str = "SECRET_BODY_ERROR_DETAIL";
+
+/// Body stream that stalls past the slow-response threshold before failing,
+/// like a slow mobile upload that drops mid-request.
+fn slow_failing_body(delay: std::time::Duration) -> Body {
+    Body::from_stream(futures_util::stream::once(async move {
+        tokio::time::sleep(delay).await;
+        Err::<Bytes, std::io::Error>(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            SECRET_BODY_ERROR,
+        ))
+    }))
+}
+
+fn holon_http_events(capture: &CaptureSubscriber) -> Vec<CapturedEvent> {
+    capture
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| event.target == "holon::http")
+        .cloned()
+        .collect()
+}
+
+fn assert_no_request_body_label(event: &CapturedEvent) {
+    assert!(
+        !event.fields.contains_key("stage") && !event.fields.contains_key("reason_code"),
+        "response must not carry a request_body label: {event:?}"
+    );
+}
+
+fn assert_request_body_label(event: &CapturedEvent, reason_code: &str) {
+    assert_eq!(event.fields["stage"], "request_body", "{event:?}");
+    assert_eq!(event.fields["reason_code"], reason_code, "{event:?}");
+}
+
+#[tokio::test]
+async fn request_body_rejections_label_response_logs_without_cross_labeling() {
+    use crate::error::{bad_request, http_error, HttpErrorEnvelope, HttpJsonRejection};
+    use axum::routing::{get, post};
+    use holon_config::ApiCorsConfigFile;
+
+    let business_writes = Arc::new(AtomicUsize::new(0));
+    let writes = business_writes.clone();
+    let api = Router::new()
+        .route(
+            "/json/{item}",
+            post(move |probe: JsonProbe| {
+                let writes = writes.clone();
+                async move {
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, format!("count={}", probe.0.count))
+                }
+            }),
+        )
+        .route(
+            "/swallow",
+            // A handler that consumes the rejection and answers 5xx: the
+            // rejection's label must not leak onto that server error.
+            post(
+                |result: std::result::Result<JsonProbe, HttpJsonRejection>| async move {
+                    match result {
+                        Ok(_) => StatusCode::OK,
+                        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                    }
+                },
+            ),
+        )
+        .route(
+            "/swallow-bad-request",
+            // A handler that consumes the rejection and answers a business 400
+            // of its own: same status, but a different response, so it must
+            // carry no request_body label.
+            post(
+                |result: std::result::Result<JsonProbe, HttpJsonRejection>| async move {
+                    match result {
+                        Ok(_) => (StatusCode::OK, axum::Json(serde_json::Value::Null)),
+                        Err(_) => bad_request("business validation failed"),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/swallow-conflict",
+            // A handler that drops the rejection and answers a business 409:
+            // the review's example of a different 4xx in the same request,
+            // which must not inherit the rejection's label.
+            post(
+                |result: std::result::Result<JsonProbe, HttpJsonRejection>| async move {
+                    match result {
+                        Ok(_) => (StatusCode::OK, axum::Json(serde_json::Value::Null)),
+                        Err(_) => http_error(
+                            StatusCode::CONFLICT,
+                            HttpErrorEnvelope::new("conflict", "business conflict"),
+                        ),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/bad-request",
+            get(|| async { bad_request("business validation failed") }),
+        )
+        .route("/ok", get(|| async { StatusCode::OK }))
+        .route(
+            "/boom",
+            get(|| async {
+                http_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    HttpErrorEnvelope::new("runtime_invariant_violation", "boom"),
+                )
+            }),
+        );
+    let app = super::apply_http_layers(
+        Router::new().nest("/api", api),
+        &ApiCorsConfigFile::default(),
+    );
+
+    let capture = CaptureSubscriber::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+
+    let json_to = |uri: &str, body: Body| {
+        Request::post(uri)
+            .header("authorization", "Bearer SECRET_BEARER_1")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap()
+    };
+    let json = |body: Body| json_to("/api/json/SECRET_ITEM_SEG?token=SECRET_QUERY_1", body);
+
+    async fn send(app: &Router, request: Request<Body>) -> (StatusCode, String, String) {
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let request_id = response
+            .headers()
+            .get("x-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let body = String::from_utf8(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        (status, body, request_id)
+    }
+
+    let event_for = |request_id: &str| {
+        let events = holon_http_events(&capture);
+        let matches: Vec<_> = events
+            .iter()
+            .filter(|event| event.request_id() == Some(request_id))
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "exactly one response event per request, got: {matches:#?}"
+        );
+        matches[0].clone()
+    };
+
+    // 1. Malformed JSON: ordinary INFO picks up the static label; the handler
+    //    never runs, so no business write happens.
+    let (status, body, req_1) =
+        send(&app, json(Body::from(r#"{"text":"SECRET_PROMPT_BODY","#))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains(r#""code":"invalid_json""#), "{body}");
+    assert!(body.contains(r#""retryable":false"#), "{body}");
+    let event = event_for(&req_1);
+    assert_eq!(event.level, tracing::Level::INFO);
+    assert_eq!(event.fields["message"], "HTTP response");
+    assert_eq!(event.fields["status"], "400");
+    assert_request_body_label(&event, "invalid_json");
+
+    // 2. Slow upload that times out: the slow WARN carries the label too.
+    let (status, body, req_2) = send(
+        &app,
+        json(slow_failing_body(std::time::Duration::from_millis(2_100))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.contains(r#""code":"request_body_read_failed""#),
+        "{body}"
+    );
+    assert!(!body.contains("retryable"), "{body}");
+    let event = event_for(&req_2);
+    assert_eq!(event.level, tracing::Level::WARN);
+    assert_eq!(event.fields["message"], "slow or large HTTP response");
+    assert!(
+        event.fields["elapsed_ms"].parse::<u64>().unwrap() >= 2_000,
+        "{event:?}"
+    );
+    assert_request_body_label(&event, "request_body_read_failed");
+
+    // 3. Actually over the 2 MiB limit: 413 with the too-large label.
+    let (status, body, req_3) = send(&app, json(Body::from(vec![b' '; 2 * 1024 * 1024 + 1]))).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(
+        body.contains(r#""code":"request_body_too_large""#),
+        "{body}"
+    );
+    let event = event_for(&req_3);
+    assert_eq!(event.level, tracing::Level::INFO);
+    assert_request_body_label(&event, "request_body_too_large");
+
+    // 4. Missing JSON media type: 415 with its own label.
+    let request = Request::post("/api/json/SECRET_ITEM_SEG")
+        .body(Body::from("{}"))
+        .unwrap();
+    let (status, body, req_4) = send(&app, request).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert!(
+        body.contains(r#""code":"missing_json_content_type""#),
+        "{body}"
+    );
+    let event = event_for(&req_4);
+    assert_request_body_label(&event, "missing_json_content_type");
+
+    // 5. Unrelated business 400 right after a rejection: no label leaks across
+    //    requests.
+    let (status, _, req_5) = send(&app, get_request("/api/bad-request")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let event = event_for(&req_5);
+    assert_eq!(event.level, tracing::Level::INFO);
+    assert_eq!(event.fields["status"], "400");
+    assert_no_request_body_label(&event);
+
+    // 6. Success is untouched.
+    let (status, _, req_6) = send(&app, get_request("/api/ok")).await;
+    assert_eq!(status, StatusCode::OK);
+    let event = event_for(&req_6);
+    assert_eq!(event.level, tracing::Level::INFO);
+    assert_no_request_body_label(&event);
+
+    // 7. The 5xx contract stays a single ERROR with server metadata fallback
+    //    and never a request_body stage.
+    let (status, _, req_7) = send(&app, get_request("/api/boom")).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let event = event_for(&req_7);
+    assert_eq!(event.level, tracing::Level::ERROR);
+    assert_eq!(event.fields["message"], "HTTP 5xx response");
+    assert_eq!(event.fields["stage"], "handler");
+    assert_eq!(event.fields["reason_code"], "runtime_invariant_violation");
+
+    // 8. A handler that turns a rejection into a 5xx: one ERROR, no label.
+    let (status, _, req_8) = send(&app, json_to("/api/swallow", Body::from("{"))).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let event = event_for(&req_8);
+    assert_eq!(event.level, tracing::Level::ERROR);
+    assert_eq!(event.fields["message"], "HTTP 5xx response");
+    assert_eq!(event.fields["stage"], "unknown");
+    assert_eq!(event.fields["reason_code"], "unclassified_server_error");
+
+    // 9. A valid body reaches the handler exactly once and stays unlabeled.
+    let (status, body, req_9) = send(&app, json(Body::from(r#"{"count":2}"#))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "count=2");
+    assert_no_request_body_label(&event_for(&req_9));
+    assert_eq!(business_writes.load(Ordering::SeqCst), 1);
+
+    // 10. Concurrent rejection + business 400 keep per-request labels apart.
+    //     A wrong field type keeps Axum's 422 and shares the `invalid_json`
+    //     label with syntax errors; the neighboring business 400 stays bare.
+    let (rejected, business) = tokio::join!(
+        send(&app, json(Body::from(r#"{"count":"many"}"#))),
+        send(&app, get_request("/api/bad-request"))
+    );
+    assert_eq!(rejected.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        rejected.1.contains(r#""code":"invalid_json""#),
+        "{rejected:?}"
+    );
+    assert_eq!(business.0, StatusCode::BAD_REQUEST);
+    assert_request_body_label(&event_for(&rejected.2), "invalid_json");
+    assert_no_request_body_label(&event_for(&business.2));
+    assert_eq!(business_writes.load(Ordering::SeqCst), 1);
+
+    // 11. A handler that swallows the rejection and answers a business 400 of
+    //     its own: the same status as the rejection, but a different response,
+    //     so no request_body label.
+    let (status, body, req_11) =
+        send(&app, json_to("/api/swallow-bad-request", Body::from("{"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.contains(r#""code":"bad_request""#) && !body.contains("invalid_json"),
+        "{body}"
+    );
+    let event = event_for(&req_11);
+    assert_eq!(event.level, tracing::Level::INFO);
+    assert_no_request_body_label(&event);
+    assert_eq!(business_writes.load(Ordering::SeqCst), 1);
+
+    // 12. The review's example: a business 409 built after the rejection was
+    //     dropped. Only the rejection response itself carries the label, so
+    //     any other final 4xx in that request stays bare.
+    let (status, body, req_12) =
+        send(&app, json_to("/api/swallow-conflict", Body::from("{"))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        body.contains(r#""code":"conflict""#) && !body.contains("invalid_json"),
+        "{body}"
+    );
+    let event = event_for(&req_12);
+    assert_eq!(event.level, tracing::Level::INFO);
+    assert_no_request_body_label(&event);
+    assert_eq!(business_writes.load(Ordering::SeqCst), 1);
+
+    // Exactly one event per request: 13 requests, 13 events.
+    let events = holon_http_events(&capture);
+    assert_eq!(events.len(), 13, "{events:#?}");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.level == tracing::Level::ERROR)
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .count(),
+        1
+    );
+
+    let serialized_all = format!("{events:?}");
+    for forbidden in [
+        "SECRET_PROMPT_BODY",
+        "SECRET_BODY_ERROR_DETAIL",
+        "SECRET_QUERY_1",
+        "SECRET_BEARER_1",
+        "SECRET_ITEM_SEG",
+    ] {
+        assert!(
+            !serialized_all.contains(forbidden),
+            "response log leaked sensitive sample {forbidden}: {serialized_all}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejection_without_response_scope_does_not_panic() {
+    // `extract_json` outside the response layer needs no request-scoped slot:
+    // the label travels with the rejection response itself.
+    let request = Request::post("/probe")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{"))
+        .unwrap();
+    let rejection = crate::error::extract_json::<serde_json::Value, ()>(request, &())
+        .await
+        .expect_err("request must be rejected");
+    assert_eq!(rejection.status(), StatusCode::BAD_REQUEST);
+    let response = axum::response::IntoResponse::into_response(rejection);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }

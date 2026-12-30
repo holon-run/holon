@@ -2,7 +2,7 @@ use super::{
     agent_access_error, authentication_error_response, authorize_control, bad_request,
     control::{authorize_external_trigger_target, declared_control_caller},
     error_response, forbidden, http_error, not_found, ApiJson, AppState, HttpErrorEnvelope,
-    PublicAgentError,
+    HttpJsonRejection, PublicAgentError,
 };
 use axum::{
     body::{Body, Bytes},
@@ -28,6 +28,10 @@ use std::sync::Arc;
 use tokio_stream::StreamExt;
 
 type HttpResult<T> = Result<T, (StatusCode, Json<Value>)>;
+
+/// Handlers that extract a JSON body: a body rejection keeps its response log
+/// label, any other `(StatusCode, Json<Value>)` error converts without one.
+type JsonBodyResult<T> = Result<T, HttpJsonRejection>;
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -326,7 +330,7 @@ pub(super) async fn ack(
     State(state): State<Arc<AppState>>,
     Path(agent_id): Path<String>,
     request: Request<Body>,
-) -> HttpResult<Json<InboxAckResponse>> {
+) -> JsonBodyResult<Json<InboxAckResponse>> {
     authorize(request.headers(), &state, &agent_id)?;
     let ApiJson(request) = ApiJson::<InboxAckRequest>::from_request(request, &state).await?;
     state
@@ -363,6 +367,7 @@ pub(super) async fn ack(
         .await
         .map(Json)
         .map_err(ledger_error)
+        .map_err(HttpJsonRejection::from)
 }
 
 // ── Dedicated inbox webhook ingress (B3) ───────────────────────────────────
@@ -960,7 +965,7 @@ pub(super) async fn webhooks_ensure(
     State(state): State<Arc<AppState>>,
     Path(agent_id): Path<String>,
     request: Request<Body>,
-) -> HttpResult<(
+) -> JsonBodyResult<(
     [(header::HeaderName, &'static str); 1],
     Json<InboxWebhookEnsureResponse>,
 )> {
@@ -1029,7 +1034,7 @@ pub(super) async fn webhooks_rotate(
     State(state): State<Arc<AppState>>,
     Path(agent_id): Path<String>,
     request: Request<Body>,
-) -> HttpResult<(
+) -> JsonBodyResult<(
     [(header::HeaderName, &'static str); 1],
     Json<InboxWebhookEnsureResponse>,
 )> {
@@ -1062,10 +1067,10 @@ pub(super) async fn webhooks_rotate(
         Ok(outcome) => outcome,
         Err(error) => {
             return match error.downcast_ref::<InboxError>() {
-                Some(InboxError::BindingNotFound) => Err(not_found(format!(
-                    "inbox webhook {not_found_name} not found"
-                ))),
-                _ => Err(ledger_error(error)),
+                Some(InboxError::BindingNotFound) => {
+                    Err(not_found(format!("inbox webhook {not_found_name} not found")).into())
+                }
+                _ => Err(ledger_error(error).into()),
             }
         }
     };
@@ -1106,7 +1111,7 @@ pub(super) async fn webhooks_revoke(
     State(state): State<Arc<AppState>>,
     Path(agent_id): Path<String>,
     request: Request<Body>,
-) -> HttpResult<Json<InboxWebhookRevokeResponse>> {
+) -> JsonBodyResult<Json<InboxWebhookRevokeResponse>> {
     authorize_webhook_control(request.headers(), &state, &agent_id).await?;
     let (parts, body) = request.into_parts();
     let body = axum::body::to_bytes(body, 16 * 1024)
@@ -1133,10 +1138,10 @@ pub(super) async fn webhooks_revoke(
         Ok(binding) => binding,
         Err(error) => {
             return match error.downcast_ref::<InboxError>() {
-                Some(InboxError::BindingNotFound) => Err(not_found(format!(
-                    "inbox webhook {not_found_name} not found"
-                ))),
-                _ => Err(ledger_error(error)),
+                Some(InboxError::BindingNotFound) => {
+                    Err(not_found(format!("inbox webhook {not_found_name} not found")).into())
+                }
+                _ => Err(ledger_error(error).into()),
             }
         }
     };
