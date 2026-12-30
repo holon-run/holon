@@ -2,8 +2,7 @@
 use super::*;
 use crate::runtime::{
     resident_input_evidence::{
-        CapturedInputEvidence, InputEvidenceFamily as Family, InputEvidenceKey as Key,
-        InputEvidenceScope, PreparedInputEvidence,
+        InputEvidenceFamily as Family, InputEvidenceKey as Key, InputEvidenceScope,
     },
     resident_task::{
         CanonicalTaskFact, CapturedTasks, TaskCaptureRequest, TaskFamily, TaskKey, TaskReadError,
@@ -15,8 +14,8 @@ use crate::runtime::{
     state_mutation::RuntimeMutation,
 };
 use crate::runtime_db::{
+    cached_scoped_evidence_reader::TaskRecoveryInputs,
     context_inputs::ContextDurableRead,
-    input_evidence_snapshot::InputEvidenceLoadRequest,
     task_result_settlement::{TaskResultSettlementRecord, TaskResultSettlementState},
 };
 use crate::types::AgentRegistryStatus;
@@ -136,16 +135,12 @@ fn queue_observation_tx(
     Ok(QueueObservation { ids })
 }
 
-fn source_message<'a>(inputs: &'a CapturedInputEvidence, id: &str) -> Result<&'a MessageEnvelope> {
-    let key = Key::new(Family::Message, id);
-    match inputs.lookup(&key)?.map(|row| &row.record) {
-        Some(PreparedInputEvidence::Message(message)) => Ok(message),
-        _ => anyhow::bail!("recovery source Message is unavailable: {id}"),
-    }
+fn source_message<'a>(inputs: &'a TaskRecoveryInputs, id: &str) -> Result<&'a MessageEnvelope> {
+    inputs.message(id)
 }
 
 fn outstanding<'a>(
-    inputs: &'a CapturedInputEvidence,
+    inputs: &'a TaskRecoveryInputs,
     queue: &'a QueueObservation,
     work_item_id: Option<&str>,
     owner_key: &str,
@@ -172,7 +167,7 @@ pub(super) struct RecoveryRead {
     pub tasks: CapturedTasks,
     due: Vec<String>,
     pub work: CapturedWork,
-    pub inputs: CapturedInputEvidence,
+    pub inputs: TaskRecoveryInputs,
     queue: QueueObservation,
     processed_replies: BTreeSet<String>,
     dropped_replies: BTreeSet<String>,
@@ -251,15 +246,16 @@ impl RecoveryRead {
         self.recoverable_replies.contains(id)
     }
     pub(super) fn execution_lane_busy(&self) -> Result<bool> {
-        for id in &self.inputs.execution.open_attempt_ids {
-            let key = Key::new(Family::Attempt, id);
-            anyhow::ensure!(
-                matches!(self.inputs.lookup(&key)?.map(|r| &r.record),
-                Some(PreparedInputEvidence::Attempt(row)) if row.state==crate::domain::execution_protocol::ExecutionAttemptState::Open),
-                "recovery Open Attempt frontier is incomplete"
-            );
-        }
-        Ok(!self.inputs.execution.open_attempt_ids.is_empty())
+        self.inputs.execution_lane_busy()
+    }
+    pub(super) fn execution_initialized(&self) -> bool {
+        self.inputs.execution_initialized
+    }
+    pub(super) fn execution_work_item(
+        &self,
+        id: &str,
+    ) -> Result<crate::runtime::resident_input_evidence::ObservedWorkExecution<'_>> {
+        self.inputs.execution_work_item(id)
     }
     pub(super) fn owner_has_unresolved_wait(&self, owner: Option<&str>) -> Result<bool> {
         anyhow::ensure!(self.work.live_complete, WorkReadError::IncompleteLive);
@@ -478,15 +474,6 @@ impl RuntimeMutation {
         let (state, token, tasks, work) = self
             .capture_recovery_work_and_tasks_prepared_once(&work_request, &task_request)
             .await?;
-        let input_request = InputEvidenceLoadRequest {
-            query: None,
-            windows: Vec::new(),
-            mandatory_roots: roots,
-            interrupted_sources: Default::default(),
-            selected_completion_brief_ids: Default::default(),
-            record_limit,
-            byte_limit,
-        };
         let scope = self.input_evidence_scope();
         let (inputs, processed_replies, dropped_replies) = runtime
             .inner
@@ -500,7 +487,7 @@ impl RuntimeMutation {
                         && scope_read.facts().control_revision.is_some(),
                     "recovery canonical State changed during input read"
                 );
-                let _fenced_reader =
+                let reader =
                     crate::runtime_db::cached_scoped_evidence_reader::CachedScopedEvidenceReader::new(
                         tx,
                         scope.clone(),
@@ -509,7 +496,8 @@ impl RuntimeMutation {
                         scope_read.facts().control_revision,
                     )?
                     .with_work_revision(&work.scope, work.revision)?
-                    .with_task_revision(&tasks.scope, tasks.revision)?;
+                    .with_task_revision(&tasks.scope, tasks.revision)?
+                    .with_input_budget(&runtime.inner.input_evidence_budget);
                 let verified = queue_observation_tx(
                     tx,
                     &tasks.scope,
@@ -522,15 +510,7 @@ impl RuntimeMutation {
                     "recovery Queue observation changed during named preparation"
                 );
                 let inputs =
-                    crate::runtime_db::input_evidence_snapshot::prepare_scoped_input_roots_tx(
-                        tx,
-                        &scope,
-                        &input_request,
-                        crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
-                        &scope_read,
-                        true,
-                        &runtime.inner.input_evidence_budget,
-                    )?;
+                    reader.load_task_recovery_inputs(&roots, true, record_limit, byte_limit)?;
                 let mut processed_replies = BTreeSet::new();
                 let mut dropped_replies = BTreeSet::new();
                 for result_id in &due_ids {
@@ -617,7 +597,7 @@ impl RuntimeMutation {
 
 pub(in crate::runtime) struct OutstandingRecoveryMessage {
     id: String,
-    _inputs: CapturedInputEvidence,
+    _inputs: TaskRecoveryInputs,
     _queue: QueueObservation,
 }
 impl OutstandingRecoveryMessage {
@@ -652,27 +632,25 @@ pub(in crate::runtime) async fn prepare_outstanding_recovery_message_id(
                     && scope_read.facts().control_revision.is_some(),
                 "recovery admission canonical State changed during queue read"
             );
-            let request = InputEvidenceLoadRequest {
-                query: None,
-                windows: Vec::new(),
-                mandatory_roots: queue
-                    .ids
-                    .iter()
-                    .map(|id| Key::new(Family::Message, id))
-                    .collect(),
-                interrupted_sources: Default::default(),
-                selected_completion_brief_ids: Default::default(),
+            let reader =
+                crate::runtime_db::cached_scoped_evidence_reader::CachedScopedEvidenceReader::new(
+                    tx,
+                    scope.clone(),
+                    &scope_read,
+                    crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
+                    scope_read.facts().control_revision,
+                )?
+                .with_input_budget(&runtime.inner.input_evidence_budget);
+            let mandatory_roots: BTreeSet<Key> = queue
+                .ids
+                .iter()
+                .map(|id| Key::new(Family::Message, id))
+                .collect();
+            let inputs = reader.load_task_recovery_inputs(
+                &mandatory_roots,
+                false,
                 record_limit,
                 byte_limit,
-            };
-            let inputs = crate::runtime_db::input_evidence_snapshot::prepare_scoped_input_roots_tx(
-                tx,
-                &scope,
-                &request,
-                crate::runtime::versioned_domain::ScopeLiveness::ActiveOnly,
-                &scope_read,
-                false,
-                &runtime.inner.input_evidence_budget,
             )?;
             Ok(Some((queue, inputs)))
         },

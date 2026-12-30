@@ -871,9 +871,9 @@ impl RuntimeHandle {
                 }
                 if exact_continuation.is_none()
                     && (owner.is_some_and(|owner| !owner.is_runnable())
-                        || (read.inputs.execution.initialized
+                        || (read.execution_initialized()
                             && !matches!(
-                                read.inputs.execution_work_item(work_item_id)?,
+                                read.execution_work_item(work_item_id)?,
                                 crate::runtime::resident_input_evidence::ObservedWorkExecution::Present(work)
                                     if matches!(work.state, WorkItemExecutionState::Runnable { .. })
                             )))

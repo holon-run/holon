@@ -296,6 +296,72 @@ pub(crate) enum TranscriptHistoryMode {
     FullColdWindow,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum TaskRecoveryWorkExecution {
+    Present(Arc<QualifiedInputEvidence>),
+    Absent,
+    Pruned,
+}
+
+/// Narrow direct `InputEvidence` slice acquired in one `DEFERRED` cut for
+/// `task_result_recovery` without expanding transitive `Turn`, `ToolExecution`,
+/// `Transcript`, or `Brief` closures (`#6101`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TaskRecoveryInputs {
+    pub(crate) messages: BTreeMap<String, Arc<QualifiedInputEvidence>>,
+    pub(crate) execution_initialized: bool,
+    pub(crate) open_attempts: BTreeMap<String, Arc<QualifiedInputEvidence>>,
+    pub(crate) work_executions: BTreeMap<String, TaskRecoveryWorkExecution>,
+}
+
+impl TaskRecoveryInputs {
+    pub(crate) fn message(&self, id: &str) -> Result<&MessageEnvelope> {
+        match self.messages.get(id).map(|row| &row.record) {
+            Some(PreparedInputEvidence::Message(message)) => Ok(message),
+            _ => anyhow::bail!("recovery source Message is unavailable: {id}"),
+        }
+    }
+
+    pub(crate) fn execution_lane_busy(&self) -> Result<bool> {
+        for evidence in self.open_attempts.values() {
+            ensure!(
+                matches!(
+                    &evidence.record,
+                    PreparedInputEvidence::Attempt(row)
+                        if row.state == ExecutionAttemptState::Open
+                ),
+                "recovery Open Attempt frontier is incomplete"
+            );
+        }
+        Ok(!self.open_attempts.is_empty())
+    }
+
+    pub(crate) fn execution_work_item(
+        &self,
+        id: &str,
+    ) -> Result<crate::runtime::resident_input_evidence::ObservedWorkExecution<'_>> {
+        use crate::runtime::resident_input_evidence::{
+            InputEvidenceReadError, ObservedWorkExecution,
+        };
+        let key = Key::new(Family::WorkExecution, id);
+        match self
+            .work_executions
+            .get(id)
+            .ok_or_else(|| InputEvidenceReadError::NeedsPreparation(key))?
+        {
+            TaskRecoveryWorkExecution::Present(evidence) => match &evidence.record {
+                PreparedInputEvidence::WorkExecution {
+                    work_item_id,
+                    record,
+                } if work_item_id == id => Ok(ObservedWorkExecution::Present(record)),
+                _ => anyhow::bail!("execution Work key differs from qualified body"),
+            },
+            TaskRecoveryWorkExecution::Absent => Ok(ObservedWorkExecution::Absent),
+            TaskRecoveryWorkExecution::Pruned => Ok(ObservedWorkExecution::Pruned),
+        }
+    }
+}
+
 struct AttachedWorkDomain<'a> {
     work: &'a CapturedWork,
     state: &'a AgentState,
@@ -654,6 +720,262 @@ impl<'a> CachedScopedEvidenceReader<'a> {
             self.outcome_for_key(key)?,
             ScopedRecordLoadOutcome::Tombstoned
         ))
+    }
+
+    /// Acquires the narrow direct `InputEvidence` facts required by
+    /// `task_result_recovery` (`Message` bodies for due/queued/bound roots,
+    /// `current_execution_binding` direct roots, `execution_protocol_partitions`
+    /// initialization, scoped `Open` `Attempt`s, and requested `WorkExecution`
+    /// observations) inside `self.tx` without expanding transitive `Turn`,
+    /// `ToolExecution`, `Transcript`, or `Brief` closures (`#6101`).
+    pub(crate) fn load_task_recovery_inputs(
+        &self,
+        required_roots: &BTreeSet<Key>,
+        include_live_execution_roots: bool,
+        record_limit: usize,
+        byte_limit: usize,
+    ) -> Result<TaskRecoveryInputs> {
+        use super::input_evidence_snapshot::InputEvidenceSnapshotError;
+
+        let mut message_ids = BTreeSet::new();
+        let mut turn_ids = BTreeSet::new();
+        let mut attempt_ids = BTreeSet::new();
+        let mut work_ids = BTreeSet::new();
+        for key in required_roots {
+            match key.family {
+                Family::Message => {
+                    message_ids.insert(key.id.clone());
+                }
+                Family::Turn => {
+                    turn_ids.insert(key.id.clone());
+                }
+                Family::Attempt => {
+                    attempt_ids.insert(key.id.clone());
+                }
+                Family::WorkExecution => {
+                    work_ids.insert(key.id.clone());
+                }
+                other => {
+                    anyhow::bail!(
+                        "task recovery narrow input reader does not accept root family {}",
+                        other.as_str()
+                    );
+                }
+            }
+        }
+
+        let mut execution_initialized = false;
+        let mut open_attempt_ids = BTreeSet::new();
+        if include_live_execution_roots {
+            execution_initialized = self.tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM execution_protocol_partitions WHERE agent_id=?1)",
+                [&self.scope.agent_id],
+                |row| row.get(0),
+            )?;
+            for key in select_scoped_live_protocol_keys_tx(self.tx, &self.scope, &self.binding)? {
+                match key.family {
+                    Family::Attempt => {
+                        open_attempt_ids.insert(key.id.clone());
+                        attempt_ids.insert(key.id);
+                    }
+                    Family::WorkExecution => {
+                        work_ids.insert(key.id);
+                    }
+                    _ => unreachable!("live protocol keys only select Attempt and WorkExecution"),
+                }
+            }
+            ensure!(
+                open_attempt_ids.len() <= 1,
+                "multiple qualified Open attempts"
+            );
+        }
+
+        let mut loaded_records = 0usize;
+        let mut loaded_bytes = 0usize;
+        let mut account_record = |evidence: &QualifiedInputEvidence| -> Result<()> {
+            loaded_records = loaded_records.saturating_add(1);
+            if loaded_records > record_limit {
+                return Err(InputEvidenceSnapshotError::ResourceExhausted(
+                    "input evidence record limit",
+                )
+                .into());
+            }
+            loaded_bytes = loaded_bytes.saturating_add(evidence.resident_bytes);
+            if loaded_bytes > byte_limit {
+                return Err(InputEvidenceSnapshotError::ResourceExhausted(
+                    "input evidence byte limit",
+                )
+                .into());
+            }
+            Ok(())
+        };
+
+        let message_vec: Vec<String> = message_ids.iter().cloned().collect();
+        self.ensure_loaded_batch(Family::Message, &message_vec)?;
+        let mut messages = BTreeMap::new();
+        for id in &message_vec {
+            let key = Key::new(Family::Message, id);
+            match self.outcome_for_key(&key)? {
+                ScopedRecordLoadOutcome::Qualified { evidence, .. } => {
+                    ensure!(
+                        evidence.locator.scope == self.scope && evidence.locator.key == key,
+                        "scoped evidence locator mismatch"
+                    );
+                    let PreparedInputEvidence::Message(message) = &evidence.record else {
+                        anyhow::bail!("scoped Message record family mismatch for {id}");
+                    };
+                    if include_live_execution_roots {
+                        if let Some(work_id) = message.work_item_id.as_ref() {
+                            ensure!(
+                                work_id.len() <= 4096,
+                                "execution Work ID exceeds metadata bound"
+                            );
+                            work_ids.insert(work_id.clone());
+                        }
+                    }
+                    account_record(&evidence)?;
+                    messages.insert(id.clone(), evidence);
+                }
+                ScopedRecordLoadOutcome::Tombstoned => {}
+                ScopedRecordLoadOutcome::Missing => {
+                    return Err(InputEvidenceSnapshotError::needs_preparation(
+                        &self.scope,
+                        format!(
+                            "{}:{} unavailable without tombstone",
+                            key.family.as_str(),
+                            key.id
+                        ),
+                    )
+                    .into());
+                }
+                ScopedRecordLoadOutcome::UnqualifiedScopeOrNullRevision => {
+                    return Err(ScopedEvidenceReadError::UnqualifiedRecord {
+                        scope: self.scope.clone(),
+                        key,
+                    }
+                    .into());
+                }
+            }
+        }
+
+        let turn_vec: Vec<String> = turn_ids.into_iter().collect();
+        self.ensure_loaded_batch(Family::Turn, &turn_vec)?;
+        for id in &turn_vec {
+            let key = Key::new(Family::Turn, id);
+            match self.outcome_for_key(&key)? {
+                ScopedRecordLoadOutcome::Qualified { evidence, .. } => {
+                    ensure!(
+                        evidence.locator.scope == self.scope && evidence.locator.key == key,
+                        "scoped evidence locator mismatch"
+                    );
+                    account_record(&evidence)?;
+                }
+                ScopedRecordLoadOutcome::Tombstoned => {}
+                ScopedRecordLoadOutcome::Missing => {
+                    return Err(InputEvidenceSnapshotError::needs_preparation(
+                        &self.scope,
+                        format!(
+                            "{}:{} unavailable without tombstone",
+                            key.family.as_str(),
+                            key.id
+                        ),
+                    )
+                    .into());
+                }
+                ScopedRecordLoadOutcome::UnqualifiedScopeOrNullRevision => {
+                    return Err(ScopedEvidenceReadError::UnqualifiedRecord {
+                        scope: self.scope.clone(),
+                        key,
+                    }
+                    .into());
+                }
+            }
+        }
+
+        let attempt_vec: Vec<String> = attempt_ids.into_iter().collect();
+        self.ensure_loaded_batch(Family::Attempt, &attempt_vec)?;
+        let mut open_attempts = BTreeMap::new();
+        for id in &attempt_vec {
+            let key = Key::new(Family::Attempt, id);
+            match self.outcome_for_key(&key)? {
+                ScopedRecordLoadOutcome::Qualified { evidence, .. } => {
+                    ensure!(
+                        evidence.locator.scope == self.scope && evidence.locator.key == key,
+                        "scoped evidence locator mismatch"
+                    );
+                    account_record(&evidence)?;
+                    if open_attempt_ids.contains(id) {
+                        open_attempts.insert(id.clone(), evidence);
+                    }
+                }
+                ScopedRecordLoadOutcome::Tombstoned => {}
+                ScopedRecordLoadOutcome::Missing => {
+                    return Err(InputEvidenceSnapshotError::needs_preparation(
+                        &self.scope,
+                        format!(
+                            "{}:{} unavailable without tombstone",
+                            key.family.as_str(),
+                            key.id
+                        ),
+                    )
+                    .into());
+                }
+                ScopedRecordLoadOutcome::UnqualifiedScopeOrNullRevision => {
+                    return Err(ScopedEvidenceReadError::UnqualifiedRecord {
+                        scope: self.scope.clone(),
+                        key,
+                    }
+                    .into());
+                }
+            }
+        }
+        for id in &open_attempt_ids {
+            ensure!(
+                open_attempts.get(id).is_some_and(|evidence| matches!(
+                    &evidence.record,
+                    PreparedInputEvidence::Attempt(attempt)
+                        if attempt.state == ExecutionAttemptState::Open
+                )),
+                "recovery Open Attempt frontier is incomplete"
+            );
+        }
+
+        let work_vec: Vec<String> = work_ids.into_iter().collect();
+        for id in &work_vec {
+            ensure!(id.len() <= 4096, "execution Work ID exceeds metadata bound");
+        }
+        self.ensure_loaded_batch(Family::WorkExecution, &work_vec)?;
+        let mut work_executions = BTreeMap::new();
+        for id in work_vec {
+            let key = Key::new(Family::WorkExecution, &id);
+            let obs = match self.outcome_for_key(&key)? {
+                ScopedRecordLoadOutcome::Qualified { evidence, .. } => {
+                    ensure!(
+                        evidence.locator.scope == self.scope && evidence.locator.key == key,
+                        "scoped evidence locator mismatch"
+                    );
+                    account_record(&evidence)?;
+                    TaskRecoveryWorkExecution::Present(evidence)
+                }
+                ScopedRecordLoadOutcome::Tombstoned => TaskRecoveryWorkExecution::Pruned,
+                ScopedRecordLoadOutcome::Missing => TaskRecoveryWorkExecution::Absent,
+                ScopedRecordLoadOutcome::UnqualifiedScopeOrNullRevision => {
+                    return Err(ScopedEvidenceReadError::UnqualifiedRecord {
+                        scope: self.scope.clone(),
+                        key,
+                    }
+                    .into());
+                }
+            };
+            work_executions.insert(id, obs);
+        }
+
+        Ok(TaskRecoveryInputs {
+            messages,
+            execution_initialized,
+            open_attempts,
+            work_executions,
+        })
     }
 
     /// Batch-loads `ids` of `family`, returning present qualified records keyed by ID.
