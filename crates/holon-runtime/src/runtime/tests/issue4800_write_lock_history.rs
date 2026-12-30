@@ -14,14 +14,22 @@ use tracing_subscriber::prelude::*;
 /// queue claim/settle and tool execution callbacks must hold the SQLite
 /// write lock only from their first write statement, not across their
 /// read-only preflight prefix.
+///
+/// Timing windows (#6097): `callback_us` ends when the callback returns,
+/// while `held_write_lock_us` for an upgraded DEFERRED attempt spans from the
+/// first-write mark to commit end and therefore contains `commit_us`. Only
+/// `held - commit` of the same event is comparable with `callback_us`.
 
 #[derive(Clone, Debug, Default)]
 struct WriteSample {
     operation: String,
     begin_mode: Option<String>,
-    callback_us: u128,
-    held_write_lock_us: u128,
-    commit_us: u128,
+    /// Database file of the emitting writer; the global subscriber also sees
+    /// runtimes of other tests in this process.
+    path: Option<String>,
+    callback_us: Option<u128>,
+    held_write_lock_us: Option<u128>,
+    commit_us: Option<u128>,
     phases: Vec<(String, u128)>,
 }
 
@@ -66,7 +74,13 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WriteCollector {
             }
             return;
         }
-        if fields.field("held_write_lock_us").is_none() || fields.field("operation").is_none() {
+        // Only `runtime db write committed` carries any of the three timings;
+        // a partially instrumented one is kept so classification reports the
+        // missing field instead of silently dropping the event.
+        let is_committed_write = fields.field("callback_us").is_some()
+            || fields.field("held_write_lock_us").is_some()
+            || fields.field("commit_us").is_some();
+        if fields.field("operation").is_none() || !is_committed_write {
             return;
         }
         let mut grab = FieldGrab::default();
@@ -74,9 +88,10 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WriteCollector {
         let sample = WriteSample {
             operation: grab.operation.unwrap_or_default(),
             begin_mode: grab.begin_mode,
-            callback_us: grab.callback_us.unwrap_or_default(),
-            held_write_lock_us: grab.held_write_lock_us.unwrap_or_default(),
-            commit_us: grab.commit_us.unwrap_or_default(),
+            path: grab.path,
+            callback_us: grab.callback_us,
+            held_write_lock_us: grab.held_write_lock_us,
+            commit_us: grab.commit_us,
             phases: grab.phases.unwrap_or_default(),
         };
         let mut inner = self.0.lock().unwrap();
@@ -90,6 +105,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WriteCollector {
 struct FieldGrab {
     operation: Option<String>,
     begin_mode: Option<String>,
+    path: Option<String>,
     callback_us: Option<u128>,
     held_write_lock_us: Option<u128>,
     commit_us: Option<u128>,
@@ -105,6 +121,8 @@ impl tracing::field::Visit for FieldGrab {
             self.operation = Some(value.to_string());
         } else if field.name() == "begin_mode" {
             self.begin_mode = Some(value.to_string());
+        } else if field.name() == "path" {
+            self.path = Some(value.to_string());
         } else if field.name() == "callback_phases_us" {
             self.phases = Some(parse_phases(value));
         } else if field.name() == "stage" {
@@ -115,6 +133,7 @@ impl tracing::field::Visit for FieldGrab {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         let text = format!("{value:?}");
         match field.name() {
+            "path" => self.path = Some(text.trim_matches('"').to_string()),
             "callback_us" => self.callback_us = text.parse().ok(),
             "held_write_lock_us" => self.held_write_lock_us = text.parse().ok(),
             "commit_us" => self.commit_us = text.parse().ok(),
@@ -156,6 +175,298 @@ fn median(values: &mut [u128]) -> Option<u128> {
     }
     values.sort();
     Some(values[values.len() / 2])
+}
+
+/// How one committed write attempt relates to the SQLite write lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteHold {
+    /// DEFERRED attempt that returned before its first write statement; the
+    /// write lock was never held, so no hold/callback ratio applies.
+    ReadOnly,
+    /// Real write: the lock hold inside the callback, commit time excluded.
+    Write {
+        callback_us: u128,
+        held_us: u128,
+        commit_us: u128,
+        in_callback_hold_us: u128,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SampleProblem {
+    MissingField(&'static str),
+    /// `held_write_lock_us` spans first write to commit end and can never be
+    /// shorter than `commit_us` on a consistent event.
+    Underflow {
+        held_us: u128,
+        commit_us: u128,
+    },
+}
+
+/// `callback_us` ends when the callback returns. For an upgraded DEFERRED
+/// attempt `held_write_lock_us` runs from the first-write mark to commit end
+/// and therefore contains `commit_us`; only `held - commit` of the same event
+/// covers the same window as `callback_us`.
+fn classify_write(sample: &WriteSample) -> Result<WriteHold, SampleProblem> {
+    let callback_us = sample
+        .callback_us
+        .ok_or(SampleProblem::MissingField("callback_us"))?;
+    let held_us = sample
+        .held_write_lock_us
+        .ok_or(SampleProblem::MissingField("held_write_lock_us"))?;
+    let commit_us = sample
+        .commit_us
+        .ok_or(SampleProblem::MissingField("commit_us"))?;
+    if held_us == 0 {
+        return Ok(WriteHold::ReadOnly);
+    }
+    let in_callback_hold_us = held_us
+        .checked_sub(commit_us)
+        .ok_or(SampleProblem::Underflow { held_us, commit_us })?;
+    Ok(WriteHold::Write {
+        callback_us,
+        held_us,
+        commit_us,
+        in_callback_hold_us,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HoldVerdict {
+    valid_writes: usize,
+    read_only: usize,
+    /// Raw medians over the valid write samples, reported for diagnosis only.
+    held_us_med: u128,
+    commit_us_med: u128,
+    callback_us_med: u128,
+    in_callback_hold_us_med: u128,
+}
+
+impl HoldVerdict {
+    /// #4800 guard: the in-callback lock hold must stay strictly shorter than
+    /// the callback, i.e. the read-only preflight ran without the lock.
+    fn passes(&self) -> bool {
+        self.in_callback_hold_us_med < self.callback_us_med
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldEvaluationError {
+    /// A group without a single real write cannot pass the ratio check.
+    NoValidWrites {
+        read_only: usize,
+    },
+    Problem(SampleProblem),
+}
+
+/// Pair `held - commit` per event first, then take the median; subtracting
+/// column medians mixes different events and can hide a full-callback hold.
+fn evaluate_holds(group: &[WriteSample]) -> Result<HoldVerdict, HoldEvaluationError> {
+    let mut callbacks: Vec<u128> = Vec::new();
+    let mut held: Vec<u128> = Vec::new();
+    let mut commits: Vec<u128> = Vec::new();
+    let mut in_callback_holds: Vec<u128> = Vec::new();
+    let mut read_only = 0usize;
+    for sample in group {
+        match classify_write(sample).map_err(HoldEvaluationError::Problem)? {
+            WriteHold::ReadOnly => read_only += 1,
+            WriteHold::Write {
+                callback_us,
+                held_us,
+                commit_us,
+                in_callback_hold_us,
+            } => {
+                callbacks.push(callback_us);
+                held.push(held_us);
+                commits.push(commit_us);
+                in_callback_holds.push(in_callback_hold_us);
+            }
+        }
+    }
+    // Every column holds values from the same valid write events; only the
+    // per-event difference is paired, the raw medians are diagnostic.
+    let mut raw_held = held;
+    let mut raw_commits = commits;
+    let callback_us_med =
+        median(&mut callbacks).ok_or(HoldEvaluationError::NoValidWrites { read_only })?;
+    let in_callback_hold_us_med =
+        median(&mut in_callback_holds).ok_or(HoldEvaluationError::NoValidWrites { read_only })?;
+    Ok(HoldVerdict {
+        valid_writes: raw_held.len(),
+        read_only,
+        held_us_med: median(&mut raw_held).unwrap_or_default(),
+        commit_us_med: median(&mut raw_commits).unwrap_or_default(),
+        callback_us_med,
+        in_callback_hold_us_med,
+    })
+}
+
+/// The pre-#6097 assertion over the medians it would have computed, kept only
+/// to report how it judged the same samples.
+fn legacy_passes(held_us_med: u128, callback_us_med: u128) -> bool {
+    callback_us_med == 0 || held_us_med < callback_us_med
+}
+
+/// The pre-#6097 assertion over the whole group, with its missing-as-zero
+/// defaults, kept only to report the old verdict on the same samples.
+fn legacy_hold_verdict(group: &[WriteSample]) -> Option<(u128, u128)> {
+    let mut held: Vec<u128> = group
+        .iter()
+        .map(|s| s.held_write_lock_us.unwrap_or_default())
+        .collect();
+    let mut callbacks: Vec<u128> = group
+        .iter()
+        .map(|s| s.callback_us.unwrap_or_default())
+        .collect();
+    Some((median(&mut held)?, median(&mut callbacks)?))
+}
+
+fn deferred_sample(callback_us: u128, held_us: u128, commit_us: u128) -> WriteSample {
+    WriteSample {
+        operation: "runtime_db.tool_execution".into(),
+        begin_mode: Some("deferred".into()),
+        path: None,
+        callback_us: Some(callback_us),
+        held_write_lock_us: Some(held_us),
+        commit_us: Some(commit_us),
+        phases: Vec::new(),
+    }
+}
+
+/// Column medians subtracted after the fact: the shortcut #6097 forbids.
+fn column_median_difference(group: &[WriteSample]) -> u128 {
+    let mut held: Vec<u128> = group.iter().filter_map(|s| s.held_write_lock_us).collect();
+    let mut commits: Vec<u128> = group.iter().filter_map(|s| s.commit_us).collect();
+    median(&mut held)
+        .unwrap_or_default()
+        .saturating_sub(median(&mut commits).unwrap_or_default())
+}
+
+#[test]
+fn issue4800_slow_commit_keeps_the_hold_check_passing() {
+    // lib-a run 52628712363 counted a 17.2 ms commit inside the hold. The
+    // commit follows the callback, so it extends `held` but not `callback`.
+    const CALLBACK_US: u128 = 6589;
+    const IN_CALLBACK_HOLD_US: u128 = 5951;
+    const SLOW_COMMIT_US: u128 = 17226;
+    const FAST_COMMIT_US: u128 = 400;
+    let slow = deferred_sample(
+        CALLBACK_US,
+        IN_CALLBACK_HOLD_US + SLOW_COMMIT_US,
+        SLOW_COMMIT_US,
+    );
+    let fast = deferred_sample(
+        CALLBACK_US,
+        IN_CALLBACK_HOLD_US + FAST_COMMIT_US,
+        FAST_COMMIT_US,
+    );
+    for sample in [&slow, &fast] {
+        let verdict = evaluate_holds(std::slice::from_ref(sample)).expect("valid write sample");
+        assert_eq!(verdict.in_callback_hold_us_med, IN_CALLBACK_HOLD_US);
+        assert!(
+            verdict.passes(),
+            "held_us={:?} commit_us={:?}: the commit stays outside the compared hold",
+            sample.held_write_lock_us,
+            sample.commit_us
+        );
+    }
+    // The old assertion judged the raw hold, so only the commit time told the
+    // CI failure apart from a passing sample.
+    let (legacy_held_med, legacy_callback_med) =
+        legacy_hold_verdict(std::slice::from_ref(&slow)).expect("legacy medians");
+    assert_eq!((legacy_held_med, legacy_callback_med), (23177, CALLBACK_US));
+    assert!(
+        !legacy_passes(legacy_held_med, legacy_callback_med),
+        "the old assertion rejected the slow commit"
+    );
+    assert!(
+        legacy_passes(IN_CALLBACK_HOLD_US + FAST_COMMIT_US, CALLBACK_US),
+        "the old assertion accepted the same hold with a fast commit"
+    );
+}
+
+#[test]
+fn issue4800_hold_covering_the_whole_callback_fails() {
+    // Lock taken when the callback starts: the hold equals the callback.
+    for commit_us in [17226, 40] {
+        let group = vec![deferred_sample(6589, 6589 + commit_us, commit_us)];
+        let verdict = evaluate_holds(&group).expect("valid write sample");
+        assert_eq!(verdict.in_callback_hold_us_med, 6589);
+        assert!(
+            !verdict.passes(),
+            "commit_us={commit_us} must not rescue the verdict"
+        );
+    }
+}
+
+#[test]
+fn issue4800_paired_holds_are_not_median_subtraction() {
+    // Half the samples hold the lock for their whole callback. Column
+    // medians come from different events (1010 - 90 = 920 < 1000) and hide
+    // it; pairing per event fails (upper median of [10, 10, 1000, 1000]).
+    let group = vec![
+        deferred_sample(1000, 1010, 10),
+        deferred_sample(1000, 1010, 10),
+        deferred_sample(1000, 100, 90),
+        deferred_sample(1000, 100, 90),
+    ];
+    assert_eq!(column_median_difference(&group), 920);
+    let verdict = evaluate_holds(&group).expect("valid write samples");
+    assert_eq!(verdict.in_callback_hold_us_med, 1000);
+    assert!(
+        !verdict.passes(),
+        "a full-callback hold must fail the paired check"
+    );
+}
+
+#[test]
+fn issue4800_invalid_samples_cannot_pass() {
+    // Only read-only attempts: no real write to judge.
+    let read_only = vec![deferred_sample(500, 0, 100)];
+    assert_eq!(
+        evaluate_holds(&read_only),
+        Err(HoldEvaluationError::NoValidWrites { read_only: 1 })
+    );
+    // Read-only attempts are reported but do not dilute a real write.
+    let mixed = vec![deferred_sample(500, 0, 100), deferred_sample(1000, 110, 10)];
+    let verdict = evaluate_holds(&mixed).expect("one real write");
+    assert_eq!((verdict.valid_writes, verdict.read_only), (1, 1));
+    assert!(verdict.passes());
+    // A real write that holds the lock for its whole callback still fails
+    // when read-only attempts outnumber it: counted as zero holds they would
+    // pull the old median down and hide it.
+    let mut diluted = vec![deferred_sample(500, 0, 100); 3];
+    diluted.push(deferred_sample(1000, 1010, 10));
+    let verdict = evaluate_holds(&diluted).expect("one real write");
+    assert_eq!((verdict.valid_writes, verdict.read_only), (1, 3));
+    assert!(
+        !verdict.passes(),
+        "the full-callback hold must stay visible"
+    );
+    let (legacy_held_med, legacy_callback_med) =
+        legacy_hold_verdict(&diluted).expect("legacy medians");
+    assert!(
+        legacy_passes(legacy_held_med, legacy_callback_med),
+        "the old medians {legacy_held_med}us/{legacy_callback_med}us hid the hold"
+    );
+    // Missing fields are not zero.
+    let mut missing = deferred_sample(1000, 1010, 10);
+    missing.commit_us = None;
+    assert_eq!(
+        evaluate_holds(&[missing]),
+        Err(HoldEvaluationError::Problem(SampleProblem::MissingField(
+            "commit_us"
+        )))
+    );
+    // An underflow is an inconsistent event, not a zero hold.
+    let underflow = vec![deferred_sample(1000, 10, 20)];
+    assert_eq!(
+        evaluate_holds(&underflow),
+        Err(HoldEvaluationError::Problem(SampleProblem::Underflow {
+            held_us: 10,
+            commit_us: 20
+        }))
+    );
 }
 
 fn print_stages(stages: &[StageSample]) {
@@ -222,6 +533,7 @@ async fn issue4800_write_lock_history_attribution() {
 
     for &(history_turns, measured_turns) in matrix.iter() {
         let dir = tempdir().unwrap();
+        let db_path = dir.path().join(".holon/state/runtime.sqlite");
         let workspace = tempdir().unwrap();
         let provider = Arc::new(AttributionProvider {
             text: StubProvider::new("offline attribution reply"),
@@ -267,9 +579,33 @@ async fn issue4800_write_lock_history_attribution() {
         }
         issue4800_probe_statements(dir.path(), history_turns);
 
+        // The global subscriber sees every runtime in this process. Only the
+        // writes of this test's own database describe its lock history; other
+        // lib-a tests may run on the second test thread inside the window.
+        let mut own_samples: Vec<WriteSample> = Vec::new();
+        let mut foreign_by_operation: std::collections::BTreeMap<String, usize> =
+            Default::default();
+        let mut foreign_paths: std::collections::BTreeSet<String> = Default::default();
+        for sample in samples {
+            if sample.path.as_deref() == db_path.to_str() {
+                own_samples.push(sample);
+            } else {
+                *foreign_by_operation
+                    .entry(sample.operation.clone())
+                    .or_default() += 1;
+                foreign_paths.insert(sample.path.clone().unwrap_or_default());
+            }
+        }
+        println!(
+            "ISSUE4800 history_turns={history_turns} db={} own_writes={} foreign_writes={} foreign_databases={} foreign_by_operation={foreign_by_operation:?}",
+            db_path.display(),
+            own_samples.len(),
+            foreign_by_operation.values().sum::<usize>(),
+            foreign_paths.len(),
+        );
         let mut by_operation: std::collections::BTreeMap<String, Vec<WriteSample>> =
             Default::default();
-        for sample in samples {
+        for sample in own_samples {
             by_operation
                 .entry(sample.operation.clone())
                 .or_default()
@@ -281,12 +617,12 @@ async fn issue4800_write_lock_history_attribution() {
             measured_wall.as_millis(),
         );
         for (operation, group) in &by_operation {
-            let mut callbacks: Vec<u128> = group.iter().map(|s| s.callback_us).collect();
-            let mut held: Vec<u128> = group.iter().map(|s| s.held_write_lock_us).collect();
-            let mut commits: Vec<u128> = group.iter().map(|s| s.commit_us).collect();
+            let mut callbacks: Vec<u128> = group.iter().filter_map(|s| s.callback_us).collect();
+            let mut held: Vec<u128> = group.iter().filter_map(|s| s.held_write_lock_us).collect();
+            let mut commits: Vec<u128> = group.iter().filter_map(|s| s.commit_us).collect();
             let held_max = group
                 .iter()
-                .map(|s| s.held_write_lock_us)
+                .filter_map(|s| s.held_write_lock_us)
                 .max()
                 .unwrap_or(0);
             println!(
@@ -300,7 +636,7 @@ async fn issue4800_write_lock_history_attribution() {
         // Per-phase attribution for the operation with the largest callback cost.
         let (heaviest_op, heaviest_group): (String, Vec<WriteSample>) = by_operation
             .iter()
-            .max_by_key(|(_, group)| group.iter().map(|s| s.callback_us).sum::<u128>())
+            .max_by_key(|(_, group)| group.iter().filter_map(|s| s.callback_us).sum::<u128>())
             .map(|(op, group)| (op.clone(), group.clone()))
             .unwrap_or_default();
         if !heaviest_group.is_empty() {
@@ -363,13 +699,47 @@ async fn issue4800_write_lock_history_attribution() {
             if !history_read_heavy {
                 continue;
             }
-            let mut held: Vec<u128> = group.iter().map(|s| s.held_write_lock_us).collect();
-            let mut callbacks: Vec<u128> = group.iter().map(|s| s.callback_us).collect();
-            let held_med = median(&mut held).unwrap_or(0);
-            let callback_med = median(&mut callbacks).unwrap_or(0);
+            let verdict = evaluate_holds(group).unwrap_or_else(|error| {
+                panic!(
+                    "ISSUE4800 history_turns={history_turns} {op} hold samples cannot be judged: {error:?}"
+                )
+            });
+            let (legacy_held_med, legacy_callback_med) =
+                legacy_hold_verdict(group).unwrap_or_default();
+            let legacy_verdict = legacy_passes(legacy_held_med, legacy_callback_med);
+            println!(
+                "ISSUE4800 verdict history_turns={history_turns} op={op} n={} valid_writes={} read_only={} callback_us_med={} held_us_med={} commit_us_med={} in_callback_hold_us_med={} legacy_held_us_med={legacy_held_med} legacy_callback_us_med={legacy_callback_med} legacy_passes={} passes={}",
+                group.len(),
+                verdict.valid_writes,
+                verdict.read_only,
+                verdict.callback_us_med,
+                verdict.held_us_med,
+                verdict.commit_us_med,
+                verdict.in_callback_hold_us_med,
+                legacy_verdict,
+                verdict.passes(),
+            );
+            for sample in group {
+                let WriteHold::Write {
+                    callback_us,
+                    held_us,
+                    commit_us,
+                    in_callback_hold_us,
+                } = classify_write(sample).expect("already judged sample")
+                else {
+                    continue;
+                };
+                println!(
+                    "ISSUE4800 sample history_turns={history_turns} op={op} callback_us={callback_us} held_us={held_us} commit_us={commit_us} in_callback_hold_us={in_callback_hold_us}"
+                );
+            }
             assert!(
-                callback_med == 0 || held_med < callback_med,
-                "ISSUE4800 {op} write-lock hold must not cover the read-only preflight prefix: held_med={held_med}us callback_med={callback_med}us",
+                verdict.passes(),
+                "ISSUE4800 {op} write-lock hold must not cover the read-only preflight prefix: in_callback_hold_us_med={}us callback_us_med={}us (raw held_us_med={}us commit_us_med={}us)",
+                verdict.in_callback_hold_us_med,
+                verdict.callback_us_med,
+                verdict.held_us_med,
+                verdict.commit_us_med,
             );
         }
         drop(runtime);
