@@ -952,6 +952,16 @@ impl Drop for ReadLease {
     }
 }
 
+fn stable_connect_failure_checkout_generation(
+    active_at_start: Option<&[u64]>,
+    active_at_end: Option<&[u64]>,
+) -> Option<u64> {
+    match (active_at_start, active_at_end) {
+        (Some([start]), Some([end])) if start == end => Some(*start),
+        _ => None,
+    }
+}
+
 impl ReaderPoolControl {
     fn begin_checkout(&self) -> CheckoutWindow<'_> {
         let generation = self.checkout_generation.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1154,10 +1164,7 @@ impl ManageConnection for ReaderManager {
             .active_checkouts
             .lock()
             .ok()
-            .and_then(|active| match active.as_slice() {
-                [generation] => Some(*generation),
-                _ => None,
-            });
+            .map(|active| active.clone());
         control
             .stats
             .connect_attempts
@@ -1205,22 +1212,18 @@ impl ManageConnection for ReaderManager {
                 .fetch_add(1, Ordering::Relaxed);
             let sqlite_codes = crate::persistence::sqlite_extended_code(&error)
                 .map(|extended_code| (extended_code & 0xff, extended_code));
-            let active_at_end =
-                control
-                    .active_checkouts
-                    .lock()
-                    .ok()
-                    .and_then(|active| match active.as_slice() {
-                        [generation] => Some(*generation),
-                        _ => None,
-                    });
+            let active_at_end = control
+                .active_checkouts
+                .lock()
+                .ok()
+                .map(|active| active.clone());
             // r2d2 invokes `connect` on a background worker without passing
             // the checkout that caused it. Attribute evidence only when the
             // same sole waiter was present at both connect boundaries.
-            let checkout_generation = match (active_at_start, active_at_end) {
-                (Some(start), Some(end)) if start == end => Some(start),
-                _ => None,
-            };
+            let checkout_generation = stable_connect_failure_checkout_generation(
+                active_at_start.as_deref(),
+                active_at_end.as_deref(),
+            );
             let at = Instant::now();
             if let Ok(mut failure) = control.last_connect_failure.lock() {
                 *failure = Some(ConnectFailureEvidence {

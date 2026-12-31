@@ -527,60 +527,81 @@ fn recording_fixture(
 
 #[test]
 fn reader_pool_connect_failure_evidence_requires_stable_single_waiter() -> Result<()> {
-    let (_directory, db) = recording_fixture(1, Duration::from_secs(1))?;
-    let control = &db.readers.shared.control;
-    let first = control.begin_checkout();
-    let connect_started = Instant::now();
-    let failed_at = Instant::now();
-    *control.last_connect_failure.lock().unwrap() = Some(ConnectFailureEvidence {
-        checkout_generation: Some(first.generation()),
-        connect_started,
-        at: failed_at,
-        sqlite_codes: Some((5, rusqlite::ffi::SQLITE_BUSY)),
-    });
+    fn run_connect_failure(
+        active_at_start: &[u64],
+        active_at_end: &[u64],
+    ) -> Result<(ConnectFailureEvidence, Option<(i32, i32)>)> {
+        let (_directory, db) = recording_fixture(1, Duration::from_secs(1))?;
+        let control = &db.readers.shared.control;
+        *control.active_checkouts.lock().unwrap() = active_at_start.to_vec();
 
-    assert_eq!(
-        control.connect_failure_codes(
-            first.generation(),
-            connect_started - Duration::from_millis(1)
-        ),
-        Some((5, rusqlite::ffi::SQLITE_BUSY))
-    );
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        install_hook(&db.readers, move |event, _writer| {
+            if event == ReaderTestEvent::BeforeOpen {
+                entered_tx.send(())?;
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))?;
+                // Return a real rusqlite error through the production connect
+                // failure path so SQLite diagnostics are populated normally.
+                return Err(anyhow::Error::new(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                    Some("synthetic reader connection failure".to_owned()),
+                )));
+            }
+            Ok(())
+        });
 
-    // A second waiter joining while the background connect is in flight makes
-    // the failure ambiguous; it must not inherit the first waiter's evidence.
-    let second = control.begin_checkout();
-    assert_eq!(
-        control.connect_failure_codes(
-            second.generation(),
-            connect_started - Duration::from_millis(1)
-        ),
-        None
-    );
+        let manager = ReaderManager {
+            control: Arc::clone(&db.readers.shared.control),
+        };
+        let connect_started = Instant::now();
+        let connect = std::thread::spawn(move || manager.connect());
+        entered_rx.recv_timeout(Duration::from_secs(3))?;
+        *control.active_checkouts.lock().unwrap() = active_at_end.to_vec();
+        release_tx.send(())?;
+        let error = connect
+            .join()
+            .expect("reader manager connect thread must not panic")
+            .err()
+            .expect("synthetic SQLite error must fail reader creation");
 
-    // If the first waiter exits before the background connect reports failure,
-    // the remaining waiter must not be blamed for that failure. This also
-    // exercises the empty/singleton slice handling without indexing an empty
-    // active-checkout list.
-    drop(first);
-    assert_eq!(
-        control.connect_failure_codes(
-            second.generation(),
-            connect_started - Duration::from_millis(1)
-        ),
-        None
-    );
-    drop(second);
+        let evidence = control
+            .last_connect_failure
+            .lock()
+            .unwrap()
+            .as_ref()
+            .copied()
+            .expect("production connect failure path must record evidence");
+        let lookup = active_at_end.first().copied().and_then(|generation| {
+            control.connect_failure_codes(generation, connect_started - Duration::from_millis(1))
+        });
+        assert!(
+            error.0.chain().any(|source| source.is::<rusqlite::Error>()),
+            "synthetic failure must preserve the SQLite error"
+        );
+        Ok((evidence, lookup))
+    }
 
-    let third = control.begin_checkout();
-    assert_eq!(
-        control.connect_failure_codes(
-            third.generation(),
-            connect_started - Duration::from_millis(1)
-        ),
-        None
-    );
-    drop(third);
+    let (same_waiter, same_waiter_lookup) = run_connect_failure(&[1], &[1])?;
+    assert_eq!(same_waiter.checkout_generation, Some(1));
+    assert_eq!(same_waiter.sqlite_codes, Some((1, 1)));
+    assert_eq!(same_waiter_lookup, Some((1, 1)));
+
+    let (empty, empty_lookup) = run_connect_failure(&[], &[])?;
+    assert_eq!(empty.checkout_generation, None);
+    assert_eq!(empty_lookup, None);
+
+    let (changed_waiter, changed_waiter_lookup) = run_connect_failure(&[1], &[2])?;
+    assert_eq!(changed_waiter.checkout_generation, None);
+    assert_eq!(changed_waiter_lookup, None);
+
+    let (multiple_waiters, multiple_waiters_lookup) = run_connect_failure(&[1], &[2, 3])?;
+    assert_eq!(multiple_waiters.checkout_generation, None);
+    assert_eq!(multiple_waiters_lookup, None);
     Ok(())
 }
 
