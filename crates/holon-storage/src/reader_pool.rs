@@ -44,6 +44,9 @@ pub(crate) struct ReaderPoolControl {
     stats: Counters,
     last_connect_warning: Mutex<Option<Instant>>,
     last_timeout_warning: Mutex<Option<Instant>>,
+    checkout_generation: AtomicU64,
+    active_checkouts: Mutex<Vec<u64>>,
+    last_connect_failure: Mutex<Option<ConnectFailureEvidence>>,
     role: &'static str,
     diagnostic_role: ReaderPoolRole,
     holders: Mutex<Vec<Option<(read_block::ReadOrigin, Instant)>>>,
@@ -53,6 +56,14 @@ pub(crate) struct ReaderPoolControl {
 
 #[cfg(any(test, feature = "test-support"))]
 type ReaderTestHook = dyn Fn(ReaderTestEvent, &RuntimeDbWriterState) -> Result<()> + Send + Sync;
+
+#[derive(Clone, Copy)]
+struct ConnectFailureEvidence {
+    checkout_generation: Option<u64>,
+    connect_started: Instant,
+    at: Instant,
+    sqlite_codes: Option<(i32, i32)>,
+}
 
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -170,6 +181,54 @@ impl RuntimeDbReaderPool {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_before_open_hook(
+        &self,
+        hook: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+    ) -> Result<()> {
+        let mut configured = self
+            .shared
+            .control
+            .test_hook
+            .lock()
+            .map_err(|_| anyhow!("reader pool test hook mutex poisoned"))?;
+        *configured = hook.map(|hook| {
+            Arc::new(
+                move |event: ReaderTestEvent, _writer: &RuntimeDbWriterState| {
+                    if event == ReaderTestEvent::BeforeOpen {
+                        hook()?;
+                    }
+                    Ok(())
+                },
+            ) as Arc<ReaderTestHook>
+        });
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clear_connections_for_tests(&self) -> Result<()> {
+        let mut pool = self
+            .shared
+            .pool
+            .lock()
+            .map_err(|_| anyhow!("runtime db reader pool mutex poisoned"))?;
+        drop(pool.take());
+        *pool = Some(
+            Pool::builder()
+                .max_size(self.shared.capacity)
+                .min_idle(Some(0))
+                .connection_timeout(Duration::from_secs(30))
+                .idle_timeout(None)
+                .max_lifetime(None)
+                .test_on_check_out(false)
+                .error_handler(Box::new(QuietConnectErrors))
+                .build_unchecked(ReaderManager {
+                    control: Arc::clone(&self.shared.control),
+                }),
+        );
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_config(writer: Arc<RuntimeDbWriterState>, capacity: u32, budget: Duration) -> Self {
         Self::with_role(writer, capacity, Some(budget), "test")
     }
@@ -196,6 +255,9 @@ impl RuntimeDbReaderPool {
                 stats: Counters::default(),
                 last_connect_warning: Mutex::new(None),
                 last_timeout_warning: Mutex::new(None),
+                checkout_generation: AtomicU64::new(0),
+                active_checkouts: Mutex::new(Vec::new()),
+                last_connect_failure: Mutex::new(None),
                 role,
                 diagnostic_role,
                 holders: Mutex::new(vec![None; capacity as usize]),
@@ -328,6 +390,8 @@ impl RuntimeDbReaderPool {
         stage: &'static str,
         observation: &CheckoutObservation,
     ) -> Result<ReadLease> {
+        let checkout_window = self.shared.control.begin_checkout();
+        let checkout_started = Instant::now();
         #[cfg(any(test, feature = "test-support"))]
         self.shared
             .control
@@ -353,12 +417,11 @@ impl RuntimeDbReaderPool {
                 self.shared.control.ensure_protected()?;
                 self.shared.control.timeout(origin, stage);
                 observation.finish(ReaderPoolOutcome::Timeout);
-                return Err(RuntimeDbRetryableError::new(
-                    "reader pool checkout",
-                    &self.shared.control.writer.path,
-                    "admission/checkout deadline exhausted before execution",
-                )
-                .into());
+                return Err(self.checkout_timeout_error(
+                    checkout_window.generation(),
+                    checkout_started,
+                    anyhow!("admission/checkout deadline exhausted before execution"),
+                ));
             }
             let interval =
                 remaining.map_or(CHECK_INTERVAL, |remaining| remaining.min(CHECK_INTERVAL));
@@ -372,16 +435,38 @@ impl RuntimeDbReaderPool {
                         self.shared.control.timeout(origin, stage);
                         observation.finish(ReaderPoolOutcome::Timeout);
                         self.check_scope_observed(scope, observation)?;
-                        return Err(RuntimeDbRetryableError::new(
-                            "reader pool checkout",
-                            &self.shared.control.writer.path,
-                            error,
-                        )
-                        .into());
+                        return Err(self.checkout_timeout_error(
+                            checkout_window.generation(),
+                            checkout_started,
+                            anyhow::Error::new(error),
+                        ));
                     }
                     self.check_scope_observed(scope, observation)?;
                 }
             }
+        }
+    }
+
+    fn checkout_timeout_error(
+        &self,
+        checkout_generation: u64,
+        checkout_started: Instant,
+        source: anyhow::Error,
+    ) -> anyhow::Error {
+        let error = RuntimeDbRetryableError::new_with_error(
+            "reader pool checkout",
+            &self.shared.control.writer.path,
+            &source,
+        );
+        match self
+            .shared
+            .control
+            .connect_failure_codes(checkout_generation, checkout_started)
+        {
+            Some((code, extended_code)) => error
+                .with_sqlite_codes(Some(code), Some(extended_code))
+                .into(),
+            None => error.into(),
         }
     }
 
@@ -867,7 +952,47 @@ impl Drop for ReadLease {
     }
 }
 
+fn stable_connect_failure_checkout_generation(
+    active_at_start: Option<&[u64]>,
+    active_at_end: Option<&[u64]>,
+) -> Option<u64> {
+    match (active_at_start, active_at_end) {
+        (Some([start]), Some([end])) if start == end => Some(*start),
+        _ => None,
+    }
+}
+
 impl ReaderPoolControl {
+    fn begin_checkout(&self) -> CheckoutWindow<'_> {
+        let generation = self.checkout_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut active) = self.active_checkouts.lock() {
+            active.push(generation);
+        }
+        CheckoutWindow {
+            control: self,
+            generation,
+        }
+    }
+
+    fn connect_failure_codes(
+        &self,
+        checkout_generation: u64,
+        checkout_started: Instant,
+    ) -> Option<(i32, i32)> {
+        let active = self.active_checkouts.lock().ok()?;
+        if active.len() != 1 || active[0] != checkout_generation {
+            return None;
+        }
+        let failure = self.last_connect_failure.lock().ok()?.as_ref().copied()?;
+        if failure.checkout_generation != Some(checkout_generation)
+            || failure.connect_started < checkout_started
+            || failure.at < checkout_started
+        {
+            return None;
+        }
+        failure.sqlite_codes
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     fn test_hook(&self, event: ReaderTestEvent) -> Result<()> {
         let hook = self
@@ -977,6 +1102,30 @@ impl ReaderPoolControl {
     }
 }
 
+struct CheckoutWindow<'a> {
+    control: &'a ReaderPoolControl,
+    generation: u64,
+}
+
+impl CheckoutWindow<'_> {
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+impl Drop for CheckoutWindow<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.control.active_checkouts.lock() {
+            if let Some(position) = active
+                .iter()
+                .position(|generation| *generation == self.generation)
+            {
+                active.remove(position);
+            }
+        }
+    }
+}
+
 struct ReaderHolder<'a> {
     control: &'a ReaderPoolControl,
     slot: usize,
@@ -1010,6 +1159,12 @@ impl ManageConnection for ReaderManager {
 
     fn connect(&self) -> std::result::Result<ReaderConnection, ConnectError> {
         let control = &self.control;
+        let connect_started = Instant::now();
+        let active_at_start = control
+            .active_checkouts
+            .lock()
+            .ok()
+            .map(|active| active.clone());
         control
             .stats
             .connect_attempts
@@ -1055,6 +1210,29 @@ impl ManageConnection for ReaderManager {
                 .stats
                 .connect_failures
                 .fetch_add(1, Ordering::Relaxed);
+            let sqlite_codes = crate::persistence::sqlite_extended_code(&error)
+                .map(|extended_code| (extended_code & 0xff, extended_code));
+            let active_at_end = control
+                .active_checkouts
+                .lock()
+                .ok()
+                .map(|active| active.clone());
+            // r2d2 invokes `connect` on a background worker without passing
+            // the checkout that caused it. Attribute evidence only when the
+            // same sole waiter was present at both connect boundaries.
+            let checkout_generation = stable_connect_failure_checkout_generation(
+                active_at_start.as_deref(),
+                active_at_end.as_deref(),
+            );
+            let at = Instant::now();
+            if let Ok(mut failure) = control.last_connect_failure.lock() {
+                *failure = Some(ConnectFailureEvidence {
+                    checkout_generation,
+                    connect_started,
+                    at,
+                    sqlite_codes,
+                });
+            }
             if should_log(&control.last_connect_warning) {
                 tracing::warn!(
                     path = %control.writer.path.display(),

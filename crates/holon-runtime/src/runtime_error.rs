@@ -1447,6 +1447,17 @@ fn runtime_db_failure_context(error: &AnyhowError) -> BTreeMap<String, String> {
         context.insert("operation".into(), read_context.operation().into());
         context.insert("phase".into(), read_context.phase().into());
     }
+    if let Some(retryable) = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<holon_storage::RuntimeDbRetryableError>())
+    {
+        if let Some(code) = retryable.sqlite_code() {
+            context.insert("sqlite_code".into(), code.to_string());
+        }
+        if let Some(code) = retryable.sqlite_extended_code() {
+            context.insert("sqlite_extended_code".into(), code.to_string());
+        }
+    }
     if holon_storage::persistence::is_original_input_recovery_failure(error) {
         context
             .entry("attempt".into())

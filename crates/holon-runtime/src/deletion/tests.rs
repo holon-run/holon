@@ -1,5 +1,120 @@
 use super::*;
 
+#[cfg(holon_lib_test_shard = "c")]
+#[tokio::test]
+async fn deletion_response_resource_counts_lock_window_preserves_context_and_recreation() {
+    use crate::runtime_error::describe_runtime_error;
+
+    let (_home, mut host) = metadata_test_host();
+    host.configure_reader_pool_for_tests(1, std::time::Duration::from_millis(100))
+        .unwrap();
+    let agent_id = "deletion-response-lock-window";
+    host.create_named_agent(agent_id, None).await.unwrap();
+
+    // Submit the deletion first, matching the HTTP response path, then let the
+    // coordinator establish the handoff row that the response reads. Keep the
+    // reader connection out of the pool so the writer lock is visible to a
+    // newly opened read connection.
+    let (_, job, created) = host
+        .begin_public_agent_deletion(agent_id, false, "operator")
+        .await
+        .unwrap();
+    assert!(created);
+    host.execute_deletion_job(job.clone()).await.unwrap();
+    let blocker = host.runtime_db().connection().unwrap();
+    blocker
+        .execute_batch("PRAGMA busy_timeout=0;")
+        .expect("disable blocker busy timeout");
+    blocker
+        .execute_batch("BEGIN EXCLUSIVE;")
+        .expect("begin blocker exclusive transaction");
+    blocker
+        .execute(
+            "UPDATE deletion_handoffs SET handed_off_at = handed_off_at WHERE deletion_id = ?1",
+            [&job.deletion_id],
+        )
+        .unwrap();
+    assert!(!blocker.is_autocommit());
+    host.runtime_db()
+        .set_reader_pool_test_before_open_hook(Some(std::sync::Arc::new(|| {
+            Err(anyhow::Error::new(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code: rusqlite::ffi::ErrorCode::DatabaseBusy,
+                    extended_code: rusqlite::ffi::SQLITE_BUSY,
+                },
+                Some("controlled deletion response lock window".into()),
+            )))
+        })))
+        .unwrap();
+    host.runtime_db()
+        .clear_reader_pool_connections_for_tests()
+        .unwrap();
+
+    let result = host.runtime_db().deletion_resource_counts_labeled(
+        "deletion_response.resource_counts",
+        "read_after_submit",
+        &job.deletion_id,
+    );
+    eprintln!("resource count read under write lock: {result:?}");
+    let error = result.expect_err("the response read must observe the controlled lock window");
+    let descriptor = describe_runtime_error(&error);
+    assert_eq!(
+        descriptor.safe_context["operation"],
+        "deletion_response.resource_counts"
+    );
+    assert_eq!(descriptor.safe_context["phase"], "read_after_submit");
+    assert_eq!(
+        descriptor
+            .safe_context
+            .get("sqlite_code")
+            .map(String::as_str),
+        Some("5")
+    );
+    assert!(
+        descriptor.safe_context.contains_key("sqlite_extended_code"),
+        "SQLite extended code must be retained: {:?}",
+        descriptor.safe_context
+    );
+    assert!(
+        matches!(
+            descriptor.code.as_str(),
+            "runtime_db_locked" | "runtime_db_busy"
+        ),
+        "controlled transient lock must not degrade to generic storage error: {descriptor:?}"
+    );
+    if descriptor.code == "runtime_db_busy" {
+        assert!(descriptor.retryable);
+        assert_eq!(
+            descriptor.safe_context["persistence_certainty"],
+            "definitely_not_committed"
+        );
+    } else {
+        assert!(!descriptor.retryable);
+        assert_eq!(
+            descriptor.safe_context["missing_evidence"],
+            "no_transaction_marker"
+        );
+    }
+    host.runtime_db()
+        .set_reader_pool_test_before_open_hook(None)
+        .unwrap();
+    host.runtime_db()
+        .clear_reader_pool_connections_for_tests()
+        .unwrap();
+    drop(blocker);
+
+    let recreated = host
+        .create_public_named_agent(agent_id, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        recreated.identity.incarnation, 2,
+        "same-name recreation must advance the incarnation after the failed response read"
+    );
+
+    host.shutdown().await.unwrap();
+}
+
 pub(super) fn metadata_test_host() -> (tempfile::TempDir, RuntimeHost) {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(
