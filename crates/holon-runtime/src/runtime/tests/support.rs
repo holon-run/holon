@@ -215,6 +215,33 @@ pub(crate) fn isolate_test_user_home(runtime: &RuntimeHandle) {
     runtime.inner.config_snapshot.store(Arc::new(config));
 }
 
+/// Static-provider fixtures boot runtimes through `new_static_with_host_bridge`,
+/// which leaves the snapshot's `model_availability` empty, while production
+/// runtimes derive it from the config in `new_reconfigurable_with_host_bridge`.
+/// Mirror that derivation so live tool selection (for example the
+/// `GenerateImage` gate) observes the fixture's configured model routes.
+pub(crate) fn apply_configured_model_availability(runtime: &RuntimeHandle, config: &AppConfig) {
+    let mut snapshot = (*runtime.inner.config_snapshot.load_full()).clone();
+    snapshot.model_availability = crate::provider::resolved_model_availability(config);
+    runtime.inner.config_snapshot.store(Arc::new(snapshot));
+    runtime
+        .inner
+        .resources
+        .registry
+        .invalidate(crate::runtime::resource_observation::ResourceInvalidation::ConfigurationChange)
+        .unwrap();
+    runtime.inner.resources.notify();
+}
+
+impl RuntimeHandle {
+    // Host prompt-preview tests live outside `runtime::tests`, so the live
+    // dispatched tool selection is bridged here without widening production
+    // visibility.
+    pub(crate) async fn filtered_tool_specs_for_test(&self) -> Result<Vec<crate::tool::ToolSpec>> {
+        self.filtered_tool_specs().await
+    }
+}
+
 pub(crate) fn continuation_ready_context_config(
     workspace: &TempDir,
     continuation_effective_budget: usize,

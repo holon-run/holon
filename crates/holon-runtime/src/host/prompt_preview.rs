@@ -322,7 +322,10 @@ impl RuntimeHost {
                     apply_patch_surface: Some(apply_patch_surface),
                 },
                 mcp_usage,
-            )?;
+            )?
+            // Keep host/debug previews identical to live turns: the media
+            // defaults section follows the same GenerateImage/ViewImage visibility.
+            .with_media_tool_defaults(&prompt_tools);
 
             #[cfg(test)]
             db.await_preview_before_return_checkpoint_for_tests().await;
