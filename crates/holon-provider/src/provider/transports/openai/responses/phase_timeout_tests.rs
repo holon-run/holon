@@ -89,7 +89,7 @@ async fn image_generation_stream_accepts_image_only_terminal_output() {
     .unwrap();
     server.abort();
     assert_eq!(output.len(), 1);
-    assert_eq!(output[0].bytes, b"hello");
+    assert_eq!(&output[0].bytes[..], b"hello");
 }
 
 #[tokio::test]
@@ -151,7 +151,7 @@ async fn image_generation_stream_recovers_completed_output_item_before_terminal_
     .unwrap();
     server.abort();
     assert_eq!(output.len(), 1);
-    assert_eq!(output[0].bytes, b"hello");
+    assert_eq!(&output[0].bytes[..], b"hello");
 }
 
 async fn serve(body: Value, streaming: bool) -> (String, tokio::task::JoinHandle<()>) {
