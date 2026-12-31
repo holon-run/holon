@@ -642,6 +642,7 @@ export function ModelProvidersSection({
                                     <option value="">{t("settings.discoveryDecoderDefault")}</option>
                                     <option value="openai_compatible">openai_compatible</option>
                                     <option value="magpie">magpie</option>
+                                    <option value="aiapi_network">aiapi_network</option>
                                     <option value="martllm">martllm</option>
                                     <option value="hugging_face">hugging_face</option>
                                     <option value="kilo">kilo</option>
