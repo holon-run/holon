@@ -644,3 +644,241 @@ async fn debug_prompt_preview_uses_model_apply_patch_surface_even_when_tools_are
     assert!(rendered.contains("send raw `*** Begin Patch` / `*** End Patch` text directly"));
     assert!(!rendered.contains("Current ApplyPatch surface is a JSON/function tool"));
 }
+
+/// Environment keys that steer image-generation route resolution while the
+/// fixture config is loaded.
+#[cfg(holon_lib_test_shard = "d")]
+struct ImageGenerationEnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+impl ImageGenerationEnvGuard {
+    fn capture(keys: impl IntoIterator<Item = &'static str>) -> Self {
+        Self {
+            saved: keys
+                .into_iter()
+                .map(|key| (key, std::env::var_os(key)))
+                .collect(),
+        }
+    }
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+impl Drop for ImageGenerationEnvGuard {
+    fn drop(&mut self) {
+        for (key, value) in &self.saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+const IMAGE_GENERATION_HOME_ENV_KEYS: [&str; 2] = ["HOME", "CODEX_HOME"];
+
+#[cfg(holon_lib_test_shard = "d")]
+const IMAGE_GENERATION_ROUTE_ENV_KEYS: [&str; 3] = [
+    "HOLON_MODEL",
+    "HOLON_MODEL_FALLBACKS",
+    "HOLON_IMAGE_GENERATION_MODEL",
+];
+
+/// Loads the fixture config with the image-generation inputs pinned.
+///
+/// File-backed credentials (`~/.codex`, `~/.claude/settings.json`) resolve
+/// through the OS home and `HOLON_MODEL*` overrides the stored routes, so
+/// both are pinned while the config loads and `os_home` must be an empty
+/// directory. The lock and the pinned values are released once the config is
+/// loaded: an empty home can only remove credentials from a config that
+/// another test loads concurrently, which is the credential-free baseline
+/// those tests already expect.
+///
+/// Credentials are pinned in memory instead of through `OPENAI_API_KEY`. A
+/// ready provider in the process environment would also be ready for any test
+/// that loads its config concurrently without taking the environment lock,
+/// and bootstrap-only fixtures queue a turn once a provider is ready.
+#[cfg(holon_lib_test_shard = "d")]
+fn load_image_generation_fixture_config(
+    os_home: &std::path::Path,
+    home: &std::path::Path,
+    with_openai_credential: bool,
+) -> crate::config::AppConfig {
+    let mut config = {
+        let _env_lock = crate::test_env::lock_env();
+        let _env_guard = ImageGenerationEnvGuard::capture(
+            IMAGE_GENERATION_HOME_ENV_KEYS
+                .into_iter()
+                .chain(IMAGE_GENERATION_ROUTE_ENV_KEYS),
+        );
+        std::env::set_var("HOME", os_home);
+        std::env::set_var("CODEX_HOME", os_home.join(".codex"));
+        for key in IMAGE_GENERATION_ROUTE_ENV_KEYS {
+            std::env::remove_var(key);
+        }
+        crate::test_env::load_fixture_config(home).unwrap()
+    };
+    config.user_home_dir = Some(home.to_path_buf());
+    // Unset fallbacks expand to every authenticated provider, so only the
+    // provider a scenario authenticates may carry a credential.
+    for provider in config.providers.values_mut() {
+        provider.credential = None;
+    }
+    if with_openai_credential {
+        config
+            .providers
+            .get_mut(&crate::config::ProviderId::openai())
+            .unwrap()
+            .credential = Some("test-key".into());
+    }
+    config
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+fn media_tool_defaults_section(prompt: &crate::prompt::EffectivePrompt) -> Option<&str> {
+    prompt
+        .system_sections
+        .iter()
+        .find(|section| section.name == "media_tool_defaults")
+        .map(|section| section.content.as_str())
+}
+
+/// `holon debug prompt` and the `debug-prompt` endpoint share the host preview
+/// path, which must render the same `media_tool_defaults` section as a live
+/// turn for every image-generation routing scenario (#6125).
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
+async fn debug_prompt_preview_matches_live_media_tool_defaults_across_image_generation_routes() {
+    let os_home = tempdir().unwrap();
+    let generate_image_defaults = "GenerateImage final output_format defaults to PNG";
+
+    // (case, config.json, openai credential configured, default image route,
+    //  GenerateImage visible)
+    let cases = [
+        (
+            "explicit_default_route",
+            r#"{"model":{"default":"openai/gpt-5.4"},"image_generation":{"default":"openai/gpt-image-2"}}"#,
+            true,
+            Some("openai@default/gpt-image-2"),
+            true,
+        ),
+        (
+            "auto_default_with_capable_turn_chain",
+            r#"{"model":{"default":"openai/gpt-5.4","fallbacks":["openai/gpt-image-2"]}}"#,
+            true,
+            None,
+            true,
+        ),
+        (
+            "auto_default_with_per_call_capable_route_only",
+            r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+            true,
+            None,
+            true,
+        ),
+        (
+            "no_image_generation_route",
+            r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+            false,
+            None,
+            false,
+        ),
+    ];
+
+    for (case, config_json, with_openai_credential, default_image_route, generate_image_visible) in
+        cases
+    {
+        let home = tempdir().unwrap();
+        fs::write(home.path().join("config.json"), config_json).unwrap();
+        let config = load_image_generation_fixture_config(
+            os_home.path(),
+            home.path(),
+            with_openai_credential,
+        );
+        let catalog = crate::config::RuntimeModelCatalog::from_config(&config);
+        assert_eq!(
+            catalog
+                .image_generation_model
+                .as_ref()
+                .map(|route| route.as_string()),
+            default_image_route.map(str::to_string),
+            "case={case}: configured default image generation route"
+        );
+        let host =
+            RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
+        host.ensure_default_agent_identity().unwrap();
+        let agent_id = host.config().default_agent_id.clone();
+        let runtime = host.default_runtime().await.unwrap();
+        // The stub-backed fixture takes the static-provider constructor, which
+        // leaves model availability empty; production runtimes derive it from
+        // the config, so mirror that before exercising the live tool gate.
+        crate::runtime::tests::support::apply_configured_model_availability(
+            &runtime,
+            &host.config(),
+        );
+
+        // Live turn path: dispatched tool selection and the runtime's own preview.
+        let live_visible = runtime
+            .filtered_tool_specs_for_test()
+            .await
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == "GenerateImage");
+        let live_preview = runtime
+            .preview_prompt(
+                "inspect image routing".into(),
+                AuthorityClass::OperatorInstruction,
+            )
+            .await
+            .unwrap();
+        // Host preview path backing `holon debug prompt` / `debug-prompt`.
+        let debug_preview = host
+            .preview_agent_prompt(
+                &agent_id,
+                "inspect image routing".into(),
+                AuthorityClass::OperatorInstruction,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            live_visible, generate_image_visible,
+            "case={case}: live GenerateImage visibility"
+        );
+        let live_media = media_tool_defaults_section(&live_preview);
+        let debug_media = media_tool_defaults_section(&debug_preview);
+        assert_eq!(
+            debug_media, live_media,
+            "case={case}: host preview media_tool_defaults differs from live preview"
+        );
+        if generate_image_visible {
+            let media = debug_preview
+                .system_sections
+                .iter()
+                .find(|section| section.name == "media_tool_defaults")
+                .unwrap_or_else(|| panic!("case={case}: media_tool_defaults section missing"));
+            assert!(
+                media.content.contains(generate_image_defaults),
+                "case={case}: {}",
+                media.content
+            );
+        } else {
+            assert!(
+                !debug_preview
+                    .rendered_system_prompt
+                    .contains("GenerateImage"),
+                "case={case}: host preview must not mention GenerateImage"
+            );
+            assert!(
+                !live_preview
+                    .rendered_system_prompt
+                    .contains("GenerateImage"),
+                "case={case}: live preview must not mention GenerateImage"
+            );
+        }
+
+        host.shutdown().await.unwrap();
+    }
+}
