@@ -75,6 +75,30 @@ pub const AGENT_LATEST_BRIEF_SQL: &str =
     "SELECT evidence_id, created_event_seq, created_at, preview FROM briefs
      WHERE agent_id = ?1
      ORDER BY created_at DESC, evidence_id DESC LIMIT 1";
+const AGENT_LATEST_MESSAGE_ID_SQL: &str = "SELECT evidence_id FROM messages WHERE agent_id = ?1
+     ORDER BY created_at DESC, evidence_id DESC LIMIT 1";
+const AGENT_LATEST_TRANSCRIPT_ENTRY_ID_SQL: &str =
+    "SELECT evidence_id FROM transcript_entries WHERE agent_id = ?1
+     ORDER BY created_at DESC, evidence_id DESC LIMIT 1";
+const MESSAGES_NON_TEXT_EVIDENCE_ID_SQL: &str = "SELECT typeof(evidence_id) FROM messages
+     WHERE evidence_id IS NULL
+     UNION ALL
+     SELECT typeof(evidence_id) FROM messages
+     WHERE evidence_id < '' AND typeof(evidence_id) != 'text'
+     UNION ALL
+     SELECT typeof(evidence_id) FROM messages
+     WHERE evidence_id >= X'' AND typeof(evidence_id) != 'text'
+     LIMIT 1";
+const TRANSCRIPT_ENTRIES_NON_TEXT_EVIDENCE_ID_SQL: &str =
+    "SELECT typeof(evidence_id) FROM transcript_entries
+     WHERE evidence_id IS NULL
+     UNION ALL
+     SELECT typeof(evidence_id) FROM transcript_entries
+     WHERE evidence_id < '' AND typeof(evidence_id) != 'text'
+     UNION ALL
+     SELECT typeof(evidence_id) FROM transcript_entries
+     WHERE evidence_id >= X'' AND typeof(evidence_id) != 'text'
+     LIMIT 1";
 
 /// Principal and entitlement used to derive the runtime-local public scope
 /// for unauthenticated local mode.
@@ -524,6 +548,164 @@ impl BriefAtomicLinkageReport {
     }
 }
 
+const BRIEF_ATOMIC_LINKAGE_WITH_WATERMARKS_SQL: &str = "WITH evaluated AS (
+  SELECT
+    b.created_event_seq AS seq,
+    COALESCE(w.oldest_retained_seq, 0) AS oldest_retained_seq,
+    (
+      (
+        SELECT COUNT(*) FROM audit_events e
+        WHERE e.agent_id IS NOT NULL
+          AND e.agent_id = b.agent_id
+          AND e.event_seq IS NOT NULL
+          AND e.event_seq = b.created_event_seq
+      ) + (
+        SELECT COUNT(*) FROM audit_events e
+        WHERE e.agent_id IS NULL
+          AND e.event_seq IS NOT NULL
+          AND e.event_seq = b.created_event_seq
+          AND json_extract(e.data_json, '$.data.agent_id') = b.agent_id
+      )
+    ) AS scope_events,
+    (
+      (
+        SELECT COUNT(*) FROM audit_events e
+        WHERE e.agent_id IS NOT NULL
+          AND e.agent_id = b.agent_id
+          AND e.event_seq IS NOT NULL
+          AND e.event_seq = b.created_event_seq
+          AND e.kind = 'brief_created'
+          AND COALESCE(json_extract(e.data_json, '$.data.agent_id'), e.agent_id) = b.agent_id
+          AND json_extract(e.data_json, '$.data.brief_id') = b.evidence_id
+      ) + (
+        SELECT COUNT(*) FROM audit_events e
+        WHERE e.agent_id IS NULL
+          AND e.event_seq IS NOT NULL
+          AND e.event_seq = b.created_event_seq
+          AND e.kind = 'brief_created'
+          AND json_extract(e.data_json, '$.data.agent_id') = b.agent_id
+          AND json_extract(e.data_json, '$.data.brief_id') = b.evidence_id
+      )
+    ) AS matching_events
+  FROM briefs b
+  LEFT JOIN audit_event_retention_watermarks w
+    ON w.scope_key = 'agent:' || b.agent_id
+  WHERE b.created_event_seq IS NOT NULL
+)
+SELECT
+  COALESCE(SUM(CASE
+    WHEN scope_events = 0 AND seq > 0 AND seq < oldest_retained_seq THEN 1
+    ELSE 0
+  END), 0),
+  COALESCE(SUM(CASE
+    WHEN scope_events = 0 AND NOT (seq > 0 AND seq < oldest_retained_seq) THEN 1
+    ELSE 0
+  END), 0),
+  COALESCE(SUM(CASE
+    WHEN scope_events > 0 AND NOT (scope_events = 1 AND matching_events = 1) THEN 1
+    ELSE 0
+  END), 0)
+FROM evaluated";
+
+const BRIEF_ATOMIC_LINKAGE_WITHOUT_WATERMARKS_SQL: &str = "WITH evaluated AS (
+  SELECT
+    (
+      (
+        SELECT COUNT(*) FROM audit_events e
+        WHERE e.agent_id IS NOT NULL
+          AND e.agent_id = b.agent_id
+          AND e.event_seq IS NOT NULL
+          AND e.event_seq = b.created_event_seq
+      ) + (
+        SELECT COUNT(*) FROM audit_events e
+        WHERE e.agent_id IS NULL
+          AND e.event_seq IS NOT NULL
+          AND e.event_seq = b.created_event_seq
+          AND json_extract(e.data_json, '$.data.agent_id') = b.agent_id
+      )
+    ) AS scope_events,
+    (
+      (
+        SELECT COUNT(*) FROM audit_events e
+        WHERE e.agent_id IS NOT NULL
+          AND e.agent_id = b.agent_id
+          AND e.event_seq IS NOT NULL
+          AND e.event_seq = b.created_event_seq
+          AND e.kind = 'brief_created'
+          AND COALESCE(json_extract(e.data_json, '$.data.agent_id'), e.agent_id) = b.agent_id
+          AND json_extract(e.data_json, '$.data.brief_id') = b.evidence_id
+      ) + (
+        SELECT COUNT(*) FROM audit_events e
+        WHERE e.agent_id IS NULL
+          AND e.event_seq IS NOT NULL
+          AND e.event_seq = b.created_event_seq
+          AND e.kind = 'brief_created'
+          AND json_extract(e.data_json, '$.data.agent_id') = b.agent_id
+          AND json_extract(e.data_json, '$.data.brief_id') = b.evidence_id
+      )
+    ) AS matching_events
+  FROM briefs b
+  WHERE b.created_event_seq IS NOT NULL
+)
+SELECT
+  0,
+  COALESCE(SUM(CASE WHEN scope_events = 0 THEN 1 ELSE 0 END), 0),
+  COALESCE(SUM(CASE
+    WHEN scope_events > 0 AND NOT (scope_events = 1 AND matching_events = 1) THEN 1
+    ELSE 0
+  END), 0)
+FROM evaluated";
+
+struct DeferredReadViewGuard<'a> {
+    connection: &'a Connection,
+    owned: bool,
+}
+
+impl<'a> DeferredReadViewGuard<'a> {
+    fn enter(connection: &'a Connection) -> Result<Self> {
+        if connection.is_autocommit() {
+            connection.execute_batch("BEGIN DEFERRED")?;
+            Ok(Self {
+                connection,
+                owned: true,
+            })
+        } else {
+            Ok(Self {
+                connection,
+                owned: false,
+            })
+        }
+    }
+
+    fn finish(mut self) -> Result<()> {
+        if self.owned {
+            self.owned = false;
+            if !self.connection.is_autocommit() {
+                self.connection.execute_batch("COMMIT")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DeferredReadViewGuard<'_> {
+    fn drop(&mut self) {
+        if self.owned && !self.connection.is_autocommit() {
+            let _ = self.connection.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+fn verify_evidence_id_text_storage(connection: &Connection, table: &str, sql: &str) -> Result<()> {
+    if let Some(storage_class) = connection
+        .query_row(sql, [], |row| row.get::<_, String>(0))
+        .optional()?
+    {
+        anyhow::bail!("unreadable {table} evidence_id storage class {storage_class}");
+    }
+    Ok(())
+}
+
 /// Proves the stored Brief linkage is sound for the atomic created-event
 /// contract:
 /// - `created_event_seq IS NULL` remains acceptable (legacy/uncertain history).
@@ -554,69 +736,9 @@ fn verify_brief_atomic_linkage(connection: &Connection) -> Result<BriefAtomicLin
     }
     let has_watermarks = table_exists(connection, "audit_event_retention_watermarks")?;
     let linkage_sql = if has_watermarks {
-        "WITH evaluated AS (
-           SELECT
-             b.created_event_seq AS seq,
-             COALESCE(w.oldest_retained_seq, 0) AS oldest_retained_seq,
-             (
-               SELECT COUNT(*) FROM audit_events e
-               WHERE e.event_seq = b.created_event_seq
-                 AND COALESCE(e.agent_id, json_extract(e.data_json, '$.data.agent_id')) = b.agent_id
-             ) AS scope_events,
-             (
-               SELECT COUNT(*) FROM audit_events e
-               WHERE e.event_seq = b.created_event_seq
-                 AND e.kind = 'brief_created'
-                 AND COALESCE(e.agent_id, json_extract(e.data_json, '$.data.agent_id')) = b.agent_id
-                 AND COALESCE(json_extract(e.data_json, '$.data.agent_id'), e.agent_id) = b.agent_id
-                 AND json_extract(e.data_json, '$.data.brief_id') = b.evidence_id
-             ) AS matching_events
-           FROM briefs b
-           LEFT JOIN audit_event_retention_watermarks w
-             ON w.scope_key = 'agent:' || b.agent_id
-           WHERE b.created_event_seq IS NOT NULL
-         )
-         SELECT
-           COALESCE(SUM(CASE
-             WHEN scope_events = 0 AND seq > 0 AND seq < oldest_retained_seq THEN 1
-             ELSE 0
-           END), 0),
-           COALESCE(SUM(CASE
-             WHEN scope_events = 0 AND NOT (seq > 0 AND seq < oldest_retained_seq) THEN 1
-             ELSE 0
-           END), 0),
-           COALESCE(SUM(CASE
-             WHEN scope_events > 0 AND NOT (scope_events = 1 AND matching_events = 1) THEN 1
-             ELSE 0
-           END), 0)
-         FROM evaluated"
+        BRIEF_ATOMIC_LINKAGE_WITH_WATERMARKS_SQL
     } else {
-        "WITH evaluated AS (
-           SELECT
-             (
-               SELECT COUNT(*) FROM audit_events e
-               WHERE e.event_seq = b.created_event_seq
-                 AND COALESCE(e.agent_id, json_extract(e.data_json, '$.data.agent_id')) = b.agent_id
-             ) AS scope_events,
-             (
-               SELECT COUNT(*) FROM audit_events e
-               WHERE e.event_seq = b.created_event_seq
-                 AND e.kind = 'brief_created'
-                 AND COALESCE(e.agent_id, json_extract(e.data_json, '$.data.agent_id')) = b.agent_id
-                 AND COALESCE(json_extract(e.data_json, '$.data.agent_id'), e.agent_id) = b.agent_id
-                 AND json_extract(e.data_json, '$.data.brief_id') = b.evidence_id
-             ) AS matching_events
-           FROM briefs b
-           WHERE b.created_event_seq IS NOT NULL
-         )
-         SELECT
-           0,
-           COALESCE(SUM(CASE WHEN scope_events = 0 THEN 1 ELSE 0 END), 0),
-           COALESCE(SUM(CASE
-             WHEN scope_events > 0 AND NOT (scope_events = 1 AND matching_events = 1) THEN 1
-             ELSE 0
-           END), 0)
-         FROM evaluated"
+        BRIEF_ATOMIC_LINKAGE_WITHOUT_WATERMARKS_SQL
     };
     let (pruned_exempt, missing_unexempt, mismatched_present): (i64, i64, i64) = connection
         .query_row(linkage_sql, [], |row| {
@@ -1196,7 +1318,21 @@ impl ObserverSync {
             .read_metadata(connection, "visibility_policy_generation")?
             .parse()
             .context("invalid visibility policy generation")?;
+        let row = self.collect_agent_projection_anchor_row(connection, agent_id, true)?;
+        Ok(AgentProjectionSnapshotRows {
+            runtime_id,
+            event_log_epoch,
+            visibility_policy_generation,
+            row,
+        })
+    }
 
+    fn collect_agent_projection_anchor_row(
+        &self,
+        connection: &Connection,
+        agent_id: &str,
+        include_latest_conversation_anchors: bool,
+    ) -> Result<Option<AgentProjectionSnapshotRow>> {
         let membership = connection
             .query_row(
                 "SELECT i.payload_json, s.payload_json,
@@ -1216,12 +1352,7 @@ impl ObserverSync {
             )
             .optional()?;
         let Some((identity_json, agent_state_json, pending_input_count)) = membership else {
-            return Ok(AgentProjectionSnapshotRows {
-                runtime_id,
-                event_log_epoch,
-                visibility_policy_generation,
-                row: None,
-            });
+            return Ok(None);
         };
         let canonical_relations = AgentRelations
             .canonical_relations_from_connection(connection, agent_id)?
@@ -1269,22 +1400,22 @@ impl ObserverSync {
                 .optional()?,
         };
 
-        let latest_message_id: Option<String> = connection
-            .query_row(
-                "SELECT evidence_id FROM messages WHERE agent_id = ?1
-                 ORDER BY created_at DESC, evidence_id DESC LIMIT 1",
-                [agent_id],
-                |row| self.projection_text(row, 0),
-            )
-            .optional()?;
-        let latest_transcript_entry_id: Option<String> = connection
-            .query_row(
-                "SELECT evidence_id FROM transcript_entries WHERE agent_id = ?1
-                 ORDER BY created_at DESC, evidence_id DESC LIMIT 1",
-                [agent_id],
-                |row| self.projection_text(row, 0),
-            )
-            .optional()?;
+        let (latest_message_id, latest_transcript_entry_id) = if include_latest_conversation_anchors
+        {
+            let latest_message_id = connection
+                .query_row(AGENT_LATEST_MESSAGE_ID_SQL, [agent_id], |row| {
+                    self.projection_text(row, 0)
+                })
+                .optional()?;
+            let latest_transcript_entry_id = connection
+                .query_row(AGENT_LATEST_TRANSCRIPT_ENTRY_ID_SQL, [agent_id], |row| {
+                    self.projection_text(row, 0)
+                })
+                .optional()?;
+            (latest_message_id, latest_transcript_entry_id)
+        } else {
+            (None, None)
+        };
         let latest_brief = {
             let _query = self.diagnostics.start(StorageStage::AgentLatestBrief);
             connection
@@ -1299,24 +1430,19 @@ impl ObserverSync {
                 .optional()?
         };
 
-        Ok(AgentProjectionSnapshotRows {
-            runtime_id,
-            event_log_epoch,
-            visibility_policy_generation,
-            row: Some(AgentProjectionSnapshotRow {
-                agent_id: agent_id.to_string(),
-                identity_json,
-                canonical_relations,
-                agent_state_json,
-                pending_input_count,
-                event_head_seq: to_seq(head)?,
-                oldest_retained_seq: to_seq(oldest)?,
-                current_work_item,
-                latest_message_id,
-                latest_transcript_entry_id,
-                latest_brief,
-            }),
-        })
+        Ok(Some(AgentProjectionSnapshotRow {
+            agent_id: agent_id.to_string(),
+            identity_json,
+            canonical_relations,
+            agent_state_json,
+            pending_input_count,
+            event_head_seq: to_seq(head)?,
+            oldest_retained_seq: to_seq(oldest)?,
+            current_work_item,
+            latest_message_id,
+            latest_transcript_entry_id,
+            latest_brief,
+        }))
     }
 
     /// Collects every roster anchor family from one connection. The caller
@@ -1589,6 +1715,16 @@ impl ObserverSync {
     /// Brief) and event windows are ordered. A row that cannot assemble would
     /// fail a whole snapshot response, so the capability degrades instead.
     fn verify_projection_snapshot_view(&self, connection: &Connection) -> Result<bool> {
+        let read_view = DeferredReadViewGuard::enter(connection)?;
+        let verified = self.verify_projection_snapshot_view_in_current_view(connection)?;
+        read_view.finish()?;
+        Ok(verified)
+    }
+
+    fn verify_projection_snapshot_view_in_current_view(
+        &self,
+        connection: &Connection,
+    ) -> Result<bool> {
         for table in [
             "agent_identities",
             "agent_lifecycle_attachment_records",
@@ -1607,8 +1743,8 @@ impl ObserverSync {
                 return Ok(false);
             }
         }
-        // Keep metadata and roster SQL-shape validation even without members.
-        // Only borrow IDs; do not copy the other roster anchors.
+        // Keep metadata, roster/conversation SQL-shape validation, and whole-table
+        // conversation evidence_id text storage-class checks even without members.
         self.read_metadata(connection, "runtime_id")?;
         self.read_metadata(connection, "event_log_epoch")?;
         self.read_metadata(connection, "visibility_policy_generation")?
@@ -1617,13 +1753,22 @@ impl ObserverSync {
         let mut members = connection.prepare(AGENT_ROSTER_IDENTITIES_SQL)?;
         drop(connection.prepare(AGENT_ROSTER_LATEST_BRIEFS_SQL)?);
         drop(connection.prepare(AGENT_ROSTER_STATES_SQL)?);
+        drop(connection.prepare(AGENT_LATEST_MESSAGE_ID_SQL)?);
+        drop(connection.prepare(AGENT_LATEST_TRANSCRIPT_ENTRY_ID_SQL)?);
+        verify_evidence_id_text_storage(connection, "messages", MESSAGES_NON_TEXT_EVIDENCE_ID_SQL)?;
+        verify_evidence_id_text_storage(
+            connection,
+            "transcript_entries",
+            TRANSCRIPT_ENTRIES_NON_TEXT_EVIDENCE_ID_SQL,
+        )?;
         let mut members = members.query([])?;
         while let Some(member) = members.next()? {
             let agent_id = member.get_ref(0)?.as_str()?;
-            let rows = self.collect_agent_projection_anchors(connection, agent_id)?;
-            let Some(row) = rows.row else {
-                // Membership cannot change between the two collects on one
-                // connection; treat absence as a failed verification.
+            let Some(row) =
+                self.collect_agent_projection_anchor_row(connection, agent_id, false)?
+            else {
+                // Membership cannot change between the two collects inside one
+                // deferred read view; treat absence as a failed verification.
                 anyhow::bail!(
                     "projection snapshot member {} disappeared inside one read view",
                     agent_id

@@ -12,6 +12,16 @@ fn foundation_verifier_persists_sql_error_branches_and_leaves_proof_row_alone() 
             vec![ROSTER_SNAPSHOT_VERIFIED, PROJECTION_SNAPSHOT_VERIFIED],
         ),
         (
+            "DROP TABLE messages;
+             CREATE TABLE messages (evidence_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL)",
+            vec![PROJECTION_SNAPSHOT_VERIFIED],
+        ),
+        (
+            "DROP TABLE transcript_entries;
+             CREATE TABLE transcript_entries (agent_id TEXT NOT NULL, created_at TEXT NOT NULL)",
+            vec![PROJECTION_SNAPSHOT_VERIFIED],
+        ),
+        (
             "ALTER TABLE conversation_source_revisions RENAME COLUMN source_kind TO saved_source_kind",
             vec![CONVERSATION_READ_VERIFIED],
         ),
