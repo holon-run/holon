@@ -896,6 +896,25 @@ impl RuntimeDb {
     #[track_caller]
     pub(crate) fn with_read<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let origin = read_block::ReadOrigin::from_location(std::panic::Location::caller());
+        self.with_read_origin(origin, f)
+    }
+
+    #[track_caller]
+    pub(crate) fn with_read_labeled<T>(
+        &self,
+        label: &'static str,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        let origin =
+            read_block::ReadOrigin::from_location(std::panic::Location::caller()).with_label(label);
+        self.with_read_origin(origin, f)
+    }
+
+    fn with_read_origin<T>(
+        &self,
+        origin: read_block::ReadOrigin,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
         let cache = std::sync::Arc::clone(&self.evidence_cache);
         blocking::at_blocking_boundary(|| {
             self.readers.with_read_at(origin, |connection| {
