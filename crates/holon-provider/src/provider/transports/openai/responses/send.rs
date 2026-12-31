@@ -2,6 +2,7 @@ use super::super::*;
 use super::compaction::error_status;
 use super::parse::{
     parse_native_web_search_response_with_transport_state,
+    parse_openai_image_generation_response_with_transport_state,
     parse_openai_response_with_transport_state, read_openai_streaming_response_with_context,
 };
 
@@ -336,6 +337,34 @@ pub(in super::super) async fn send_native_web_search_streaming_request(
         model_ref,
         dispatch_guard,
         parse_native_web_search_response_with_transport_state,
+    )
+    .await
+}
+
+pub(in super::super) async fn send_openai_image_generation_streaming_request(
+    client: &Client,
+    url: String,
+    body: &Value,
+    headers: Vec<(&str, String)>,
+    timeouts: HttpTimeouts,
+    trace: Option<&ProviderHttpTrace>,
+    agent_id: Option<&str>,
+    provider: &str,
+    model_ref: &str,
+    dispatch_guard: Option<&dyn ProviderDispatchGuard>,
+) -> Result<ParsedOpenAiResponse> {
+    send_openai_responses_streaming_request_and_parse(
+        client,
+        url,
+        &body,
+        headers,
+        timeouts,
+        trace,
+        agent_id,
+        provider,
+        model_ref,
+        dispatch_guard,
+        parse_openai_image_generation_response_with_transport_state,
     )
     .await
 }

@@ -52,6 +52,108 @@ async fn image_stream_byte_limit_covers_unterminated_events_and_comments() {
     assert_eq!(output["id"], "ok");
 }
 
+#[tokio::test]
+async fn image_generation_stream_accepts_image_only_terminal_output() {
+    let timeouts = HttpTimeouts {
+        connect: Duration::from_millis(100),
+        request: Duration::from_secs(2),
+        text_headers: Duration::from_millis(500),
+        body: Duration::from_secs(2),
+        idle: Duration::from_secs(2),
+        total: None,
+    };
+    let image = json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_image_only",
+            "status": "completed",
+            "output": [{
+                "type": "image_generation_call",
+                "id": "img_1",
+                "status": "completed",
+                "result": "aGVsbG8="
+            }]
+        }
+    });
+    let (url, server) = serve(image, true).await;
+    let output = images::send_openai_codex_image_generation_request(
+        &build_http_client().unwrap(),
+        url,
+        &json!({"model":"test","tools":[{"type":"image_generation"}]}),
+        vec![],
+        timeouts,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    server.abort();
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0].bytes, b"hello");
+}
+
+#[tokio::test]
+async fn image_generation_stream_recovers_completed_output_item_before_terminal_response() {
+    let timeouts = HttpTimeouts {
+        connect: Duration::from_millis(100),
+        request: Duration::from_secs(2),
+        text_headers: Duration::from_millis(500),
+        body: Duration::from_secs(2),
+        idle: Duration::from_secs(2),
+        total: None,
+    };
+    let item = json!({
+        "type": "response.output_item.done",
+        "item": {
+            "type": "image_generation_call",
+            "id": "img_1",
+            "status": "completed",
+            "result": "aGVsbG8="
+        }
+    });
+    let terminal = json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_image_item",
+            "status": "completed",
+            "output": []
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new().route(
+        "/",
+        post(move || {
+            let item = item.clone();
+            let terminal = terminal.clone();
+            async move {
+                (
+                    [("content-type", "text/event-stream")],
+                    format!(
+                        "event: response.output_item.done\ndata: {item}\n\n\
+                         event: response.completed\ndata: {terminal}\n\n"
+                    ),
+                )
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let output = images::send_openai_codex_image_generation_request(
+        &build_http_client().unwrap(),
+        format!("http://{address}/"),
+        &json!({"model":"test","tools":[{"type":"image_generation"}]}),
+        vec![],
+        timeouts,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    server.abort();
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0].bytes, b"hello");
+}
+
 async fn serve(body: Value, streaming: bool) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

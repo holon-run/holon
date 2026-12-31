@@ -356,7 +356,7 @@ pub async fn send_openai_codex_image_generation_request(
     agent_id: Option<&str>,
 ) -> Result<Vec<ProviderGeneratedImage>> {
     let model_ref = provider_model_ref("openai-codex", &body);
-    let terminal_response = responses::send_openai_responses_streaming_request_ref(
+    let terminal_response = responses::send_openai_image_generation_streaming_request(
         client,
         url,
         body,
