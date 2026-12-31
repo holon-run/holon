@@ -62,6 +62,9 @@ describe("model presentation", () => {
     expect(isBuiltinProviderId("martllm")).toBe(true);
     expect(providerPresentation("martllm").label).toBe("MartLLM");
     expect(providerPresentation("martllm").search).toContain("gateway");
+    expect(isBuiltinProviderId("aiapi-network")).toBe(true);
+    expect(providerPresentation("aiapi-network").label).toBe("AI API (aiapi.network)");
+    expect(providerPresentation("aiapi-network").search).toContain("gateway");
   });
 
   it("distinguishes configured or used services from all no-auth builtins", () => {

@@ -72,6 +72,7 @@ pub enum ModelDiscoveryRoute {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelDiscoveryDecoder {
+    AiApiNetwork,
     Arcee,
     HuggingFace,
     Kilo,
@@ -94,7 +95,8 @@ impl ModelDiscoveryDecoder {
     /// Every decoder the runtime knows how to decode, including `Ollama` whose
     /// response shape is handled by the dedicated Ollama refresh path rather
     /// than the generic payload decoder.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
+        Self::AiApiNetwork,
         Self::Arcee,
         Self::HuggingFace,
         Self::Kilo,
@@ -118,7 +120,8 @@ impl ModelDiscoveryDecoder {
     /// dedicated Ollama refresh path owns that shape, so allowing it in config
     /// would let an operator select a decoder that panics the runtime.
     /// `LlamaCpp` is also reserved for its built-in, explicitly selected endpoint.
-    pub const CONFIG_ALLOWED: [Self; 14] = [
+    pub const CONFIG_ALLOWED: [Self; 15] = [
+        Self::AiApiNetwork,
         Self::Arcee,
         Self::HuggingFace,
         Self::Kilo,
@@ -137,6 +140,7 @@ impl ModelDiscoveryDecoder {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::AiApiNetwork => "aiapi_network",
             Self::Arcee => "arcee",
             Self::HuggingFace => "hugging_face",
             Self::Kilo => "kilo",
@@ -422,6 +426,13 @@ const PROVIDER_DEFINITIONS: &[ProviderDefinition] = &[
         Generic, Default, None, None,
         discovery!(Optional, ModelDiscoveryRoute::OpenAiCompatible, Kilo),
         StaticAndDiscovery, KiloCode
+    ),
+    provider!(
+        "aiapi-network" => "aiapi-network" @ "default",
+        OpenAiChatCompletions, "https://api.aiapi.network/v1", ["AIAPI_NETWORK_API_KEY"],
+        Generic, Default, None, None,
+        discovery!(Required, ModelDiscoveryRoute::OpenAiV1, AiApiNetwork),
+        DiscoveryOnly
     ),
     provider!(
         "litellm" => "litellm" @ "default",

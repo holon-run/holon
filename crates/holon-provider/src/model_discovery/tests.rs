@@ -136,6 +136,15 @@ fn martllm_provider(base_url: String) -> ProviderRuntimeConfig {
     provider
 }
 
+fn aiapi_network_provider(base_url: String) -> ProviderRuntimeConfig {
+    let mut provider = custom_openai_provider(base_url);
+    provider.id = ProviderId::parse("aiapi-network").unwrap();
+    provider.route_provider = provider.id.clone();
+    provider.auth.source = crate::config::CredentialSource::Env;
+    provider.auth.env = Some("AIAPI_NETWORK_API_KEY".into());
+    provider
+}
+
 fn trustedrouter_provider(base_url: String) -> ProviderRuntimeConfig {
     let mut provider = custom_openai_provider(base_url);
     provider.id = ProviderId::parse("trustedrouter").unwrap();
@@ -2916,6 +2925,73 @@ async fn built_in_trustedrouter_discovers_publicly_without_sending_api_key() {
     assert!(!request
         .headers()
         .contains_key(reqwest::header::AUTHORIZATION));
+}
+
+#[test]
+fn maps_aiapi_network_text_models_and_skips_other_types() {
+    let payload: AiApiNetworkModelsResponse = serde_json::from_str(
+        r#"{"object":"list","data":[
+                {
+                    "id":"deepseek-v4.1-flash",
+                    "object":"model",
+                    "name":"DeepSeek V4.1 Flash",
+                    "type":"text",
+                    "context_length":1048576,
+                    "max_output_tokens":384000,
+                    "features":["tools","reasoning","vision"]
+                },
+                {"id":"plain-text","type":"text","context_length":0,"max_output_tokens":null},
+                {"id":"text-embedding-3-small","name":"Text Embedding 3 Small","type":"embeddings"},
+                {"id":"  ","type":"text"}
+            ]}"#,
+    )
+    .unwrap();
+
+    let models = payload.into_model_metadata(&ProviderId::parse("aiapi-network").unwrap());
+    assert_eq!(models.len(), 2);
+
+    let deepseek = &models[0];
+    assert_eq!(
+        deepseek.model_ref.as_string(),
+        "aiapi-network/deepseek-v4.1-flash"
+    );
+    assert_eq!(deepseek.display_name, "DeepSeek V4.1 Flash");
+    assert_eq!(deepseek.context_window_tokens, Some(1_048_576));
+    assert_eq!(deepseek.max_output_tokens_upper_limit, Some(384_000));
+    assert!(deepseek.capabilities.image_input);
+    assert!(deepseek.capabilities.supports_reasoning);
+    assert!(deepseek.reasoning_effort_options.is_empty());
+    assert_eq!(deepseek.source, ModelMetadataSource::RemoteDiscovered);
+
+    let plain = &models[1];
+    assert_eq!(plain.display_name, "plain-text");
+    assert!(plain.context_window_tokens.is_none());
+    assert!(plain.max_output_tokens_upper_limit.is_none());
+    assert!(!plain.capabilities.image_input);
+    assert!(!plain.capabilities.supports_reasoning);
+}
+
+#[tokio::test]
+async fn built_in_aiapi_network_sends_the_key_only_to_its_model_list() {
+    let mut provider = aiapi_network_provider("https://api.aiapi.network/v1".into());
+    provider.credential = Some("test-key".into());
+
+    let discovery = effective_discovery(&provider, None).expect("built-in discovery");
+    assert_eq!(discovery.auth, ModelDiscoveryAuth::Required);
+    assert_eq!(discovery.decoder, ModelDiscoveryDecoder::AiApiNetwork);
+
+    let url = provider_models_url(&provider, None).unwrap();
+    assert_eq!(url, "https://api.aiapi.network/v1/models");
+
+    let request = provider_models_request(&provider, &discovery, &url)
+        .await
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(
+        request.headers()[reqwest::header::AUTHORIZATION],
+        "Bearer test-key"
+    );
 }
 
 #[test]

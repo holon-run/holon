@@ -900,6 +900,7 @@ fn config_inspection_loads_provider_state_without_resolved_model() {
             "HOLON_MODEL_FALLBACKS",
             "OPENAI_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
+            "AIAPI_NETWORK_API_KEY",
             "ARCEE_API_KEY",
             "BYTEPLUS_API_KEY",
             "BYTEPLUS_CODING_API_KEY",

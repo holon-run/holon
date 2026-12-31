@@ -38,6 +38,7 @@ used in existing `provider/model` refs and config shortcuts.
 
 | Provider Account | Endpoint | Legacy Provider Ref | Transport | Base URL | Auth Env Variable(s) |
 |------------------|----------|---------------------|-----------|----------|----------------------|
+| `aiapi-network` | `default` | `aiapi-network` | OpenAI Chat Completions | `https://api.aiapi.network/v1` | `AIAPI_NETWORK_API_KEY` |
 | `anthropic` | `default` | `anthropic` | Anthropic Messages | `https://api.anthropic.com` | `ANTHROPIC_AUTH_TOKEN` |
 | `arcee` | `default` | `arcee` | OpenAI Chat Completions | `https://api.arcee.ai/v1` | `ARCEE_API_KEY` |
 | `bigmodel` | `default` | `bigmodel` | Anthropic Messages | `https://open.bigmodel.cn/api/anthropic` | `BIGMODEL_API_KEY` |

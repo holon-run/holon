@@ -2364,6 +2364,69 @@ fn built_in_martllm_provider_uses_openai_chat_and_public_discovery() {
 }
 
 #[test]
+fn built_in_aiapi_network_provider_uses_openai_chat_and_keyed_discovery() {
+    use holon_domain::model_values::{
+        provider_definition, ModelDiscoveryAuth, ModelDiscoveryDecoder, ModelDiscoveryRoute,
+        ProviderCatalogPolicy,
+    };
+
+    let definition = provider_definition("aiapi-network").expect("built-in aiapi-network");
+    assert_eq!(
+        definition.catalog_policy,
+        ProviderCatalogPolicy::DiscoveryOnly
+    );
+    let discovery = definition
+        .discovery
+        .expect("aiapi-network discovery definition");
+    assert_eq!(discovery.auth, ModelDiscoveryAuth::Required);
+    assert_eq!(discovery.route, ModelDiscoveryRoute::OpenAiV1);
+    assert_eq!(discovery.decoder, ModelDiscoveryDecoder::AiApiNetwork);
+
+    let empty_env = HashMap::new();
+    let providers = super::built_in_provider_registry_with_settings(&empty_env).unwrap();
+    let aiapi_network = providers
+        .get(&ProviderId::parse("aiapi-network").unwrap())
+        .expect("built-in aiapi-network provider");
+
+    assert_eq!(
+        aiapi_network.transport,
+        ProviderTransportKind::OpenAiChatCompletions
+    );
+    assert_eq!(aiapi_network.base_url, "https://api.aiapi.network/v1");
+    assert_eq!(aiapi_network.auth.source, CredentialSource::Env);
+    assert_eq!(aiapi_network.auth.kind, CredentialKind::ApiKey);
+    assert_eq!(
+        aiapi_network.auth.env.as_deref(),
+        Some("AIAPI_NETWORK_API_KEY")
+    );
+    assert!(aiapi_network.credential.is_none());
+    assert!(!provider_has_usable_auth(aiapi_network));
+
+    let with_key = HashMap::from([("AIAPI_NETWORK_API_KEY".to_string(), "test-key".to_string())]);
+    let providers_with_key = super::built_in_provider_registry_with_settings(&with_key).unwrap();
+    let configured = providers_with_key
+        .get(&ProviderId::parse("aiapi-network").unwrap())
+        .expect("built-in aiapi-network provider");
+    assert_eq!(configured.credential.as_deref(), Some("test-key"));
+    assert!(provider_has_usable_auth(configured));
+
+    let doc_entries = super::built_in_provider_doc_entries().unwrap();
+    let entry = doc_entries
+        .iter()
+        .find(|entry| entry.legacy_provider.as_str() == "aiapi-network")
+        .expect("aiapi-network should be projected into the provider catalog");
+    assert_eq!(entry.provider.as_str(), "aiapi-network");
+    assert_eq!(entry.endpoint.as_str(), "default");
+    assert_eq!(
+        entry.transport,
+        ProviderTransportKind::OpenAiChatCompletions
+    );
+    assert_eq!(entry.base_url, "https://api.aiapi.network/v1");
+    assert_eq!(entry.auth_env.as_deref(), Some("AIAPI_NETWORK_API_KEY"));
+    assert!(!entry.credential_optional);
+}
+
+#[test]
 fn materialized_magpie_preserves_optional_api_key_and_plan_alias_auth() {
     let settings_env = HashMap::new();
     let magpie_id = ProviderId::parse("magpie").unwrap();

@@ -601,6 +601,11 @@ fn decode_discovered_models(
         ModelDiscoveryDecoder::Magpie => serde_json::from_slice::<MagpieModelsResponse>(raw)
             .context("failed to parse Magpie model discovery response")?
             .into_model_metadata(&provider.id),
+        ModelDiscoveryDecoder::AiApiNetwork => {
+            serde_json::from_slice::<AiApiNetworkModelsResponse>(raw)
+                .context("failed to parse AI API model discovery response")?
+                .into_model_metadata(&provider.id)
+        }
         ModelDiscoveryDecoder::Martllm => serde_json::from_slice::<MartllmModelsResponse>(raw)
             .context("failed to parse MartLLM model discovery response")?
             .into_model_metadata(&provider.id),
@@ -2373,6 +2378,87 @@ impl MartllmModel {
             capabilities: ModelCapabilityFlags {
                 image_input,
                 supports_reasoning,
+                ..ModelCapabilityFlags::default()
+            },
+            reasoning_effort_options: Vec::new(),
+            source: ModelMetadataSource::RemoteDiscovered,
+            endpoint: None,
+        })
+    }
+}
+
+/// AI API's (aiapi.network) `/v1/models` list: `type` separates text models from
+/// image, video, audio and embedding ones, and `features` holds the abilities.
+#[derive(Debug, Deserialize)]
+struct AiApiNetworkModelsResponse {
+    #[serde(default)]
+    data: Vec<AiApiNetworkModel>,
+}
+
+impl AiApiNetworkModelsResponse {
+    fn into_model_metadata(self, provider: &ProviderId) -> Vec<BuiltInModelMetadata> {
+        let mut models = self
+            .data
+            .into_iter()
+            .filter_map(|model| model.into_model_metadata(provider))
+            .collect::<Vec<_>>();
+        models.sort_by(|left, right| {
+            left.display_name
+                .cmp(&right.display_name)
+                .then_with(|| left.model_ref.as_string().cmp(&right.model_ref.as_string()))
+        });
+        models
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AiApiNetworkModel {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    context_length: Option<usize>,
+    #[serde(default)]
+    max_output_tokens: Option<u32>,
+    #[serde(default)]
+    features: Option<Vec<String>>,
+}
+
+impl AiApiNetworkModel {
+    fn into_model_metadata(self, provider: &ProviderId) -> Option<BuiltInModelMetadata> {
+        let id = self.id.trim();
+        if id.is_empty() || self.kind.as_deref().is_some_and(|kind| kind != "text") {
+            return None;
+        }
+        let display_name = self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let has_feature = |name: &str| {
+            self.features
+                .as_ref()
+                .is_some_and(|features| features.iter().any(|feature| feature == name))
+        };
+        Some(BuiltInModelMetadata {
+            advertised_metadata: None,
+            model_ref: ModelRef::new(provider.clone(), id.to_string()),
+            display_name,
+            description: "Remote discovered AI API model metadata.".to_string(),
+            context_window_tokens: self.context_length.filter(|value| *value > 0),
+            effective_context_window_percent: 95,
+            auto_compact_token_limit: None,
+            default_max_output_tokens: None,
+            max_output_tokens_upper_limit: self.max_output_tokens.filter(|value| *value > 0),
+            default_verbosity: None,
+            tool_output_truncation_estimated_tokens: None,
+            capabilities: ModelCapabilityFlags {
+                image_input: has_feature("vision"),
+                supports_reasoning: has_feature("reasoning"),
                 ..ModelCapabilityFlags::default()
             },
             reasoning_effort_options: Vec::new(),
