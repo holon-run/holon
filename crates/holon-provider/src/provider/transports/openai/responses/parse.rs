@@ -641,12 +641,7 @@ pub fn parse_openai_response_with_transport_state(response: Value) -> Result<Par
     })
 }
 
-/// Parse one standalone native web search response. Transport shape is
-/// validated exactly like a conversation response, but answer text is not
-/// required: search-call-only output and citation-only messages are
-/// successful outcomes whose interpretation belongs to the search layer,
-/// not transport failures.
-pub fn parse_native_web_search_response_with_transport_state(
+fn parse_openai_standalone_response_with_transport_state(
     response: Value,
 ) -> Result<ParsedOpenAiResponse> {
     let response_id = response
@@ -695,6 +690,23 @@ pub fn parse_native_web_search_response_with_transport_state(
         output_items,
         transport_timeline: None,
     })
+}
+
+/// Parse one standalone native web search response. Transport shape is
+/// validated exactly like a conversation response, but answer text is not
+/// required: search-call-only output and citation-only messages are
+/// successful outcomes whose interpretation belongs to the search layer,
+/// not transport failures.
+pub fn parse_native_web_search_response_with_transport_state(
+    response: Value,
+) -> Result<ParsedOpenAiResponse> {
+    parse_openai_standalone_response_with_transport_state(response)
+}
+
+pub(super) fn parse_openai_image_generation_response_with_transport_state(
+    response: Value,
+) -> Result<ParsedOpenAiResponse> {
+    parse_openai_standalone_response_with_transport_state(response)
 }
 
 fn openai_url_citations(content_item: &Value) -> Vec<Citation> {
