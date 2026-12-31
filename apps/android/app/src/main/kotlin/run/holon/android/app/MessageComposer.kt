@@ -65,6 +65,7 @@ internal fun MessageComposer(
     var attachmentsOpen by remember { mutableStateOf(false) }
     var expanded by remember { mutableStateOf(false) }
     var confirmStop by remember { mutableStateOf(false) }
+    var dismissedCompletionIdentity by rememberSaveable { mutableStateOf<String?>(null) }
     var editor by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue(draft, TextRange(draft.length))) }
     LaunchedEffect(draft) {
         if (draft != editor.text) editor = TextFieldValue(draft, TextRange(editor.selection.end.coerceAtMost(draft.length)))
@@ -74,42 +75,48 @@ internal fun MessageComposer(
         if (editor.composition != null || !editor.selection.collapsed) null
         else agentCompletionAt(editor.text, editor.selection.end)
     }
-    val options = remember(completion, agents) {
-        completion?.let { match ->
+    val completionIdentity = completion?.let { "${editor.text}\u0000${editor.selection.end}" }
+    val activeCompletion = if (completionIdentity != null && completionIdentity == dismissedCompletionIdentity) null else completion
+    val options = remember(activeCompletion, agents) {
+        activeCompletion?.let { match ->
             agents.filter { agent ->
                 agent.id.lowercase().contains(match.query) ||
                     agent.displayName.lowercase().contains(match.query)
             }
         }.orEmpty()
     }
+    val visibleOptions = options.take(maxAgentCompletionOptions)
     var activeCompletionIndex by remember { mutableIntStateOf(0) }
-    LaunchedEffect(completion?.start, completion?.end, completion?.query, options.joinToString { it.id }) {
+    LaunchedEffect(activeCompletion?.start, activeCompletion?.end, activeCompletion?.query, visibleOptions.joinToString { it.id }) {
         activeCompletionIndex = 0
     }
-    val activeOption = options.getOrNull(activeCompletionIndex.coerceIn(0, (options.size - 1).coerceAtLeast(0)))
+    val activeOption = visibleOptions.getOrNull(activeCompletionIndex.coerceIn(0, (visibleOptions.size - 1).coerceAtLeast(0)))
     fun acceptAgent(agentId: String) {
-        val match = completion ?: return
+        val match = activeCompletion ?: return
         if (!editor.selection.collapsed || editor.selection.end != match.end) return
         val replacement = "@agent:$agentId"
         val text = editor.text.replaceRange(match.start, match.end, replacement)
         edit(TextFieldValue(text, TextRange(match.start + replacement.length)))
     }
     val completionKeys = Modifier.onPreviewKeyEvent { event ->
-        if (event.type != KeyEventType.KeyDown || options.isEmpty() ||
+        if (event.type != KeyEventType.KeyDown || visibleOptions.isEmpty() ||
             event.isShiftPressed || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed
         ) {
             false
         } else {
             when (event.key) {
                 Key.DirectionDown -> {
-                    activeCompletionIndex = (activeCompletionIndex + 1) % options.size
+                    activeCompletionIndex = agentCompletionIndexAfterMove(activeCompletionIndex, 1, visibleOptions.size)
                     true
                 }
                 Key.DirectionUp -> {
-                    activeCompletionIndex = (activeCompletionIndex - 1 + options.size) % options.size
+                    activeCompletionIndex = agentCompletionIndexAfterMove(activeCompletionIndex, -1, visibleOptions.size)
                     true
                 }
-                Key.Escape -> true
+                Key.Escape -> {
+                    dismissedCompletionIdentity = completionIdentity
+                    true
+                }
                 Key.Enter, Key.Tab -> {
                     activeOption?.let { acceptAgent(it.id) }
                     true
@@ -143,7 +150,7 @@ internal fun MessageComposer(
                 } else Spacer(Modifier.weight(1f))
                 if (draft.length > 160 || '\n' in draft) IconButton(onClick = { expanded = true }, modifier = Modifier.size(48.dp)) { Icon(Icons.Default.OpenInFull, ui("展开编辑"), Modifier.size(18.dp)) }
             }
-            if (options.isNotEmpty()) {
+            if (visibleOptions.isNotEmpty()) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -152,7 +159,7 @@ internal fun MessageComposer(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(Modifier.padding(vertical = 4.dp)) {
-                        options.take(8).forEachIndexed { index, agent ->
+                        visibleOptions.forEachIndexed { index, agent ->
                             val selected = index == activeCompletionIndex
                             Row(
                                 Modifier

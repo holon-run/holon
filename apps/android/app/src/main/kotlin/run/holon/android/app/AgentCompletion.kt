@@ -8,6 +8,13 @@ internal data class AgentCompletion(
     val query: String,
 )
 
+internal const val maxAgentCompletionOptions = 8
+
+internal fun agentCompletionIndexAfterMove(index: Int, direction: Int, size: Int): Int {
+    if (size <= 0) return 0
+    return Math.floorMod(index + direction, size)
+}
+
 /**
  * Finds the agent completion range immediately before the caret.
  *
@@ -23,7 +30,7 @@ internal fun agentCompletionAt(value: String, end: Int): AgentCompletion? {
 
     val query = before.substring(at + 1)
     if (!query.all(::isAgentQueryCharacter)) return null
-    if (fencedMarkdownBlock(before) || inlineCodeSpan(before)) return null
+    if (fencedMarkdownBlock(before) || inlineCodeSpan(value, at)) return null
 
     return AgentCompletion(
         start = at,
@@ -52,7 +59,31 @@ private fun fencedMarkdownBlock(value: String): Boolean =
         trimmed.startsWith("```") || trimmed.startsWith("~~~")
     } % 2 == 1
 
-private fun inlineCodeSpan(value: String): Boolean {
-    val line = value.substringAfterLast('\n')
-    return Regex("`+").findAll(line).sumOf { it.value.length } % 2 == 1
+private fun inlineCodeSpan(value: String, target: Int): Boolean {
+    val lineStart = value.lastIndexOf('\n', (target - 1).coerceAtLeast(0)) + 1
+    val lineEnd = value.indexOf('\n', target).let { if (it < 0) value.length else it }
+    var cursor = lineStart
+    while (cursor < lineEnd) {
+        if (value[cursor] != '`') {
+            cursor += 1
+            continue
+        }
+
+        val openingStart = cursor
+        while (cursor < lineEnd && value[cursor] == '`') cursor += 1
+        val delimiterLength = cursor - openingStart
+        var search = cursor
+        while (search < lineEnd) {
+            if (value[search] != '`') {
+                search += 1
+                continue
+            }
+            val closingStart = search
+            while (search < lineEnd && value[search] == '`') search += 1
+            if (search - closingStart == delimiterLength) {
+                return target > cursor && target < closingStart
+            }
+        }
+    }
+    return false
 }

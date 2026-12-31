@@ -35,4 +35,18 @@ class AgentCompletionTest {
         val value = "前文 `@界面` 后 @web"
         assertEquals("web", agentCompletionAt(value, value.length)?.query)
     }
+
+    @Test
+    fun `matches multi-backtick delimiters and rejects completion inside closed span`() {
+        val value = "`` @web ``"
+        assertNull(agentCompletionAt(value, value.indexOf("@web") + 4))
+        assertNull(agentCompletionAt("```` `` @web `` ````", 13))
+    }
+
+    @Test
+    fun `navigation wraps within the rendered candidate range`() {
+        assertEquals(7, agentCompletionIndexAfterMove(0, -1, maxAgentCompletionOptions))
+        assertEquals(0, agentCompletionIndexAfterMove(7, 1, maxAgentCompletionOptions))
+        assertEquals(0, agentCompletionIndexAfterMove(0, -1, 0))
+    }
 }
