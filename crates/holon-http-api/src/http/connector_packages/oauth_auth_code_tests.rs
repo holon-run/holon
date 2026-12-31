@@ -107,6 +107,11 @@ struct ExpectedAuthCode {
     scope: Option<String>,
 }
 
+struct TokenExchangeGate {
+    entered_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release_rx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
 struct MockAuthCodeOAuthServer {
     base: String,
     access_token: String,
@@ -120,6 +125,7 @@ struct MockAuthCodeOAuthServer {
     exchanges: AtomicUsize,
     last_registration: Mutex<Option<Value>>,
     expected: Mutex<Option<ExpectedAuthCode>>,
+    token_gate: Mutex<Option<Arc<TokenExchangeGate>>>,
 }
 
 impl MockAuthCodeOAuthServer {
@@ -150,6 +156,7 @@ async fn start_mock_auth_code_server() -> (Arc<MockAuthCodeOAuthServer>, tokio::
         exchanges: AtomicUsize::new(0),
         last_registration: Mutex::new(None),
         expected: Mutex::new(None),
+        token_gate: Mutex::new(None),
     });
 
     let app = Router::new()
@@ -273,6 +280,15 @@ async fn start_mock_auth_code_server() -> (Arc<MockAuthCodeOAuthServer>, tokio::
                 |State(mock): State<Arc<MockAuthCodeOAuthServer>>,
                  Form(form): Form<Vec<(String, String)>>| async move {
                     mock.exchanges.fetch_add(1, Ordering::SeqCst);
+                    let gate = mock.token_gate.lock().unwrap().clone();
+                    if let Some(gate) = gate {
+                        if let Some(entered_tx) = gate.entered_tx.lock().unwrap().take() {
+                            let _ = entered_tx.send(());
+                        }
+                        if let Some(release_rx) = gate.release_rx.lock().await.take() {
+                            let _ = release_rx.await;
+                        }
+                    }
                     if mock.fail_token_exchange.load(Ordering::SeqCst) {
                         return (
                             StatusCode::BAD_REQUEST,
@@ -1211,4 +1227,147 @@ async fn oauth_auth_code_full_lifecycle_negative_cases_single_use_and_redaction(
         json!(true),
         "sync connector row: {sync_resp}"
     );
+}
+
+#[tokio::test]
+async fn oauth_auth_code_complete_serializes_with_concurrent_logout_during_token_exchange() {
+    use holon_runtime::mcp::oauth::session::{logout_oauth_profile, OAUTH_CREDENTIAL_LOCK_TIMEOUT};
+
+    let _lock = lock_origin().await;
+    let (mock, _server) = start_mock_auth_code_server().await;
+    let home = tempdir().unwrap();
+    let app = router(test_state_with_callback(
+        home.path(),
+        REMOTE_CALLBACK_BASE_URL,
+        None,
+    ));
+    let (install_status, install_body) = install_remote_mcp_oauth_package(
+        &app,
+        "membase-mcp",
+        "0.1.1",
+        "membase-mcp/0.1.1/connector.yaml",
+        "membase-mcp/0.1.1/README.md",
+        &mock.resource(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        install_status,
+        StatusCode::OK,
+        "install failed: {install_body}"
+    );
+
+    let (status, started) = request_json(
+        &app,
+        "POST",
+        "/api/control/connector-packages/official/membase-mcp/0.1.1/oauth/authorization-code/start",
+        Some(json!({ "profile": "membase-logout-race" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "start failed: {started}");
+    let session_id = started["session_id"].as_str().unwrap().to_owned();
+    let session_path = home
+        .path()
+        .join("oauth_sessions")
+        .join(format!("{session_id}.json"));
+    let callback = prepare_callback(
+        started["authorization_url"].as_str().unwrap(),
+        &mock,
+        "logout-race-code-123",
+    );
+
+    // Pause the mock token endpoint once it receives the exchange request.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *mock.token_gate.lock().unwrap() = Some(Arc::new(TokenExchangeGate {
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: tokio::sync::Mutex::new(Some(release_rx)),
+    }));
+
+    let complete_app = app.clone();
+    let complete_session_id = session_id.clone();
+    let complete_callback = callback.to_string();
+    let complete_task = tokio::spawn(async move {
+        request_json(
+            &complete_app,
+            "POST",
+            "/api/control/connector-packages/official/membase-mcp/0.1.1/oauth/authorization-code/complete",
+            Some(json!({
+                "session_id": complete_session_id,
+                "profile": "membase-logout-race",
+                "authorization_response": complete_callback,
+            })),
+        )
+        .await
+    });
+
+    // Wait until the mock token endpoint has received the exchange request.
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("token exchange did not start in time")
+        .expect("token gate closed unexpectedly");
+    assert!(
+        !session_path.exists(),
+        "session file must already be consumed before token exchange"
+    );
+
+    // Start a concurrent logout for the same profile while token exchange is paused.
+    let cred_path = credential_store_path(home.path());
+    let mut logout_task = tokio::spawn(async move {
+        logout_oauth_profile(
+            &cred_path,
+            "membase-logout-race",
+            OAUTH_CREDENTIAL_LOCK_TIMEOUT,
+        )
+        .await
+    });
+
+    // Logout must wait on the shared credential store lock rather than
+    // completing early before complete finishes writing credentials.
+    let early_logout =
+        tokio::time::timeout(std::time::Duration::from_millis(150), &mut logout_task).await;
+    assert!(
+        early_logout.is_err(),
+        "logout completed before in-flight OAuth completion released the credential lock"
+    );
+
+    // Release the token exchange response and await both operations.
+    release_tx.send(()).expect("release token exchange");
+    let (complete_status, complete_body) = complete_task.await.expect("complete task panicked");
+    assert_eq!(
+        complete_status,
+        StatusCode::OK,
+        "complete failed: {complete_body}"
+    );
+    logout_task
+        .await
+        .expect("logout task panicked")
+        .expect("logout failed");
+
+    // After both operations finish, the profile must NOT exist and the session must not be replayable.
+    let store = load_credential_store_at(&credential_store_path(home.path())).unwrap();
+    assert!(
+        !store.profiles.contains_key("membase-logout-race"),
+        "profile resurrected after concurrent logout succeeded"
+    );
+    assert!(!session_path.exists());
+
+    let (replay_status, replay_body) = request_json(
+        &app,
+        "POST",
+        "/api/control/connector-packages/official/membase-mcp/0.1.1/oauth/authorization-code/complete",
+        Some(json!({
+            "session_id": session_id,
+            "profile": "membase-logout-race",
+            "authorization_response": callback.as_str(),
+        })),
+    )
+    .await;
+    assert_eq!(
+        replay_status,
+        StatusCode::NOT_FOUND,
+        "replayed session must be rejected: {replay_body}"
+    );
+    assert_eq!(replay_body["code"], json!("oauth_session_not_found"));
+    assert_eq!(mock.exchanges.load(Ordering::SeqCst), 1);
 }

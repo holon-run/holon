@@ -37,15 +37,13 @@ use holon_runtime::mcp::oauth::{
     session::{
         build_authorization_code_session, complete_authorization_code_session,
         resolve_remote_oauth_redirect_uri, resolve_scopes, OAuthAuthCodeError, OAuthSessions,
+        OAUTH_CREDENTIAL_LOCK_TIMEOUT,
     },
     OAuthDiscoveryOptions, OAuthFlow,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::time::Duration;
-
-const CREDENTIAL_STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PackageOAuthAuthCodeCapabilitiesResponse {
@@ -415,7 +413,7 @@ pub(crate) async fn oauth_auth_code_start(
     let save_profile = profile.clone();
     tokio::task::spawn_blocking(move || -> Result<(), OAuthAuthCodeError> {
         let _lock =
-            CredentialStoreLock::acquire_blocking(&save_path, CREDENTIAL_STORE_LOCK_TIMEOUT)
+            CredentialStoreLock::acquire_blocking(&save_path, OAUTH_CREDENTIAL_LOCK_TIMEOUT)
                 .map_err(|_| {
                     OAuthAuthCodeError::CredentialStoreFailed(
                         "could not lock Holon credential store".into(),
@@ -477,7 +475,7 @@ pub(crate) async fn oauth_auth_code_complete(
         &request.session_id,
         Some(&expected_resource),
         false,
-        CREDENTIAL_STORE_LOCK_TIMEOUT,
+        OAUTH_CREDENTIAL_LOCK_TIMEOUT,
         &http,
         move |session| session.authorization_code(&authorization_response, true),
     )

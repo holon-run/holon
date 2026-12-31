@@ -15,9 +15,10 @@ use holon::{
     },
 };
 use holon_runtime::mcp::oauth::session::{
-    build_authorization_code_session, complete_authorization_code_session, resolve_scopes,
-    OAuthAuthCodeError, OAuthSession as Session, OAuthSessions as Sessions,
-    OAUTH_CALLBACK_PATH as CALLBACK_PATH, OAUTH_SESSION_TTL_SECONDS as TTL_SECONDS,
+    build_authorization_code_session, complete_authorization_code_session, logout_oauth_profile,
+    resolve_scopes, OAuthAuthCodeError, OAuthSession as Session, OAuthSessions as Sessions,
+    OAUTH_CALLBACK_PATH as CALLBACK_PATH, OAUTH_CREDENTIAL_LOCK_TIMEOUT as LOCK_TIMEOUT,
+    OAUTH_SESSION_TTL_SECONDS as TTL_SECONDS,
 };
 use protocol::{Identity, Provider, Token, TokenResult};
 use reqwest::{Client, Url};
@@ -30,7 +31,6 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::mpsc, time::Instant};
 
-const LOCK_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_INPUT: usize = 16 * 1024;
 
 pub(super) async fn handle(path: &Path, caller: Option<&str>, command: Command) -> Result<()> {
@@ -550,19 +550,6 @@ async fn refresh(path: &Path, profile: &str) -> Result<Value> {
 }
 
 async fn logout(path: &Path, profile: &str) -> Result<Value> {
-    let _lock = lock(path).await?;
-    let mut store = load_credential_store_at(path)
-        .map_err(|_| anyhow!("could not read Holon credential store"))?;
-    if store
-        .unbound_profile(profile)?
-        .is_some_and(|entry| entry.kind != CredentialKind::OAuth)
-    {
-        bail!("cannot log out a non-OAuth profile");
-    }
-    Sessions::new(path)?.purge(Some(profile))?;
-    if store.profiles.remove(profile).is_some() {
-        save_credential_store_at(path, &store)
-            .map_err(|_| anyhow!("could not save Holon credential store"))?;
-    }
+    logout_oauth_profile(path, profile, LOCK_TIMEOUT).await?;
     Ok(json!({"profile": profile, "kind": "oauth", "configured": false}))
 }

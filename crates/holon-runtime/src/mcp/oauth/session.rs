@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 pub const OAUTH_SESSION_TTL_SECONDS: i64 = 15 * 60;
 pub const OAUTH_CALLBACK_PATH: &str = "/oauth/callback";
+pub const OAUTH_CREDENTIAL_LOCK_TIMEOUT: Duration = Duration::from_secs(20);
 
 const MAX_SESSIONS: usize = 64;
 const MAX_SESSION_BYTES: u64 = 64 * 1024;
@@ -518,8 +519,9 @@ impl OAuthSession {
 }
 
 /// Complete an OAuth Authorization Code + PKCE session using the shared
-/// credential store lock, single-use session consumption before token exchange,
-/// PKCE code verifier, and credential store persistence.
+/// credential store lock held across validation, single-use session
+/// consumption, token exchange, and credential persistence so a concurrent
+/// logout or completion cannot interleave and leave a resurrected profile.
 #[allow(clippy::too_many_arguments)]
 pub async fn complete_authorization_code_session(
     credential_path: &Path,
@@ -532,18 +534,24 @@ pub async fn complete_authorization_code_session(
     select_code: impl FnOnce(&OAuthSession) -> Result<String, OAuthAuthCodeError> + Send + 'static,
 ) -> Result<CompletedOAuthProfile, OAuthAuthCodeError> {
     let lock_path = credential_path.to_owned();
+    let _lock = tokio::task::spawn_blocking(move || {
+        CredentialStoreLock::acquire_blocking(&lock_path, lock_timeout)
+    })
+    .await
+    .map_err(|_| {
+        OAuthAuthCodeError::CredentialStoreFailed("OAuth credential lock task failed".into())
+    })?
+    .map_err(|_| {
+        OAuthAuthCodeError::CredentialStoreFailed("could not lock Holon credential store".into())
+    })?;
+
+    let load_path = credential_path.to_owned();
     let profile_owned = profile.to_owned();
     let session_id_owned = session_id.to_owned();
     let expected_resource_str = expected_resource.map(|url| url.as_str().to_owned());
 
     let (session, code, endpoint) = tokio::task::spawn_blocking(move || {
-        let _lock =
-            CredentialStoreLock::acquire_blocking(&lock_path, lock_timeout).map_err(|_| {
-                OAuthAuthCodeError::CredentialStoreFailed(
-                    "could not lock Holon credential store".into(),
-                )
-            })?;
-        let sessions = OAuthSessions::new(&lock_path)?;
+        let sessions = OAuthSessions::new(&load_path)?;
         let session = sessions.load(&session_id_owned)?;
         if session.profile != profile_owned {
             return Err(OAuthAuthCodeError::ProfileMismatch);
@@ -558,7 +566,7 @@ pub async fn complete_authorization_code_session(
             return Err(OAuthAuthCodeError::SessionExpired);
         }
         if !allow_overwrite {
-            let store = load_credential_store_at(&lock_path).map_err(|_| {
+            let store = load_credential_store_at(&load_path).map_err(|_| {
                 OAuthAuthCodeError::CredentialStoreFailed(
                     "could not read Holon credential store".into(),
                 )
@@ -570,15 +578,16 @@ pub async fn complete_authorization_code_session(
         let code = select_code(&session)?;
         let endpoint = validate_url(&session.token_endpoint, "token endpoint")
             .map_err(|error| OAuthAuthCodeError::InvalidSession(error.to_string()))?;
-        // A validated callback consumes the session atomically under the
-        // credential store lock before token exchange, even when the exchange
-        // fails, so a concurrent CLI or HTTP process can never replay it.
+        // A validated callback consumes the session before exchange, even when
+        // the exchange fails, while the credential store lock remains held
+        // through persistence so neither concurrent completion nor logout can
+        // race with this write.
         sessions.consume(&session_id_owned)?;
         Ok((session, code, endpoint))
     })
     .await
     .map_err(|_| {
-        OAuthAuthCodeError::CredentialStoreFailed("OAuth credential lock task failed".into())
+        OAuthAuthCodeError::CredentialStoreFailed("OAuth session load task failed".into())
     })??;
 
     let token = match token_request(
@@ -620,13 +629,7 @@ pub async fn complete_authorization_code_session(
     let save_path = credential_path.to_owned();
     let save_profile = profile.to_owned();
     tokio::task::spawn_blocking(move || {
-        save_oauth_profile(
-            &save_path,
-            &save_profile,
-            state,
-            allow_overwrite,
-            lock_timeout,
-        )
+        save_oauth_profile_locked(&save_path, &save_profile, state, allow_overwrite)
     })
     .await
     .map_err(|_| {
@@ -640,19 +643,55 @@ pub async fn complete_authorization_code_session(
     })
 }
 
-fn save_oauth_profile(
+/// Remove an OAuth credential profile and purge any pending sessions for it
+/// under the shared credential store lock.
+pub async fn logout_oauth_profile(
     credential_path: &Path,
     profile: &str,
-    state: OAuthCredentialState,
-    allow_overwrite: bool,
     lock_timeout: Duration,
 ) -> Result<(), OAuthAuthCodeError> {
-    let _lock =
-        CredentialStoreLock::acquire_blocking(credential_path, lock_timeout).map_err(|_| {
+    let path = credential_path.to_owned();
+    let profile = profile.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _lock = CredentialStoreLock::acquire_blocking(&path, lock_timeout).map_err(|_| {
             OAuthAuthCodeError::CredentialStoreFailed(
                 "could not lock Holon credential store".into(),
             )
         })?;
+        let mut store = load_credential_store_at(&path).map_err(|_| {
+            OAuthAuthCodeError::CredentialStoreFailed(
+                "could not read Holon credential store".into(),
+            )
+        })?;
+        if store
+            .unbound_profile(&profile)
+            .map_err(|error| OAuthAuthCodeError::CredentialStoreFailed(error.to_string()))?
+            .is_some_and(|entry| entry.kind != CredentialKind::OAuth)
+        {
+            return Err(OAuthAuthCodeError::CredentialStoreFailed(
+                "cannot log out a non-OAuth profile".into(),
+            ));
+        }
+        OAuthSessions::new(&path)?.purge(Some(&profile))?;
+        if store.profiles.remove(&profile).is_some() {
+            save_credential_store_at(&path, &store).map_err(|_| {
+                OAuthAuthCodeError::CredentialStoreFailed(
+                    "could not save Holon credential store".into(),
+                )
+            })?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| OAuthAuthCodeError::CredentialStoreFailed("OAuth logout task failed".into()))?
+}
+
+fn save_oauth_profile_locked(
+    credential_path: &Path,
+    profile: &str,
+    state: OAuthCredentialState,
+    allow_overwrite: bool,
+) -> Result<(), OAuthAuthCodeError> {
     let mut store = load_credential_store_at(credential_path).map_err(|_| {
         OAuthAuthCodeError::CredentialStoreFailed("could not read Holon credential store".into())
     })?;
