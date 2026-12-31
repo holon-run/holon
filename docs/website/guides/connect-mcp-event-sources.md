@@ -48,8 +48,8 @@ JSON-RPC connectors provide tools only—see
 
 The official catalog at `https://holon.run/connectors/` publishes six MCP
 stdio packages (GitHub, Telegram, and Feishu at version `0.3.0`, Email at
-`0.2.0`, and WeCom and Gitea at `0.1.0`) alongside OpenAPI packages (such as
-`billing`):
+`0.2.0`, and WeCom and Gitea at `0.1.0`), the hosted Remote MCP package
+`membase-mcp` at version `0.1.1`, and OpenAPI packages (such as `billing`):
 
 - `agentinbox-github-mcp` (GitHub MCP)
 - `agentinbox-email-mcp` (Email MCP)
@@ -57,10 +57,11 @@ stdio packages (GitHub, Telegram, and Feishu at version `0.3.0`, Email at
 - `agentinbox-feishu-mcp` (Feishu / Lark MCP)
 - `agentinbox-wecom-mcp` (WeCom AI Bot MCP)
 - `agentinbox-gitea-mcp` (Gitea MCP)
+- `membase-mcp` (Membase hosted MCP, streamable HTTP with OAuth)
 
 The same catalog powers the CLI (`holon config connector catalog`), Web GUI
 (**Official catalog**), and HTTP API (`GET /api/control/connector-packages/catalog`).
-Each MCP package declares a literal `command` and `args` (for example
+Each MCP stdio package declares a literal `command` and `args` (for example
 `npx -y @holon-run/agentinbox-plugin-github@0.3.0`), typed `config` fields
 mapped to child-process `env` names, declared `credentials` slots mapped to
 `env` names, and required `permissions`.
@@ -151,8 +152,9 @@ For all package commands and confirmation flags, see
     `tools/call`).
 - If the server requires authentication, configure a credential profile in
   `$HOLON_HOME/credentials.json` before registering the instance. The Web GUI
-  can also create an OAuth profile during `oauth` package configuration when
-  Device Code is supported:
+  can also create an OAuth profile during `oauth` package configuration with
+  Device Code or Authorization Code + PKCE; see Remote MCP OAuth in the Web
+  GUI below:
   - **Bearer token (simplest path):** read the token from stdin and press
     `Ctrl+D`:
 
@@ -648,6 +650,14 @@ It reads one JSON object from stdin and is mutually exclusive with `--arg` and
 printf '{"repo":"example/project","include_history":true}\n' | \
   holon connector call team-events lookup_item --agent main --args-stdin
 ```
+
+By default `holon connector call` waits for the connector's
+`request_timeout_ms`; pass `--timeout <DURATION>` (for example `500ms`, `30s`,
+or `2m`) to cap the client wait for one call. Failures before the request is
+sent report `control_request_not_sent`. If a client timeout, EOF, or
+connection error occurs after the request is sent, the in-flight request is
+cancelled on disconnect and the command reports
+`connector_call_result_unknown`; check upstream state before retrying.
 
 When a tool returns MCP `image` content blocks, Holon decodes each image to
 `$AGENT_HOME/tmp/mcp-<uuid>.<ext>` (`png`, `jpg`, `webp`, or `gif`, falling

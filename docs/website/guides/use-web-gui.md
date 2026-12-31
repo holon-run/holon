@@ -463,16 +463,31 @@ Connector Catalog — showing the installed-package count), and **Advanced**
     parameters declared by MCP packages (showing each target `env` name), and
     select or create a credential profile stored in Holon `credentials.json`.
     For non-OAuth HTTP packages the GUI configures `none` and `bearer` auth.
-    For `oauth` packages it keeps the existing host OAuth profile selector and,
-    when the authorization server advertises `device_authorization_endpoint`,
-    adds **Sign in with Device Code**. Open the verification URL and enter the
-    user code to authorize a new OAuth profile; **Advanced OAuth options**
-    accept optional scopes and a registration-only redirect URI for providers
-    whose dynamic client registration requires one. On success the dialog
-    creates the profile, stores it in `credentials.json`, and selects it;
-    register the instance to finish. Cancelling, denying, or letting the code
-    expire before the host begins saving credentials creates no profile, so you
-    can retry immediately. For MCP stdio packages the GUI saves a single
+    For `oauth` packages it keeps the existing host OAuth profile selector and
+    can create a new profile from the dialog:
+    - **Device Code** is offered when the authorization server advertises
+      `device_authorization_endpoint` (or a verified official package declares
+      a matching `auth.deviceCode` fallback). Open the verification URL and
+      enter the user code to authorize.
+    - **Authorization Code + PKCE** is offered when Device Code is unavailable
+      and the authorization server supports Authorization Code + PKCE (`S256`)
+      with public dynamic client registration. The dialog shows the fixed
+      redirect URI derived from the host's non-loopback HTTPS
+      `HOLON_CALLBACK_BASE_URL` plus `/oauth/callback`. Open the authorization
+      URL, approve access, then paste the full callback URL (or the raw
+      authorization code) to complete the single-use 15-minute PKCE session.
+      When the callback base URL is loopback-only or not HTTPS, the dialog
+      explains why this sign-in is unavailable and points to an HTTPS
+      `HOLON_CALLBACK_BASE_URL` or `holon config credentials oauth login` on
+      the Holon host.
+
+    **Advanced OAuth options** accept optional scopes (and, for Device Code, a
+    registration-only redirect URI for providers whose dynamic client
+    registration requires one). On success the dialog creates the profile,
+    stores it in `credentials.json`, and selects it; register the instance to
+    finish. Cancelling, denying, or letting the code or PKCE session expire
+    before the host begins saving credentials creates no profile, so you can
+    retry immediately. For MCP stdio packages the GUI saves a single
     credential slot as a `bearer_token` profile, or a profile with named fields
     for multiple slots, and leaves the profile unset for anonymous packages.
     Registering saves the instance only; no agent has access until you add a

@@ -941,7 +941,7 @@ Holon separates the **listen address** from the **advertised address**:
 |-----|------|---------|-------------|
 | `http_addr` | string | `127.0.0.1:7878` | TCP listen address for the HTTP/control API |
 | `advertise_url` | string | unset | Publicly reachable URL advertised to clients (e.g., `https://holon.example.com`) |
-| `callback_base_url` | string | derived | Local loopback URL for same-host webhook callbacks |
+| `callback_base_url` | string | derived | Base URL for same-host webhook callbacks and Web GUI OAuth callbacks |
 
 `advertise_url` is the URL remote clients (CLI, Web GUI) use to reach the
 daemon. Set it when the daemon is behind a reverse proxy, tunnel, or on a
@@ -952,6 +952,15 @@ different network interface than the default localhost address.
 `HOLON_CALLBACK_BASE_URL` environment variable. This keeps same-host
 webhook callbacks working even when `advertise_url` is set to a remote
 address.
+
+Web GUI OAuth Authorization Code + PKCE login also uses
+`<callback_base_url>/oauth/callback` as a fixed redirect URI. Because that
+redirect must be reachable and identifiable from a browser, set
+`HOLON_CALLBACK_BASE_URL` to a deployer-configured non-loopback HTTPS URL and
+pre-register `<HOLON_CALLBACK_BASE_URL>/oauth/callback` with the OAuth
+provider. When `callback_base_url` is loopback-only or not HTTPS, the Web GUI
+reports the reason and directs you to configure an HTTPS callback base URL or
+run `holon config credentials oauth login` on the Holon host.
 
 ## Inbox Payload Limit
 
