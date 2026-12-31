@@ -2971,6 +2971,20 @@ fn maps_aiapi_network_text_models_and_skips_other_types() {
     assert!(!plain.capabilities.supports_reasoning);
 }
 
+#[test]
+fn keeps_aiapi_network_models_without_a_type_as_text() {
+    let payload: AiApiNetworkModelsResponse =
+        serde_json::from_str(r#"{"data":[{"id":"no-type"},{"id":"null-type","type":null}]}"#)
+            .unwrap();
+
+    let models = payload.into_model_metadata(&ProviderId::parse("aiapi-network").unwrap());
+    let refs = models
+        .iter()
+        .map(|model| model.model_ref.as_string())
+        .collect::<Vec<_>>();
+    assert_eq!(refs, ["aiapi-network/no-type", "aiapi-network/null-type"]);
+}
+
 #[tokio::test]
 async fn built_in_aiapi_network_sends_the_key_only_to_its_model_list() {
     let mut provider = aiapi_network_provider("https://api.aiapi.network/v1".into());
