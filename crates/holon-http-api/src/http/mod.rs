@@ -883,6 +883,18 @@ pub fn router(state: AppState) -> Router {
             get(connector_packages::export),
         )
         .route(
+            "/control/connector-packages/{source}/{id}/{version}/oauth/authorization-code",
+            get(connector_packages::oauth_auth_code_capabilities),
+        )
+        .route(
+            "/control/connector-packages/{source}/{id}/{version}/oauth/authorization-code/start",
+            post(connector_packages::oauth_auth_code_start),
+        )
+        .route(
+            "/control/connector-packages/{source}/{id}/{version}/oauth/authorization-code/complete",
+            post(connector_packages::oauth_auth_code_complete),
+        )
+        .route(
             "/control/connector-packages/{source}/{id}/{version}/oauth/device",
             get(connector_packages::oauth_device_capabilities),
         )

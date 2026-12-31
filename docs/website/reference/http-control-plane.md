@@ -1744,6 +1744,65 @@ version, removed }`. Fails with `409 package_in_use` while any connector
 instance still references that exact version. Never deletes credential
 profiles.
 
+**`GET /api/control/connector-packages/:source/:id/:version/oauth/authorization-code`** — Check OAuth Authorization Code + PKCE support
+
+Read-only capability check for installed `auth: oauth` packages (MCP stdio
+excluded). Reports `{ supported, provider_supported, callback_configured,
+callback_base_url_is_loopback, redirect_uri?, unavailable_code?,
+unavailable_reason?, issuer?, scopes_supported? }`. `supported` is `true`
+only when the authorization server advertises Authorization Code + PKCE
+(`S256`) with public dynamic client registration AND the host has a valid
+deployer-configured non-loopback HTTPS `callback_base_url`. Never registers
+clients, writes sessions, creates credentials, or trusts browser
+`Host`/`Origin` headers.
+
+**`POST /api/control/connector-packages/:source/:id/:version/oauth/authorization-code/start`** — Start OAuth Authorization Code + PKCE login
+
+Starts a single-use 15-minute headless PKCE (`S256`) session in the shared
+`$HOLON_HOME/oauth_sessions` directory using the host's fixed redirect URI
+`<callback_base_url>/oauth/callback` derived exclusively from configured
+non-loopback HTTPS `callback_base_url`. Request body:
+
+```json
+{
+  "profile": "membase-oauth",
+  "scopes": ["read", "write"]
+}
+```
+
+Unknown fields (such as `redirect_uri`) are rejected with `422 invalid_json`. Loopback
+`callback_base_url` fails with `400 oauth_callback_base_url_loopback`; missing
+or non-HTTPS `callback_base_url` fails with `400
+oauth_callback_base_url_https_required`; existing profiles fail with `409
+credential_profile_exists`. Returns `200` with `Cache-Control: no-store` and
+`{ ok, session_id, profile, authorization_url, redirect_uri, scopes,
+expires_at }`.
+
+**`POST /api/control/connector-packages/:source/:id/:version/oauth/authorization-code/complete`** — Complete OAuth Authorization Code + PKCE login
+
+Completes a pending headless PKCE session with a pasted full callback URL (or
+raw authorization code). Request body:
+
+```json
+{
+  "session_id": "<32-hex-session-id>",
+  "profile": "membase-oauth",
+  "authorization_response": "https://holon.example.com/oauth/callback?code=...&state=..."
+}
+```
+
+Reuses the CLI's shared `CredentialStoreLock`, `oauth_sessions` directory,
+15-minute TTL, redirect URI / `state` / `iss` / denied validation, and
+single-use consumption before token exchange (even when exchange fails).
+Negative cases map to stable error codes (`oauth_session_not_found`,
+`oauth_session_expired`, `oauth_session_profile_mismatch`,
+`oauth_session_resource_mismatch`, `oauth_redirect_uri_mismatch`,
+`oauth_state_mismatch`, `oauth_issuer_mismatch`, `oauth_authorization_denied`,
+`oauth_invalid_authorization_response`, `oauth_token_exchange_failed`,
+`credential_profile_exists`) without echoing tokens, verifiers, or provider
+error bodies. Returns `200` with `Cache-Control: no-store` and `{ ok, profile,
+kind, configured, scopes, expires_at?, reload_generation }`.
+
 **`GET /api/control/connector-packages/:source/:id/:version/oauth/device`** — Check OAuth Device Code support
 
 Checks whether an installed package with `auth: oauth` (MCP stdio packages

@@ -3149,6 +3149,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/control/connector-packages/{source}/{id}/{version}/oauth/authorization-code": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Check connector package OAuth Authorization Code support
+         * @description Discover whether an installed OAuth connector package supports Authorization Code + PKCE S256 with public dynamic client registration and whether the host has a valid deployer-configured non-loopback HTTPS callback_base_url. Read-only; never registers clients, writes sessions, creates credentials, or modifies configuration.
+         */
+        get: operations["getConnectorPackageOAuthAuthorizationCodeCapabilities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/{source}/{id}/{version}/oauth/authorization-code/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Complete connector package OAuth Authorization Code login
+         * @description Validate a pasted full OAuth callback URL or raw authorization code against the persisted single-use PKCE session, consume the session atomically under the shared credential store lock before token exchange, exchange the code with the PKCE verifier, and persist the new OAuth credential profile.
+         */
+        post: operations["completeConnectorPackageOAuthAuthorizationCodeLogin"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/connector-packages/{source}/{id}/{version}/oauth/authorization-code/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start connector package OAuth Authorization Code login
+         * @description Start a headless Authorization Code + PKCE S256 login session for an installed OAuth connector package using the host's fixed deployer-configured non-loopback HTTPS callback_base_url plus /oauth/callback. Persists a single-use 15-minute session in oauth_sessions and returns the authorization URL, session handle, expiry, and fixed redirect URI.
+         */
+        post: operations["startConnectorPackageOAuthAuthorizationCodeLogin"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/control/connector-packages/{source}/{id}/{version}/oauth/device": {
         parameters: {
             query?: never;
@@ -10234,6 +10294,89 @@ export interface components {
                 transport?: string | null;
                 version: string;
             }[];
+        };
+        /** PackageOAuthAuthCodeCapabilitiesResponse */
+        ConnectorPackageOAuthAuthCodeCapabilitiesResponse: {
+            /**
+             * @description Whether the host's configured `callback_base_url` targets a loopback
+             *      address (`localhost`, `127.0.0.1`, or `::1`).
+             */
+            callback_base_url_is_loopback: boolean;
+            /**
+             * @description Whether the host has a valid non-loopback HTTPS `callback_base_url`
+             *      configured for remote Web GUI OAuth callbacks.
+             */
+            callback_configured: boolean;
+            issuer?: string | null;
+            /**
+             * @description Whether the installed package's OAuth authorization server supports
+             *      Authorization Code + PKCE S256 with public dynamic client registration.
+             */
+            provider_supported: boolean;
+            /**
+             * @description Fixed redirect URI derived exclusively from `callback_base_url` +
+             *      `/oauth/callback` when `callback_configured` is `true`.
+             */
+            redirect_uri?: string | null;
+            scopes_supported?: string[] | null;
+            /**
+             * @description Whether both the provider supports Authorization Code + PKCE S256 with
+             *      public dynamic client registration AND the host has a valid
+             *      deployer-configured non-loopback HTTPS `callback_base_url`.
+             */
+            supported: boolean;
+            /**
+             * @description Stable diagnostic code explaining why authorization-code login cannot
+             *      be started when `supported` is `false`.
+             */
+            unavailable_code?: string | null;
+            /** @description Human-readable guidance when `supported` is `false`. */
+            unavailable_reason?: string | null;
+        };
+        /** PackageOAuthAuthCodeCompleteRequest */
+        ConnectorPackageOAuthAuthCodeCompleteRequest: {
+            /**
+             * @description Full callback URL copied from the browser address bar, or a raw
+             *      authorization code.
+             */
+            authorization_response: string;
+            /** @description OAuth credential profile ID associated with the session. */
+            profile: string;
+            /** @description One-time session handle returned by `oauth/authorization-code/start`. */
+            session_id: string;
+        };
+        /** PackageOAuthAuthCodeCompleteResponse */
+        ConnectorPackageOAuthAuthCodeCompleteResponse: {
+            configured: boolean;
+            /** Format: date-time */
+            expires_at?: string | null;
+            kind: string;
+            ok: boolean;
+            profile: string;
+            /** Format: uint64 */
+            reload_generation: number;
+            scopes: string[];
+        };
+        /** PackageOAuthAuthCodeStartRequest */
+        ConnectorPackageOAuthAuthCodeStartRequest: {
+            /** @description New OAuth credential profile ID to create upon successful authorization. */
+            profile: string;
+            /**
+             * @description Optional OAuth scopes to request during authorization.
+             * @default []
+             */
+            scopes: string[];
+        };
+        /** PackageOAuthAuthCodeStartResponse */
+        ConnectorPackageOAuthAuthCodeStartResponse: {
+            authorization_url: string;
+            /** Format: date-time */
+            expires_at: string;
+            ok: boolean;
+            profile: string;
+            redirect_uri: string;
+            scopes: string[];
+            session_id: string;
         };
         /** PackageOAuthDeviceCancelResponse */
         ConnectorPackageOAuthDeviceCancelResponse: {
@@ -25775,6 +25918,128 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConnectorPackageExportResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getConnectorPackageOAuthAuthorizationCodeCapabilities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageOAuthAuthCodeCapabilitiesResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    completeConnectorPackageOAuthAuthorizationCodeLogin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorPackageOAuthAuthCodeCompleteRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageOAuthAuthCodeCompleteResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    startConnectorPackageOAuthAuthorizationCodeLogin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorPackageOAuthAuthCodeStartRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorPackageOAuthAuthCodeStartResponse"];
                 };
             };
             /** @description Client error JSON response. */

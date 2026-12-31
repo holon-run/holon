@@ -807,4 +807,155 @@ describe("connector package client methods", () => {
       body: {},
     });
   });
+
+  it("checks, starts, and completes connector package OAuth Authorization Code login and preserves stable error codes", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          supported: true,
+          provider_supported: true,
+          callback_configured: true,
+          callback_base_url_is_loopback: false,
+          redirect_uri: "https://holon.example.com/oauth/callback",
+          issuer: "https://api.app.membase.com",
+          scopes_supported: ["read", "write"],
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          ok: true,
+          session_id: "0123456789abcdef0123456789abcdef",
+          profile: "membase-oauth",
+          authorization_url:
+            "https://api.app.membase.com/oauth/authorize?response_type=code&state=st1",
+          redirect_uri: "https://holon.example.com/oauth/callback",
+          scopes: ["read", "write"],
+          expires_at: "2026-12-31T12:15:00Z",
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          ok: true,
+          profile: "membase-oauth",
+          kind: "oauth",
+          configured: true,
+          scopes: ["read", "write"],
+          expires_at: "2026-12-31T13:00:00Z",
+          reload_generation: 3,
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            code: "oauth_state_mismatch",
+            error: "OAuth callback state does not match the session",
+          },
+          400,
+        ),
+      );
+
+    const client = createRuntimeClient({
+      baseUrl: "https://runtime.example",
+      fetchImpl: fetchMock,
+    });
+
+    const caps = await client.getConnectorPackageOAuthAuthorizationCodeCapabilities(
+      "official",
+      "membase-mcp",
+      "0.1.1",
+    );
+    expect(caps).toEqual({
+      supported: true,
+      providerSupported: true,
+      callbackConfigured: true,
+      callbackBaseUrlIsLoopback: false,
+      redirectUri: "https://holon.example.com/oauth/callback",
+      unavailableCode: null,
+      unavailableReason: null,
+      issuer: "https://api.app.membase.com",
+      scopesSupported: ["read", "write"],
+    });
+    expect(requestOf(fetchMock, 0)).toMatchObject({
+      method: "GET",
+      url: `${control}/connector-packages/official/membase-mcp/0.1.1/oauth/authorization-code`,
+    });
+
+    const started = await client.startConnectorPackageOAuthAuthorizationCodeLogin(
+      "official",
+      "membase-mcp",
+      "0.1.1",
+      {
+        profile: "membase-oauth",
+        scopes: ["read", "write"],
+      },
+    );
+    expect(started).toEqual({
+      ok: true,
+      sessionId: "0123456789abcdef0123456789abcdef",
+      profile: "membase-oauth",
+      authorizationUrl:
+        "https://api.app.membase.com/oauth/authorize?response_type=code&state=st1",
+      redirectUri: "https://holon.example.com/oauth/callback",
+      scopes: ["read", "write"],
+      expiresAt: "2026-12-31T12:15:00Z",
+    });
+    expect(requestOf(fetchMock, 1)).toEqual({
+      method: "POST",
+      url: `${control}/connector-packages/official/membase-mcp/0.1.1/oauth/authorization-code/start`,
+      body: {
+        profile: "membase-oauth",
+        scopes: ["read", "write"],
+      },
+    });
+
+    const completed = await client.completeConnectorPackageOAuthAuthorizationCodeLogin(
+      "official",
+      "membase-mcp",
+      "0.1.1",
+      {
+        sessionId: "0123456789abcdef0123456789abcdef",
+        profile: "membase-oauth",
+        authorizationResponse:
+          "https://holon.example.com/oauth/callback?code=abc&state=st1",
+      },
+    );
+    expect(completed).toEqual({
+      ok: true,
+      profile: "membase-oauth",
+      kind: "oauth",
+      configured: true,
+      scopes: ["read", "write"],
+      expiresAt: "2026-12-31T13:00:00Z",
+      reloadGeneration: 3,
+    });
+    expect(requestOf(fetchMock, 2)).toEqual({
+      method: "POST",
+      url: `${control}/connector-packages/official/membase-mcp/0.1.1/oauth/authorization-code/complete`,
+      body: {
+        session_id: "0123456789abcdef0123456789abcdef",
+        profile: "membase-oauth",
+        authorization_response:
+          "https://holon.example.com/oauth/callback?code=abc&state=st1",
+      },
+    });
+
+    await expect(
+      client.completeConnectorPackageOAuthAuthorizationCodeLogin(
+        "official",
+        "membase-mcp",
+        "0.1.1",
+        {
+          sessionId: "0123456789abcdef0123456789abcdef",
+          profile: "membase-oauth",
+          authorizationResponse:
+            "https://holon.example.com/oauth/callback?code=abc&state=wrong",
+        },
+      ),
+    ).rejects.toMatchObject({
+      status: 400,
+      code: "oauth_state_mismatch",
+      message: expect.stringContaining("OAuth callback state does not match the session"),
+    });
+  });
 });

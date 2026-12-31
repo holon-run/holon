@@ -347,6 +347,22 @@ while keeping custom import OpenAPI-only:
     `auth.deviceCode` declaration, without widening scopes or changing
     registration behavior for other packages and without adding `client_id`,
     secret, or arbitrary endpoint inputs to the GUI or start API.
+- **Web GUI OAuth Authorization Code + PKCE flow (#6132).** For installed
+  `auth: oauth` packages whose authorization server does not support Device
+  Code but supports Authorization Code + PKCE (`S256`) with public dynamic
+  client registration (such as `membase-mcp`), the control plane exposes
+  control-authenticated `GET .../oauth/authorization-code`, `POST
+  .../oauth/authorization-code/start`, and `POST
+  .../oauth/authorization-code/complete` endpoints backed by the shared CLI
+  headless PKCE state machine (`$HOLON_HOME/oauth_sessions`, shared
+  `CredentialStoreLock`, 15-minute TTL, single-use consumption before token
+  exchange, and `$HOLON_HOME/credentials.json`). Remote GUI sessions derive
+  `redirect_uri` exclusively from the host's deployer-configured non-loopback
+  HTTPS `callback_base_url` plus `/oauth/callback`; browser `Host`/`Origin`,
+  GUI request payloads, and package manifests can never supply or override it,
+  loopback/non-HTTPS `callback_base_url` values are rejected with stable
+  diagnostics and configuration guidance, and no unauthenticated callback
+  endpoint persists credentials.
 - **GraphQL (`graphql`).** Targets the locked `baseUrl` through the shared
   GraphQL HTTP adapter with structured variable enforcement (raw `_select`
   overrides remain rejected). Declares `auth.type: none | bearer` and exact

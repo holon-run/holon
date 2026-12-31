@@ -2069,6 +2069,22 @@
   },
   {
     "method": "get",
+    "path": "/api/control/connector-packages/{source}/{id}/{version}/oauth/authorization-code",
+    "handler": "oauth_auth_code_capabilities",
+    "operation_id": "getConnectorPackageOAuthAuthorizationCodeCapabilities",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": null,
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "get",
     "path": "/api/control/connector-packages/{source}/{id}/{version}/oauth/device",
     "handler": "oauth_device_capabilities",
     "operation_id": "getConnectorPackageOAuthDeviceCapabilities",
@@ -4651,6 +4667,38 @@
     "parameters": [],
     "request_schema": null,
     "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connector-packages/{source}/{id}/{version}/oauth/authorization-code/complete",
+    "handler": "oauth_auth_code_complete",
+    "operation_id": "completeConnectorPackageOAuthAuthorizationCodeLogin",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": "ConnectorPackageOAuthAuthCodeCompleteRequest",
+    "request_strict": true,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/connector-packages/{source}/{id}/{version}/oauth/authorization-code/start",
+    "handler": "oauth_auth_code_start",
+    "operation_id": "startConnectorPackageOAuthAuthorizationCodeLogin",
+    "tag": "control",
+    "parameters": [],
+    "request_schema": "ConnectorPackageOAuthAuthCodeStartRequest",
+    "request_strict": true,
     "response_content_types": [
       "application/json"
     ],

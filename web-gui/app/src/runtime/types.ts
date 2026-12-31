@@ -1026,6 +1026,49 @@ export interface ConnectorPackageUninstallResult {
   removed: boolean;
 }
 
+export interface ConnectorPackageOAuthAuthCodeCapabilities {
+  supported: boolean;
+  providerSupported: boolean;
+  callbackConfigured: boolean;
+  callbackBaseUrlIsLoopback: boolean;
+  redirectUri?: string | null;
+  unavailableCode?: string | null;
+  unavailableReason?: string | null;
+  issuer?: string | null;
+  scopesSupported?: string[];
+}
+
+export interface ConnectorPackageOAuthAuthCodeStartInput {
+  profile: string;
+  scopes?: string[];
+}
+
+export interface ConnectorPackageOAuthAuthCodeStartResult {
+  ok: boolean;
+  sessionId: string;
+  profile: string;
+  authorizationUrl: string;
+  redirectUri: string;
+  scopes: string[];
+  expiresAt: string;
+}
+
+export interface ConnectorPackageOAuthAuthCodeCompleteInput {
+  sessionId: string;
+  profile: string;
+  authorizationResponse: string;
+}
+
+export interface ConnectorPackageOAuthAuthCodeCompleteResult {
+  ok: boolean;
+  profile: string;
+  kind: string;
+  configured: boolean;
+  scopes: string[];
+  expiresAt?: string | null;
+  reloadGeneration: number;
+}
+
 export interface ConnectorPackageOAuthDeviceCapabilities {
   supported: boolean;
   issuer?: string | null;

@@ -1,9 +1,7 @@
 mod protocol;
-mod session;
 
 use anyhow::{anyhow, bail, Result};
 use axum::{extract::OriginalUri, http::StatusCode, routing::get, Router};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::Utc;
 use holon::{
     cli::{
@@ -16,11 +14,15 @@ use holon::{
         OAuthTokenAuthMethod,
     },
 };
+use holon_runtime::mcp::oauth::session::{
+    build_authorization_code_session, complete_authorization_code_session, logout_oauth_profile,
+    resolve_scopes, OAuthAuthCodeError, OAuthSession as Session, OAuthSessions as Sessions,
+    OAUTH_CALLBACK_PATH as CALLBACK_PATH, OAUTH_CREDENTIAL_LOCK_TIMEOUT as LOCK_TIMEOUT,
+    OAUTH_SESSION_TTL_SECONDS as TTL_SECONDS,
+};
 use protocol::{Identity, Provider, Token, TokenResult};
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
-use session::{Session, Sessions, TTL_SECONDS};
-use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, IsTerminal, Read},
     path::Path,
@@ -28,11 +30,8 @@ use std::{
     time::Duration,
 };
 use tokio::{net::TcpListener, sync::mpsc, time::Instant};
-use uuid::Uuid;
 
-const LOCK_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_INPUT: usize = 16 * 1024;
-const CALLBACK_PATH: &str = "/oauth/callback";
 
 pub(super) async fn handle(path: &Path, caller: Option<&str>, command: Command) -> Result<()> {
     let output = match command {
@@ -66,7 +65,7 @@ pub(super) async fn handle(path: &Path, caller: Option<&str>, command: Command) 
                 None => read_line()?,
             };
             let http = protocol::http()?;
-            complete(path, &profile, &session_id, &http, |session| {
+            complete(path, &profile, &session_id, &http, move |session| {
                 session.authorization_code(&input, true)
             })
             .await?
@@ -210,27 +209,6 @@ fn scopes(values: &[String]) -> Result<Vec<String>> {
     Ok(result)
 }
 
-fn resolve_scopes(
-    raw_explicit: &[String],
-    explicit_scopes: Vec<String>,
-    provider: &Provider,
-) -> Result<Vec<String>> {
-    if !raw_explicit.is_empty() {
-        return Ok(explicit_scopes);
-    }
-    match provider.scopes_supported.as_deref() {
-        Some(advertised) => scopes(advertised),
-        None => Ok(Vec::new()),
-    }
-}
-
-fn random() -> String {
-    let mut bytes = [0; 32];
-    bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
-    bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
 async fn start(
     http: &Client,
     profile: String,
@@ -240,10 +218,9 @@ async fn start(
     let explicit_scopes = scopes(&options.scope)?;
     let provider = protocol::discover(http, &options, Flow::AuthorizationCode).await?;
     let scopes = resolve_scopes(&options.scope, explicit_scopes, &provider)?;
-    let mut authorize = provider
-        .authorize
-        .clone()
-        .ok_or_else(|| anyhow!("OAuth authorization endpoint not found"))?;
+    if provider.authorize.is_none() {
+        bail!("OAuth authorization endpoint not found");
+    }
     let secret = client_secret(&mut options)?;
     let identity = provider
         .identity(
@@ -254,59 +231,7 @@ async fn start(
             Some(&redirect),
         )
         .await?;
-    let verifier = random();
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let state = random();
-    let scope = scopes.join(" ");
-    const RESERVED: &[&str] = &[
-        "response_type",
-        "client_id",
-        "redirect_uri",
-        "state",
-        "code_challenge",
-        "code_challenge_method",
-        "resource",
-        "scope",
-    ];
-    if authorize
-        .query_pairs()
-        .any(|(name, _)| RESERVED.contains(&name.as_ref()))
-    {
-        bail!("OAuth authorization endpoint query collides with protocol parameters");
-    }
-    {
-        let mut query = authorize.query_pairs_mut();
-        query
-            .append_pair("response_type", "code")
-            .append_pair("client_id", &identity.id)
-            .append_pair("redirect_uri", redirect.as_str())
-            .append_pair("resource", provider.resource.as_str())
-            .append_pair("state", &state)
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256");
-        if !scope.is_empty() {
-            query.append_pair("scope", &scope);
-        }
-    }
-    let now = Utc::now().timestamp();
-    Ok((
-        Session {
-            id: Uuid::new_v4().simple().to_string(),
-            profile,
-            redirect: redirect.to_string(),
-            issuer: provider.issuer,
-            require_issuer: provider.require_issuer,
-            resource: provider.resource.to_string(),
-            token_endpoint: provider.token.to_string(),
-            scopes,
-            identity,
-            verifier,
-            state,
-            created_at: now,
-            expires_at: now + TTL_SECONDS,
-        },
-        authorize,
-    ))
+    build_authorization_code_session(profile, provider, scopes, identity, redirect)
 }
 
 async fn lock(path: &Path) -> Result<CredentialStoreLock> {
@@ -321,48 +246,26 @@ async fn complete(
     profile: &str,
     id: &str,
     http: &Client,
-    select_code: impl FnOnce(&Session) -> Result<String>,
+    select_code: impl FnOnce(&Session) -> Result<String, OAuthAuthCodeError> + Send + 'static,
 ) -> Result<Value> {
-    let _lock = lock(path).await?;
-    let sessions = Sessions::new(path)?;
-    let session = sessions.load(id)?;
-    if session.profile != profile {
-        bail!("OAuth session does not match the requested profile");
-    }
-    if session.expired(Utc::now().timestamp()) {
-        sessions.consume(id)?;
-        bail!("OAuth session expired; start a new login");
-    }
-    let code = select_code(&session)?;
-    let endpoint = protocol::url(&session.token_endpoint, "token endpoint")?;
-    // A validated callback consumes the session before exchange, even when the
-    // exchange fails, so a concurrent process can never replay it.
-    sessions.consume(id)?;
-    let token = issued(
-        protocol::token(
-            http,
-            &endpoint,
-            &session.identity,
-            vec![
-                ("grant_type", "authorization_code"),
-                ("code", &code),
-                ("redirect_uri", &session.redirect),
-                ("resource", &session.resource),
-                ("code_verifier", &session.verifier),
-            ],
-            false,
-        )
-        .await?,
-    )?;
-    let state = token_state(
-        &endpoint,
-        Some(&session.resource),
-        session.identity,
-        session.scopes,
+    let completed = complete_authorization_code_session(
+        path,
+        profile,
+        id,
         None,
-        token,
-    )?;
-    save(path, profile, state)
+        true,
+        LOCK_TIMEOUT,
+        http,
+        select_code,
+    )
+    .await?;
+    Ok(json!({
+        "profile": completed.profile,
+        "kind": "oauth",
+        "configured": true,
+        "scopes": completed.scopes,
+        "expires_at": completed.expires_at,
+    }))
 }
 
 fn announce(authorize: &Url) {
@@ -407,11 +310,11 @@ async fn login_pkce(
     announce(&authorize);
     if let Some(listener) = listener {
         let code = wait_for_callback(listener, session.clone()).await?;
-        complete(path, &profile, &session.id, http, |_| Ok(code)).await
+        complete(path, &profile, &session.id, http, move |_| Ok(code)).await
     } else {
         eprintln!("Paste the full callback URL on stdin and press Enter.");
         let input = read_line()?;
-        complete(path, &profile, &session.id, http, |session| {
+        complete(path, &profile, &session.id, http, move |session| {
             session.authorization_code(&input, true)
         })
         .await
@@ -647,19 +550,6 @@ async fn refresh(path: &Path, profile: &str) -> Result<Value> {
 }
 
 async fn logout(path: &Path, profile: &str) -> Result<Value> {
-    let _lock = lock(path).await?;
-    let mut store = load_credential_store_at(path)
-        .map_err(|_| anyhow!("could not read Holon credential store"))?;
-    if store
-        .unbound_profile(profile)?
-        .is_some_and(|entry| entry.kind != CredentialKind::OAuth)
-    {
-        bail!("cannot log out a non-OAuth profile");
-    }
-    Sessions::new(path)?.purge(Some(profile))?;
-    if store.profiles.remove(profile).is_some() {
-        save_credential_store_at(path, &store)
-            .map_err(|_| anyhow!("could not save Holon credential store"))?;
-    }
+    logout_oauth_profile(path, profile, LOCK_TIMEOUT).await?;
     Ok(json!({"profile": profile, "kind": "oauth", "configured": false}))
 }

@@ -123,6 +123,15 @@ interface HarnessOptions {
     body: Record<string, unknown>,
   ) => { status?: number; body: unknown };
   onOAuthDeviceCancel?: (jobId: string) => { status?: number; body: unknown };
+  onOAuthAuthCodeCapabilities?: (url: string) => { status?: number; body: unknown };
+  onOAuthAuthCodeStart?: (
+    url: string,
+    body: Record<string, unknown>,
+  ) => { status?: number; body: unknown };
+  onOAuthAuthCodeComplete?: (
+    url: string,
+    body: Record<string, unknown>,
+  ) => { status?: number; body: unknown };
   onGetJob?: (jobId: string) => { status?: number; body: unknown };
 }
 
@@ -215,6 +224,30 @@ async function mountPanel(options: HarnessOptions = {}) {
     if (url.endsWith("/oauth/device/start") && method === "POST" && options.onOAuthDeviceStart) {
       const result = options.onOAuthDeviceStart(url, (body ?? {}) as Record<string, unknown>);
       return Response.json(result.body, { status: result.status ?? 202 });
+    }
+    if (
+      url.endsWith("/oauth/authorization-code") &&
+      method === "GET" &&
+      options.onOAuthAuthCodeCapabilities
+    ) {
+      const result = options.onOAuthAuthCodeCapabilities(url);
+      return Response.json(result.body, { status: result.status ?? 200 });
+    }
+    if (
+      url.endsWith("/oauth/authorization-code/start") &&
+      method === "POST" &&
+      options.onOAuthAuthCodeStart
+    ) {
+      const result = options.onOAuthAuthCodeStart(url, (body ?? {}) as Record<string, unknown>);
+      return Response.json(result.body, { status: result.status ?? 200 });
+    }
+    if (
+      url.endsWith("/oauth/authorization-code/complete") &&
+      method === "POST" &&
+      options.onOAuthAuthCodeComplete
+    ) {
+      const result = options.onOAuthAuthCodeComplete(url, (body ?? {}) as Record<string, unknown>);
+      return Response.json(result.body, { status: result.status ?? 200 });
     }
     if (
       url.startsWith(`${control}/connector-packages/oauth/device/`) &&
@@ -569,6 +602,243 @@ describe("ConnectorCatalogPanel", () => {
     expect(panel.requests.find((r) => r.method === "PUT")?.body).toMatchObject({
       credential_profile: "todoist-existing",
     });
+  });
+
+  it("completes OAuth Authorization Code + PKCE login when Device Code is unsupported, handles recoverable/expired errors, and selects the new profile", async () => {
+    let completeAttempt = 0;
+    const panel = await mountPanel({
+      packages: [
+        packageDto({
+          id: "membase-mcp",
+          name: "Membase MCP",
+          version: "0.1.1",
+          protocol: "mcp",
+          transport: "streamable_http",
+          auth_type: "oauth",
+          base_url: "https://api.app.membase.com/mcp-http",
+        }),
+      ],
+      credentialStore: { profiles: [] },
+      onOAuthDeviceCapabilities: () => ({ body: { supported: false } }),
+      onOAuthAuthCodeCapabilities: () => ({
+        body: {
+          supported: true,
+          provider_supported: true,
+          callback_configured: true,
+          callback_base_url_is_loopback: false,
+          redirect_uri: "https://holon.example.com/oauth/callback",
+          issuer: "https://api.app.membase.com",
+          scopes_supported: ["read", "write"],
+        },
+      }),
+      onOAuthAuthCodeStart: (_url, body) => ({
+        body: {
+          ok: true,
+          session_id: "0123456789abcdef0123456789abcdef",
+          profile: body.profile,
+          authorization_url:
+            "https://api.app.membase.com/oauth/authorize?response_type=code&state=st-1&redirect_uri=https%3A%2F%2Fholon.example.com%2Foauth%2Fcallback",
+          redirect_uri: "https://holon.example.com/oauth/callback",
+          scopes: ["read", "write"],
+          expires_at: "2027-12-31T12:15:00Z",
+        },
+      }),
+      onOAuthAuthCodeComplete: (_url, body) => {
+        completeAttempt += 1;
+        if (completeAttempt === 1) {
+          return {
+            status: 400,
+            body: {
+              code: "oauth_state_mismatch",
+              error: "OAuth callback state does not match the session",
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            profile: body.profile,
+            kind: "oauth",
+            configured: true,
+            scopes: ["read", "write"],
+            expires_at: "2027-12-31T13:00:00Z",
+            reload_generation: 2,
+          },
+        };
+      },
+    });
+
+    await panel.openInstalledTab();
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("Sign in with OAuth Authorization Code");
+    expect(dialog.textContent).toContain("https://holon.example.com/oauth/callback");
+    expect(dialog.textContent).not.toContain("Sign in with OAuth Device Code");
+
+    // Start the PKCE session.
+    await panel.click("Start Authorization Code sign-in", dialog);
+    expect(dialog.textContent).toContain(
+      "https://api.app.membase.com/oauth/authorize?response_type=code&state=st-1",
+    );
+    expect(dialog.textContent).toContain("2027-12-31T12:15:00Z");
+
+    // First paste fails with recoverable state mismatch; session stays active for retry.
+    const callbackSelector =
+      'input[placeholder="https://holon.example.com/oauth/callback?code=...&state=..."]';
+    await panel.fill(
+      callbackSelector,
+      "https://holon.example.com/oauth/callback?code=abc&state=wrong",
+    );
+    await panel.click("Complete authorization", dialog);
+    expect(dialog.textContent).toContain("OAuth callback state does not match the session");
+    expect(dialog.textContent).toContain("Complete authorization");
+
+    // Correct callback URL succeeds and selects the created profile.
+    await panel.fill(
+      callbackSelector,
+      "https://holon.example.com/oauth/callback?code=abc&state=st-1",
+    );
+    await panel.click("Complete authorization", dialog);
+    expect(dialog.textContent).toContain(
+      "Authorized and saved OAuth profile membase-mcp-oauth",
+    );
+    const select = dialog.querySelector("select") as HTMLSelectElement;
+    expect(select.value).toBe("membase-mcp-oauth");
+
+    // Start request never sends redirect_uri.
+    const startReq = panel.requests.find((r) =>
+      r.url.endsWith("/oauth/authorization-code/start"),
+    );
+    expect(startReq?.body).toEqual({
+      profile: "membase-mcp-oauth",
+      scopes: [],
+    });
+
+    // Register instance using the newly created profile.
+    await panel.click("Register instance", dialog);
+    expect(panel.requests.find((r) => r.method === "PUT")?.body).toMatchObject({
+      credential_profile: "membase-mcp-oauth",
+    });
+  });
+
+  it("shows explicit loopback callback_base_url guidance when Authorization Code is blocked on loopback", async () => {
+    const panel = await mountPanel({
+      packages: [
+        packageDto({
+          id: "membase-mcp",
+          name: "Membase MCP",
+          version: "0.1.1",
+          protocol: "mcp",
+          transport: "streamable_http",
+          auth_type: "oauth",
+          base_url: "https://api.app.membase.com/mcp-http",
+        }),
+      ],
+      credentialStore: { profiles: [] },
+      onOAuthDeviceCapabilities: () => ({ body: { supported: false } }),
+      onOAuthAuthCodeCapabilities: () => ({
+        body: {
+          supported: false,
+          provider_supported: true,
+          callback_configured: false,
+          callback_base_url_is_loopback: true,
+          unavailable_code: "oauth_callback_base_url_loopback",
+          unavailable_reason:
+            "configured callback_base_url is loopback-only and cannot be used for non-same-host Web GUI OAuth callbacks",
+        },
+      }),
+    });
+
+    await panel.openInstalledTab();
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("Web GUI OAuth Authorization Code sign-in is unavailable");
+    expect(dialog.textContent).toContain("HOLON_CALLBACK_BASE_URL");
+    expect(dialog.textContent).toContain("loopback");
+    expect(dialog.textContent).not.toContain("Start Authorization Code sign-in");
+  });
+
+  it("handles expired and denied OAuth Authorization Code completions cleanly without creating a profile", async () => {
+    let completeCall = 0;
+    const panel = await mountPanel({
+      packages: [
+        packageDto({
+          id: "membase-mcp",
+          name: "Membase MCP",
+          version: "0.1.1",
+          protocol: "mcp",
+          transport: "streamable_http",
+          auth_type: "oauth",
+          base_url: "https://api.app.membase.com/mcp-http",
+        }),
+      ],
+      credentialStore: { profiles: [] },
+      onOAuthDeviceCapabilities: () => ({ body: { supported: false } }),
+      onOAuthAuthCodeCapabilities: () => ({
+        body: {
+          supported: true,
+          provider_supported: true,
+          callback_configured: true,
+          callback_base_url_is_loopback: false,
+          redirect_uri: "https://holon.example.com/oauth/callback",
+        },
+      }),
+      onOAuthAuthCodeStart: (_url, body) => ({
+        body: {
+          ok: true,
+          session_id: "0123456789abcdef0123456789abcdef",
+          profile: body.profile,
+          authorization_url:
+            "https://api.app.membase.com/oauth/authorize?response_type=code&state=st-2",
+          redirect_uri: "https://holon.example.com/oauth/callback",
+          scopes: ["read"],
+          expires_at: "2027-12-31T12:15:00Z",
+        },
+      }),
+      onOAuthAuthCodeComplete: () => {
+        completeCall += 1;
+        if (completeCall === 1) {
+          return {
+            status: 410,
+            body: {
+              code: "oauth_session_expired",
+              error: "OAuth session expired; start a new login",
+            },
+          };
+        }
+        return {
+          status: 400,
+          body: {
+            code: "oauth_authorization_denied",
+            error: "OAuth authorization was denied",
+          },
+        };
+      },
+    });
+
+    await panel.openInstalledTab();
+    await panel.click("Configure instance");
+    const dialog = panel.container.querySelector('[role="dialog"]')!;
+    const callbackSelector =
+      'input[placeholder="https://holon.example.com/oauth/callback?code=...&state=..."]';
+
+    await panel.click("Start Authorization Code sign-in", dialog);
+    await panel.fill(callbackSelector, "https://holon.example.com/oauth/callback?code=c&state=st-2");
+    await panel.click("Complete authorization", dialog);
+    expect(dialog.textContent).toContain("OAuth session expired; start a new login");
+    expect(dialog.textContent).toContain("Start a new authorization session");
+
+    await panel.click("Start a new authorization session", dialog);
+    await panel.fill(
+      callbackSelector,
+      "https://holon.example.com/oauth/callback?error=access_denied&state=st-2",
+    );
+    await panel.click("Complete authorization", dialog);
+    expect(dialog.textContent).toContain("OAuth authorization was denied");
+    expect(dialog.textContent).toContain("Start a new authorization session");
+    const select = dialog.querySelector("select") as HTMLSelectElement;
+    expect(select.value).toBe("");
   });
 
   it("completes OAuth Device Code login, binds the new profile, and registers the instance", async () => {

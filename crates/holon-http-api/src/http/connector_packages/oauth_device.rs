@@ -217,9 +217,9 @@ pub struct PackageOAuthDeviceCancelResponse {
     pub job: JobSnapshot,
 }
 
-struct OAuthPackageContext {
-    endpoint: String,
-    device_code_fallback: Option<RemoteMcpOAuthDeviceCodeConfig>,
+pub(super) struct OAuthPackageContext {
+    pub(super) endpoint: String,
+    pub(super) device_code_fallback: Option<RemoteMcpOAuthDeviceCodeConfig>,
 }
 
 struct ResolvedDeviceCodePlan {
@@ -229,11 +229,12 @@ struct ResolvedDeviceCodePlan {
     default_registration_redirect_uri: Option<String>,
 }
 
-async fn load_oauth_package_context(
+pub(super) async fn load_oauth_package_context(
     state: &AppState,
     source_raw: &str,
     id: &str,
     version: &str,
+    flow_label: &str,
 ) -> HttpResult<OAuthPackageContext> {
     let source_kind = ConnectorPackageSource::parse(source_raw)
         .ok_or_else(|| bad_request(format!("unknown package source '{source_raw}'")))?;
@@ -246,9 +247,9 @@ async fn load_oauth_package_context(
         .await
         .map_err(package_state_error)?;
     if package.lock.is_mcp_stdio() || package.lock.auth_type != "oauth" {
-        return Err(bad_request(
-            "OAuth device authorization is only supported for installed packages with auth type 'oauth'",
-        ));
+        return Err(bad_request(format!(
+            "{flow_label} is only supported for installed packages with auth type 'oauth'"
+        )));
     }
     if package.lock.base_url.trim().is_empty() {
         return Err(bad_request("installed OAuth package is missing base_url"));
@@ -349,7 +350,14 @@ pub(crate) async fn oauth_device_capabilities(
     headers: HeaderMap,
 ) -> HttpResult<Json<PackageOAuthDeviceCapabilitiesResponse>> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    let package = load_oauth_package_context(&state, &source_raw, &id, &version).await?;
+    let package = load_oauth_package_context(
+        &state,
+        &source_raw,
+        &id,
+        &version,
+        "OAuth device authorization",
+    )
+    .await?;
     let http = oauth::http_client().map_err(error_response)?;
     let options = OAuthDiscoveryOptions {
         endpoint: package.endpoint,
@@ -396,7 +404,14 @@ pub(crate) async fn oauth_device_start(
     ApiJson(request): ApiJson<PackageOAuthDeviceStartRequest>,
 ) -> HttpResult<impl IntoResponse> {
     authorize_control(&headers, &state).map_err(authentication_error_response)?;
-    let package = load_oauth_package_context(&state, &source_raw, &id, &version).await?;
+    let package = load_oauth_package_context(
+        &state,
+        &source_raw,
+        &id,
+        &version,
+        "OAuth device authorization",
+    )
+    .await?;
     let profile = normalize_credential_profile_id(&request.profile)
         .map_err(|error| bad_request(error.to_string()))?;
     let explicit_scopes =

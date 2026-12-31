@@ -34,6 +34,11 @@ import type {
   ConnectorPackageInstallResult,
   ConnectorPackageImportInput,
   ConnectorPackageImportResult,
+  ConnectorPackageOAuthAuthCodeCapabilities,
+  ConnectorPackageOAuthAuthCodeCompleteInput,
+  ConnectorPackageOAuthAuthCodeCompleteResult,
+  ConnectorPackageOAuthAuthCodeStartInput,
+  ConnectorPackageOAuthAuthCodeStartResult,
   ConnectorPackageOAuthDeviceCancelResult,
   ConnectorPackageOAuthDeviceCapabilities,
   ConnectorPackageOAuthDeviceStartInput,
@@ -595,6 +600,16 @@ type ConnectorPackageListDto = components["schemas"]["ConnectorPackageListRespon
 type ConnectorPackageUninstallDto = components["schemas"]["ConnectorPackageUninstallResponse"];
 type ConnectorPackageSwitchRequestDto = components["schemas"]["ConnectorPackageSwitchRequest"];
 type ConnectorPackageSwitchDto = components["schemas"]["ConnectorPackageSwitchResponse"];
+type ConnectorPackageOAuthAuthCodeCapabilitiesDto =
+  components["schemas"]["ConnectorPackageOAuthAuthCodeCapabilitiesResponse"];
+type ConnectorPackageOAuthAuthCodeStartRequestDto =
+  components["schemas"]["ConnectorPackageOAuthAuthCodeStartRequest"];
+type ConnectorPackageOAuthAuthCodeStartResponseDto =
+  components["schemas"]["ConnectorPackageOAuthAuthCodeStartResponse"];
+type ConnectorPackageOAuthAuthCodeCompleteRequestDto =
+  components["schemas"]["ConnectorPackageOAuthAuthCodeCompleteRequest"];
+type ConnectorPackageOAuthAuthCodeCompleteResponseDto =
+  components["schemas"]["ConnectorPackageOAuthAuthCodeCompleteResponse"];
 type ConnectorPackageOAuthDeviceCapabilitiesDto =
   components["schemas"]["ConnectorPackageOAuthDeviceCapabilitiesResponse"];
 type ConnectorPackageOAuthDeviceStartRequestDto =
@@ -2367,6 +2382,105 @@ export function createRuntimeClient(options: RuntimeClientOptions = {}) {
         id: response.id,
         version: response.version,
         removed: response.removed,
+      };
+    },
+    async getConnectorPackageOAuthAuthorizationCodeCapabilities(
+      source: string,
+      id: string,
+      version: string,
+      options: { signal?: AbortSignal } = {},
+    ): Promise<ConnectorPackageOAuthAuthCodeCapabilities> {
+      if (!baseUrl) {
+        return {
+          supported: false,
+          providerSupported: false,
+          callbackConfigured: false,
+          callbackBaseUrlIsLoopback: false,
+        };
+      }
+      const response = await getJson<ConnectorPackageOAuthAuthCodeCapabilitiesDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connector-packages/${encodeURIComponent(source)}/${encodeURIComponent(id)}/${encodeURIComponent(version)}/oauth/authorization-code`,
+        {
+          headers: requestHeaders,
+          timeoutMs: MODEL_REFRESH_TIMEOUT_MS,
+          signal: options.signal,
+        },
+      );
+      return {
+        supported: Boolean(response.supported),
+        providerSupported: Boolean(response.provider_supported),
+        callbackConfigured: Boolean(response.callback_configured),
+        callbackBaseUrlIsLoopback: Boolean(response.callback_base_url_is_loopback),
+        redirectUri: response.redirect_uri ?? null,
+        unavailableCode: response.unavailable_code ?? null,
+        unavailableReason: response.unavailable_reason ?? null,
+        issuer: response.issuer ?? null,
+        scopesSupported: response.scopes_supported ?? undefined,
+      };
+    },
+    async startConnectorPackageOAuthAuthorizationCodeLogin(
+      source: string,
+      id: string,
+      version: string,
+      input: ConnectorPackageOAuthAuthCodeStartInput,
+    ): Promise<ConnectorPackageOAuthAuthCodeStartResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const request: ConnectorPackageOAuthAuthCodeStartRequestDto = {
+        profile: input.profile,
+        scopes: input.scopes ?? [],
+      };
+      const response = await postJson<ConnectorPackageOAuthAuthCodeStartResponseDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connector-packages/${encodeURIComponent(source)}/${encodeURIComponent(id)}/${encodeURIComponent(version)}/oauth/authorization-code/start`,
+        request,
+        requestHeaders,
+        { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
+      );
+      return {
+        ok: response.ok ?? false,
+        sessionId: response.session_id ?? "",
+        profile: response.profile ?? input.profile,
+        authorizationUrl: response.authorization_url ?? "",
+        redirectUri: response.redirect_uri ?? "",
+        scopes: response.scopes ?? [],
+        expiresAt: response.expires_at ?? "",
+      };
+    },
+    async completeConnectorPackageOAuthAuthorizationCodeLogin(
+      source: string,
+      id: string,
+      version: string,
+      input: ConnectorPackageOAuthAuthCodeCompleteInput,
+    ): Promise<ConnectorPackageOAuthAuthCodeCompleteResult> {
+      if (!baseUrl) {
+        throw new Error("Holon API base URL is not configured.");
+      }
+      const request: ConnectorPackageOAuthAuthCodeCompleteRequestDto = {
+        session_id: input.sessionId,
+        profile: input.profile,
+        authorization_response: input.authorizationResponse,
+      };
+      const response = await postJson<ConnectorPackageOAuthAuthCodeCompleteResponseDto>(
+        fetchImpl,
+        baseUrl,
+        `/control/connector-packages/${encodeURIComponent(source)}/${encodeURIComponent(id)}/${encodeURIComponent(version)}/oauth/authorization-code/complete`,
+        request,
+        requestHeaders,
+        { timeoutMs: MODEL_REFRESH_TIMEOUT_MS },
+      );
+      return {
+        ok: response.ok ?? false,
+        profile: response.profile ?? input.profile,
+        kind: response.kind ?? "oauth",
+        configured: response.configured ?? false,
+        scopes: response.scopes ?? [],
+        expiresAt: response.expires_at ?? null,
+        reloadGeneration: response.reload_generation ?? 0,
       };
     },
     async getConnectorPackageOAuthDeviceCapabilities(
