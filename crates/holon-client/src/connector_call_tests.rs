@@ -471,3 +471,52 @@ async fn connector_call_wait_policy_does_not_alter_ordinary_control_10s_timeout(
         "ordinary control request must retain 10s read-idle timeout, got: {err}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn connector_call_expired_deadline_before_write_sends_zero_bytes_and_reports_not_sent() {
+    let client = LocalClient::new(local_config("127.0.0.1:7878".into(), PathBuf::new())).unwrap();
+    let request = RequestSpec::post_json(
+        "/api/control/agents/agent/connectors/demo/tools/call",
+        &serde_json::json!({ "tool_name": "send_document" }),
+    )
+    .unwrap();
+
+    // Advance paused clock so we can construct both strictly-past and equal deadlines.
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let now = tokio::time::Instant::now();
+    for (label, expired_deadline) in [
+        ("past deadline", now - Duration::from_millis(1)),
+        ("zero-remaining deadline", now),
+    ] {
+        let (stream, mut daemon) = tokio::io::duplex(4096);
+        let err = client
+            .send_daemon_http1_connector_call(
+                stream,
+                &request,
+                true,
+                "localhost",
+                "unix-socket",
+                Some(Duration::from_millis(10)),
+                Some(expired_deadline),
+            )
+            .await
+            .unwrap_err();
+        let typed = err
+            .downcast_ref::<ControlRequestError>()
+            .unwrap_or_else(|| panic!("{label}: expected ControlRequestError, got {err:#}"));
+        assert_eq!(
+            typed.kind,
+            ControlRequestFailureKind::RequestNotSent,
+            "{label}"
+        );
+        assert!(typed.has_code(CONTROL_REQUEST_NOT_SENT_CODE), "{label}");
+
+        let mut received = Vec::new();
+        daemon.read_to_end(&mut received).await.unwrap();
+        assert!(
+            received.is_empty(),
+            "{label}: expired deadline must write zero bytes, got {} bytes",
+            received.len()
+        );
+    }
+}

@@ -7745,3 +7745,100 @@ async fn connector_call_timeout_and_error_classification_cli_contract() -> Resul
     server.await??;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn connector_call_slow_default_agent_lookup_respects_timeout_and_skips_post() -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UnixListener;
+
+    let home_dir = tempfile::tempdir()?;
+    let home = home_dir.path();
+    let run_dir = home.join("run");
+    fs::create_dir_all(&run_dir)?;
+    let socket_path = run_dir.join("holon.sock");
+
+    let listener = UnixListener::bind(&socket_path)?;
+    let get_hits = Arc::new(AtomicUsize::new(0));
+    let post_hits = Arc::new(AtomicUsize::new(0));
+    let get_hits_srv = Arc::clone(&get_hits);
+    let post_hits_srv = Arc::clone(&post_hits);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let read = stream.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..read]);
+            if req.starts_with("GET /api ") {
+                get_hits_srv.fetch_add(1, Ordering::SeqCst);
+                // Delay longer than the CLI's explicit --timeout 150ms.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let body = r#"{"default_agent":"default"}"#;
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            } else if req.starts_with("POST ") {
+                post_hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+
+    let started = std::time::Instant::now();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_holon"));
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("HOLON_HOME", home)
+        .env("HOLON_MODEL", "openai/gpt-5.4")
+        .env("HOLON_SOCKET_PATH", &socket_path)
+        .current_dir(home)
+        .kill_on_drop(true)
+        .args([
+            "connector",
+            "call",
+            "demo",
+            "send_document",
+            "--timeout",
+            "150ms",
+        ]);
+    let output = timeout(Duration::from_secs(5), command.output()).await??;
+    let elapsed = started.elapsed();
+
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("control_request_not_sent"),
+        "expected control_request_not_sent on default-agent lookup timeout, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("connector_call_result_unknown"),
+        "must not report result_unknown before POST is sent: {stderr}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "default-agent lookup must not exceed --timeout by seconds (elapsed={elapsed:?})"
+    );
+    assert_eq!(
+        get_hits.load(Ordering::SeqCst),
+        1,
+        "expected GET /api for default-agent lookup"
+    );
+    assert_eq!(
+        post_hits.load(Ordering::SeqCst),
+        0,
+        "timed-out default-agent lookup must never issue POST tools/call"
+    );
+
+    server.abort();
+    Ok(())
+}

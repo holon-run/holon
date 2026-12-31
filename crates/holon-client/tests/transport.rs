@@ -781,3 +781,101 @@ async fn remote_connector_call_classifies_connect_refused_timeout_and_eof() -> R
     server.await??;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_connector_call_slow_dns_resolver_times_out_before_post_and_reports_not_sent(
+) -> Result<()> {
+    use holon_client::{
+        transport_security::HostResolver, ControlRequestError, ControlRequestFailureKind,
+        CONTROL_REQUEST_NOT_SENT_CODE,
+    };
+    use std::{
+        future::Future,
+        net::SocketAddr,
+        pin::Pin,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
+
+    struct DelayedResolver {
+        delay: Duration,
+        target: SocketAddr,
+    }
+
+    impl HostResolver for DelayedResolver {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>>> + Send + 'a>> {
+            let delay = self.delay;
+            let target = self.target;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(vec![target])
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let post_hits = Arc::new(AtomicUsize::new(0));
+    let hits_server = Arc::clone(&post_hits);
+    let server = tokio::spawn(async move {
+        if let Ok((_stream, _)) = listener.accept().await {
+            hits_server.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let resolver = Arc::new(DelayedResolver {
+        delay: Duration::from_millis(700),
+        target: addr,
+    });
+    let client = LocalClient::remote_with_policy(
+        ConnectionConfig {
+            home_dir: Default::default(),
+            default_agent_id: "default".into(),
+            socket_path: Default::default(),
+            control_token: None,
+            http_addr: addr.to_string(),
+        },
+        format!("http://slow-dns.local:{}", addr.port()),
+        "test-token",
+        false,
+        resolver,
+    )?;
+
+    let started = Instant::now();
+    let err = client
+        .post_connector_call_json::<_, serde_json::Value>(
+            "/control/agents/default/connectors/demo/tools/call",
+            &serde_json::json!({"tool_name": "send_document"}),
+            Some(Duration::from_millis(120)),
+        )
+        .await
+        .expect_err("slow DNS resolution must fail within --timeout");
+    let elapsed = started.elapsed();
+
+    let typed = err
+        .downcast_ref::<ControlRequestError>()
+        .unwrap_or_else(|| panic!("expected ControlRequestError, got {err:#}"));
+    assert_eq!(typed.kind, ControlRequestFailureKind::RequestNotSent);
+    assert!(typed.has_code(CONTROL_REQUEST_NOT_SENT_CODE));
+    assert!(
+        elapsed < Duration::from_millis(550),
+        "DNS timeout should not wait for full resolver delay (elapsed={elapsed:?})"
+    );
+    // Give any stray connection attempt a brief moment, then assert zero POSTs.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        post_hits.load(Ordering::SeqCst),
+        0,
+        "timed-out DNS preparation must never issue POST"
+    );
+
+    server.abort();
+    Ok(())
+}

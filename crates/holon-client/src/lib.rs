@@ -476,6 +476,51 @@ impl std::fmt::Display for ControlRequestError {
 
 impl std::error::Error for ControlRequestError {}
 
+/// Shared absolute deadline budget for a single `holon connector call`
+/// operation, spanning preparation (default-agent lookup / remote DNS
+/// resolution), connection, request write/flush, and response reading.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectorCallBudget {
+    timeout: Duration,
+    deadline: tokio::time::Instant,
+}
+
+impl ConnectorCallBudget {
+    pub fn start(timeout: Duration) -> Result<Self> {
+        Self::start_for_path("/api", timeout)
+    }
+
+    pub(crate) fn start_for_path(path: &str, timeout: Duration) -> Result<Self> {
+        if timeout.is_zero() {
+            return Err(ControlRequestError::not_sent(
+                path,
+                "connector call timeout must be greater than zero",
+            )
+            .into());
+        }
+        Ok(Self {
+            timeout,
+            deadline: tokio::time::Instant::now() + timeout,
+        })
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    pub fn format_timeout(&self) -> String {
+        format_duration(self.timeout)
+    }
+
+    pub fn deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+
+    pub fn remaining(&self) -> Option<Duration> {
+        remaining_before_deadline(self.deadline)
+    }
+}
+
 enum EventStreamTransport {
     Http(reqwest::Response),
     #[cfg(unix)]
@@ -517,13 +562,18 @@ async fn read_http_response_body(
     }
 }
 
-fn effective_timeout_budget(default: Duration, deadline: Option<tokio::time::Instant>) -> Duration {
+fn remaining_before_deadline(deadline: tokio::time::Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(tokio::time::Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+}
+
+fn pre_send_budget(default: Duration, deadline: Option<tokio::time::Instant>) -> Option<Duration> {
     match deadline {
-        Some(deadline) => deadline
-            .checked_duration_since(tokio::time::Instant::now())
-            .unwrap_or(Duration::ZERO)
-            .min(default),
-        None => default,
+        Some(deadline) => {
+            remaining_before_deadline(deadline).map(|remaining| remaining.min(default))
+        }
+        None => Some(default),
     }
 }
 
@@ -538,8 +588,7 @@ async fn read_http_response_body_for_connector_call(
     loop {
         let chunk_result = match (timeout, deadline) {
             (Some(limit), Some(deadline)) => {
-                let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
-                else {
+                let Some(remaining) = remaining_before_deadline(deadline) else {
                     return Err(ControlRequestError::result_unknown(
                         path,
                         format!(
@@ -607,8 +656,7 @@ async fn read_connector_call_response(
     loop {
         let read_result = match (timeout, deadline) {
             (Some(limit), Some(deadline)) => {
-                let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
-                else {
+                let Some(remaining) = remaining_before_deadline(deadline) else {
                     return Err(ControlRequestError::result_unknown(
                         path,
                         format!(
@@ -2675,14 +2723,24 @@ impl LocalClient {
         payload: &B,
         timeout: Option<Duration>,
     ) -> Result<T> {
+        let normalized_path = api_path(path);
+        let budget = timeout
+            .map(|limit| ConnectorCallBudget::start_for_path(&normalized_path, limit))
+            .transpose()?;
+        self.post_connector_call_json_with_budget(path, payload, budget)
+            .await
+    }
+
+    /// Variant of [`Self::post_connector_call_json`] that accepts a pre-started
+    /// [`ConnectorCallBudget`] so preparation steps (such as default-agent
+    /// resolution) and the tool-call POST share one absolute deadline.
+    pub async fn post_connector_call_json_with_budget<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        payload: &B,
+        budget: Option<ConnectorCallBudget>,
+    ) -> Result<T> {
         let path = api_path(path);
-        if timeout.is_some_and(|limit| limit.is_zero()) {
-            return Err(ControlRequestError::not_sent(
-                &path,
-                "connector call timeout must be greater than zero",
-            )
-            .into());
-        }
         if !path.starts_with("/api/") || !path.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err(ControlRequestError::not_sent(
                 &path,
@@ -2696,7 +2754,8 @@ impl LocalClient {
                 format!("failed to encode connector call request for {path}: {err}"),
             )
         })?;
-        let deadline = timeout.map(|limit| tokio::time::Instant::now() + limit);
+        let timeout = budget.map(|b| b.timeout());
+        let deadline = budget.map(|b| b.deadline());
         let (body, framed) = if self.remote.is_some() {
             (
                 self.send_remote_connector_call(&request, timeout, deadline)
@@ -2861,7 +2920,7 @@ impl LocalClient {
         reqwest::RequestBuilder,
         Option<holon_config::NormalizedOrigin>,
     )> {
-        self.prepare_http_request_with_policy(request, include_control_auth, self.network)
+        self.prepare_http_request_with_policy(request, include_control_auth, self.network, None)
             .await
     }
 
@@ -2869,7 +2928,8 @@ impl LocalClient {
         &self,
         request: &RequestSpec,
         include_control_auth: bool,
-        policy: TuiNetworkPolicy,
+        mut policy: TuiNetworkPolicy,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<(
         reqwest::RequestBuilder,
         Option<holon_config::NormalizedOrigin>,
@@ -2880,12 +2940,44 @@ impl LocalClient {
                 .bearer_secret_after_session_check()?
                 .map(ToOwned::to_owned);
             // 2. Re-validate DNS and transport policy on every request and reconnect.
-            let target = transport_security::evaluate_origin_transport(
-                &remote.origin,
-                remote.resolver.as_ref(),
-            )
-            .await?;
+            let target = match deadline {
+                Some(deadline) => {
+                    let Some(remaining) = remaining_before_deadline(deadline) else {
+                        return Err(anyhow!(
+                            "timed out before resolving remote target for {}",
+                            request.path
+                        ));
+                    };
+                    tokio::time::timeout(
+                        remaining,
+                        transport_security::evaluate_origin_transport(
+                            &remote.origin,
+                            remote.resolver.as_ref(),
+                        ),
+                    )
+                    .await
+                    .map_err(|_| {
+                        anyhow!("timed out resolving remote target for {}", request.path)
+                    })??
+                }
+                None => {
+                    transport_security::evaluate_origin_transport(
+                        &remote.origin,
+                        remote.resolver.as_ref(),
+                    )
+                    .await?
+                }
+            };
             transport_security::enforce_lan_http_confirmation(&target, remote.lan_http_confirmed)?;
+            if let Some(deadline) = deadline {
+                let Some(remaining) = remaining_before_deadline(deadline) else {
+                    return Err(anyhow!(
+                        "timed out before connecting to remote target for {}",
+                        request.path
+                    ));
+                };
+                policy.connect_timeout = policy.connect_timeout.min(remaining);
+            }
             let pinned = transport_security::build_pinned_http_client(&target, policy)?;
             (pinned, Some(remote.origin.clone()), bearer)
         } else {
@@ -2990,18 +3082,26 @@ impl LocalClient {
         timeout: Option<Duration>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Vec<u8>> {
-        let mut policy = self.network;
-        if deadline.is_some() {
-            policy.connect_timeout = effective_timeout_budget(policy.connect_timeout, deadline);
+        if let (Some(limit), Some(deadline)) = (timeout, deadline) {
+            if remaining_before_deadline(deadline).is_none() {
+                return Err(ControlRequestError::not_sent(
+                    &request.path,
+                    format!(
+                        "connector call timed out after {} before sending remote request {}",
+                        format_duration(limit),
+                        request.path
+                    ),
+                )
+                .into());
+            }
         }
         let (builder, remote_origin) = self
-            .prepare_http_request_with_policy(request, true, policy)
+            .prepare_http_request_with_policy(request, true, self.network, deadline)
             .await
             .map_err(|err| ControlRequestError::not_sent(&request.path, err.to_string()))?;
         let response = match (timeout, deadline) {
             (Some(limit), Some(deadline)) => {
-                let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
-                else {
+                let Some(remaining) = remaining_before_deadline(deadline) else {
                     return Err(ControlRequestError::not_sent(
                         &request.path,
                         format!(
@@ -3077,7 +3177,13 @@ impl LocalClient {
             ControlRequestError::not_sent(&request.path, "missing daemon TCP host")
         })?;
         let port = url.port().unwrap_or(80);
-        let connect_budget = effective_timeout_budget(self.network.connect_timeout, deadline);
+        let Some(connect_budget) = pre_send_budget(self.network.connect_timeout, deadline) else {
+            return Err(ControlRequestError::not_sent(
+                &request.path,
+                format!("timed out before connecting to Holon control TCP endpoint {host}:{port}"),
+            )
+            .into());
+        };
         let stream = tokio::time::timeout(
             connect_budget,
             tokio::net::TcpStream::connect((
@@ -3117,7 +3223,16 @@ impl LocalClient {
         timeout: Option<Duration>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(Vec<u8>, bool)> {
-        let connect_budget = effective_timeout_budget(self.network.connect_timeout, deadline);
+        let Some(connect_budget) = pre_send_budget(self.network.connect_timeout, deadline) else {
+            return Err(ControlRequestError::not_sent(
+                &request.path,
+                format!(
+                    "timed out before connecting to Holon control socket {}",
+                    self.config.socket_path.display()
+                ),
+            )
+            .into());
+        };
         let stream = tokio::time::timeout(
             connect_budget,
             tokio::net::UnixStream::connect(&self.config.socket_path),
@@ -3194,7 +3309,19 @@ impl LocalClient {
         }
         raw.push_str("\r\n");
 
-        let write_budget = effective_timeout_budget(self.network.read_idle_timeout, deadline);
+        // Reject an already-expired deadline before polling the first write:
+        // tokio::time::timeout(Duration::ZERO, ...) can still poll the inner
+        // future once and flush a small side-effecting request onto a ready socket.
+        let Some(write_budget) = pre_send_budget(self.network.read_idle_timeout, deadline) else {
+            return Err(ControlRequestError::not_sent(
+                &request.path,
+                format!(
+                    "timed out before writing {transport} request for {}",
+                    request.path
+                ),
+            )
+            .into());
+        };
         tokio::time::timeout(write_budget, async {
             stream.write_all(raw.as_bytes()).await?;
             if let Some(body) = request.body.as_ref() {

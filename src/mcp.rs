@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Result};
 use holon::{
     cli::{ConnectorCommands, ConnectorSessionCommands},
-    client::{ControlRequestError, LocalClient, LocalHttpError},
+    client::{ConnectorCallBudget, ControlRequestError, LocalClient, LocalHttpError},
 };
 use serde_json::{json, Map, Value};
 use std::io::{self, Read};
@@ -64,25 +64,58 @@ pub(super) async fn handle(client: LocalClient, command: ConnectorCommands) -> R
                 ]);
             client.post_control_json(url.path(), &json!({})).await?
         }
-        command => {
-            let explicit_agent = match &command {
-                ConnectorCommands::List { agent }
-                | ConnectorCommands::Tools { agent, .. }
-                | ConnectorCommands::Call { agent, .. } => agent.as_deref(),
-                ConnectorCommands::Sessions { .. }
-                | ConnectorCommands::Session { .. }
-                | ConnectorCommands::RestartSessions { .. } => unreachable!(),
+        ConnectorCommands::Call {
+            connector_id,
+            tool_name,
+            args,
+            args_json,
+            args_stdin,
+            timeout,
+            agent,
+        } => {
+            validate_segment(&connector_id, "connector ID")?;
+            if tool_name.trim().is_empty() {
+                bail!("tool_name must not be empty");
+            }
+            let arguments = if args_stdin {
+                read_stdin_arguments(io::stdin().lock())?
+            } else {
+                parse_key_value_and_json_args(&args, args_json.as_deref())?
             };
-            let agent_id = if matches!(command, ConnectorCommands::Call { .. })
-                && explicit_agent.is_none()
-                && caller.is_none()
-                && !client.is_remote()
-            {
-                let resolved = client
-                    .configured_default_agent_id()
-                    .await
+            // Establish one absolute deadline shared across default-agent lookup
+            // and the tool-call POST so preparation cannot exceed `--timeout`.
+            let budget = timeout.map(ConnectorCallBudget::start).transpose()?;
+            let agent_id = if agent.is_none() && caller.is_none() && !client.is_remote() {
+                let resolved = match budget {
+                        Some(budget) => {
+                            let Some(remaining) = budget.remaining() else {
+                                return Err(ControlRequestError::not_sent(
+                                    "/api",
+                                    format!(
+                                        "connector call timed out after {} before resolving default agent",
+                                        budget.format_timeout()
+                                    ),
+                                )
+                                .into());
+                            };
+                            tokio::time::timeout(remaining, client.configured_default_agent_id())
+                                .await
+                                .map_err(|_| {
+                                    ControlRequestError::not_sent(
+                                        "/api",
+                                        format!(
+                                            "connector call timed out after {} resolving default agent before sending connector call",
+                                            budget.format_timeout()
+                                        ),
+                                    )
+                                })?
+                        }
+                        None => client.configured_default_agent_id().await,
+                    }
                     .map_err(|err| {
-                        if err.downcast_ref::<LocalHttpError>().is_some() {
+                        if err.downcast_ref::<LocalHttpError>().is_some()
+                            || err.downcast_ref::<ControlRequestError>().is_some()
+                        {
                             err
                         } else {
                             ControlRequestError::not_sent("/api", err.to_string()).into()
@@ -92,8 +125,42 @@ pub(super) async fn handle(client: LocalClient, command: ConnectorCommands) -> R
                 holon::types::ids::validate_agent_id_format(&resolved)?;
                 resolved
             } else {
-                super::control_target(&client, explicit_agent, caller.as_deref()).await?
+                super::control_target(&client, agent.as_deref(), caller.as_deref()).await?
             };
+
+            let mut url = Url::parse("http://localhost")?;
+            url.path_segments_mut()
+                .map_err(|_| anyhow!("failed to construct connector tool call path"))?
+                .extend([
+                    "control",
+                    "agents",
+                    &agent_id,
+                    "connectors",
+                    &connector_id,
+                    "tools",
+                    "call",
+                ]);
+            let body = if arguments.is_empty() && args_json.is_none() && !args_stdin {
+                json!({ "tool_name": tool_name })
+            } else {
+                json!({ "tool_name": tool_name, "arguments": Value::Object(arguments) })
+            };
+            client
+                .post_connector_call_json_with_budget(url.path(), &body, budget)
+                .await?
+        }
+        command => {
+            let explicit_agent = match &command {
+                ConnectorCommands::List { agent } | ConnectorCommands::Tools { agent, .. } => {
+                    agent.as_deref()
+                }
+                ConnectorCommands::Call { .. }
+                | ConnectorCommands::Sessions { .. }
+                | ConnectorCommands::Session { .. }
+                | ConnectorCommands::RestartSessions { .. } => unreachable!(),
+            };
+            let agent_id =
+                super::control_target(&client, explicit_agent, caller.as_deref()).await?;
 
             let mut url = Url::parse("http://localhost")?;
             url.path_segments_mut()
@@ -109,37 +176,8 @@ pub(super) async fn handle(client: LocalClient, command: ConnectorCommands) -> R
                         .extend([&connector_id, "tools"]);
                     client.get_control_json(url.path()).await?
                 }
-                ConnectorCommands::Call {
-                    connector_id,
-                    tool_name,
-                    args,
-                    args_json,
-                    args_stdin,
-                    timeout,
-                    ..
-                } => {
-                    validate_segment(&connector_id, "connector ID")?;
-                    if tool_name.trim().is_empty() {
-                        bail!("tool_name must not be empty");
-                    }
-                    let arguments = if args_stdin {
-                        read_stdin_arguments(io::stdin().lock())?
-                    } else {
-                        parse_key_value_and_json_args(&args, args_json.as_deref())?
-                    };
-                    url.path_segments_mut()
-                        .map_err(|_| anyhow!("failed to construct connector tool call path"))?
-                        .extend([&connector_id, "tools", "call"]);
-                    let body = if arguments.is_empty() && args_json.is_none() && !args_stdin {
-                        json!({ "tool_name": tool_name })
-                    } else {
-                        json!({ "tool_name": tool_name, "arguments": Value::Object(arguments) })
-                    };
-                    client
-                        .post_connector_call_json(url.path(), &body, timeout)
-                        .await?
-                }
-                ConnectorCommands::Sessions { .. }
+                ConnectorCommands::Call { .. }
+                | ConnectorCommands::Sessions { .. }
                 | ConnectorCommands::Session { .. }
                 | ConnectorCommands::RestartSessions { .. } => unreachable!(),
             }
