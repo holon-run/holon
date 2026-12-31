@@ -44,6 +44,7 @@ pub(crate) struct ReaderPoolControl {
     stats: Counters,
     last_connect_warning: Mutex<Option<Instant>>,
     last_timeout_warning: Mutex<Option<Instant>>,
+    last_connect_sqlite_code: Mutex<Option<(i32, i32)>>,
     role: &'static str,
     diagnostic_role: ReaderPoolRole,
     holders: Mutex<Vec<Option<(read_block::ReadOrigin, Instant)>>>,
@@ -170,6 +171,54 @@ impl RuntimeDbReaderPool {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_before_open_hook(
+        &self,
+        hook: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+    ) -> Result<()> {
+        let mut configured = self
+            .shared
+            .control
+            .test_hook
+            .lock()
+            .map_err(|_| anyhow!("reader pool test hook mutex poisoned"))?;
+        *configured = hook.map(|hook| {
+            Arc::new(
+                move |event: ReaderTestEvent, _writer: &RuntimeDbWriterState| {
+                    if event == ReaderTestEvent::BeforeOpen {
+                        hook()?;
+                    }
+                    Ok(())
+                },
+            ) as Arc<ReaderTestHook>
+        });
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clear_connections_for_tests(&self) -> Result<()> {
+        let mut pool = self
+            .shared
+            .pool
+            .lock()
+            .map_err(|_| anyhow!("runtime db reader pool mutex poisoned"))?;
+        drop(pool.take());
+        *pool = Some(
+            Pool::builder()
+                .max_size(self.shared.capacity)
+                .min_idle(Some(0))
+                .connection_timeout(Duration::from_secs(30))
+                .idle_timeout(None)
+                .max_lifetime(None)
+                .test_on_check_out(false)
+                .error_handler(Box::new(QuietConnectErrors))
+                .build_unchecked(ReaderManager {
+                    control: Arc::clone(&self.shared.control),
+                }),
+        );
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_config(writer: Arc<RuntimeDbWriterState>, capacity: u32, budget: Duration) -> Self {
         Self::with_role(writer, capacity, Some(budget), "test")
     }
@@ -196,6 +245,7 @@ impl RuntimeDbReaderPool {
                 stats: Counters::default(),
                 last_connect_warning: Mutex::new(None),
                 last_timeout_warning: Mutex::new(None),
+                last_connect_sqlite_code: Mutex::new(None),
                 role,
                 diagnostic_role,
                 holders: Mutex::new(vec![None; capacity as usize]),
@@ -372,10 +422,21 @@ impl RuntimeDbReaderPool {
                         self.shared.control.timeout(origin, stage);
                         observation.finish(ReaderPoolOutcome::Timeout);
                         self.check_scope_observed(scope, observation)?;
-                        return Err(RuntimeDbRetryableError::new(
+                        let codes = self
+                            .shared
+                            .control
+                            .last_connect_sqlite_code
+                            .lock()
+                            .ok()
+                            .and_then(|codes| *codes);
+                        return Err(RuntimeDbRetryableError::new_with_error(
                             "reader pool checkout",
                             &self.shared.control.writer.path,
-                            error,
+                            &anyhow::Error::new(error),
+                        )
+                        .with_sqlite_codes(
+                            codes.map(|(code, _)| code),
+                            codes.map(|(_, extended)| extended),
                         )
                         .into());
                     }
@@ -1010,6 +1071,9 @@ impl ManageConnection for ReaderManager {
 
     fn connect(&self) -> std::result::Result<ReaderConnection, ConnectError> {
         let control = &self.control;
+        if let Ok(mut code) = control.last_connect_sqlite_code.lock() {
+            *code = None;
+        }
         control
             .stats
             .connect_attempts
@@ -1055,6 +1119,11 @@ impl ManageConnection for ReaderManager {
                 .stats
                 .connect_failures
                 .fetch_add(1, Ordering::Relaxed);
+            if let Some(extended_code) = crate::persistence::sqlite_extended_code(&error) {
+                if let Ok(mut code) = control.last_connect_sqlite_code.lock() {
+                    *code = Some((extended_code & 0xff, extended_code));
+                }
+            }
             if should_log(&control.last_connect_warning) {
                 tracing::warn!(
                     path = %control.writer.path.display(),

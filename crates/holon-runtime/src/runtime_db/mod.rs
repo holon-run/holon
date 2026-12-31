@@ -1030,6 +1030,19 @@ impl RuntimeDb {
     }
 
     #[cfg(any(test, feature = "http-test-support"))]
+    pub fn set_reader_pool_test_before_open_hook(
+        &self,
+        hook: Option<std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+    ) -> Result<()> {
+        self.readers.set_test_before_open_hook(hook)
+    }
+
+    #[cfg(any(test, feature = "http-test-support"))]
+    pub fn clear_reader_pool_connections_for_tests(&self) -> Result<()> {
+        self.readers.clear_connections_for_tests()
+    }
+
+    #[cfg(any(test, feature = "http-test-support"))]
     pub fn reader_pool_stats_for_tests(&self) -> reader_pool::ReaderPoolStats {
         self.readers.stats()
     }

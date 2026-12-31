@@ -11,6 +11,8 @@ pub struct RuntimeDbRetryableError {
     operation: &'static str,
     path: PathBuf,
     source: String,
+    sqlite_code: Option<i32>,
+    sqlite_extended_code: Option<i32>,
 }
 
 /// Sanitized operation and phase evidence for a runtime database read.
@@ -55,11 +57,38 @@ impl RuntimeDbRetryableError {
             operation,
             path: path.to_path_buf(),
             source: source.to_string(),
+            sqlite_code: None,
+            sqlite_extended_code: None,
         }
+    }
+
+    pub fn new_with_error(operation: &'static str, path: &Path, source: &anyhow::Error) -> Self {
+        let sqlite_extended_code = crate::persistence::sqlite_extended_code(source);
+        Self {
+            operation,
+            path: path.to_path_buf(),
+            source: source.to_string(),
+            sqlite_code: sqlite_extended_code.map(|code| code & 0xff),
+            sqlite_extended_code,
+        }
+    }
+
+    pub fn with_sqlite_codes(mut self, code: Option<i32>, extended_code: Option<i32>) -> Self {
+        self.sqlite_code = code;
+        self.sqlite_extended_code = extended_code;
+        self
     }
 
     pub fn operation(&self) -> &'static str {
         self.operation
+    }
+
+    pub fn sqlite_code(&self) -> Option<i32> {
+        self.sqlite_code
+    }
+
+    pub fn sqlite_extended_code(&self) -> Option<i32> {
+        self.sqlite_extended_code
     }
 }
 
