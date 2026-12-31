@@ -357,3 +357,276 @@ fn brief_atomic_linkage_persisted_diagnostics_distinguish_exempt_from_real_anoma
     assert_eq!(detail["shared_sequences"], 0);
     Ok(())
 }
+
+#[test]
+fn brief_atomic_linkage_query_plan_uses_agent_and_host_scoped_indexes_without_global_seq_scan(
+) -> Result<()> {
+    let connection = super::migrated_connection()?;
+    for (label, sql) in [
+        ("with_watermarks", BRIEF_ATOMIC_LINKAGE_WITH_WATERMARKS_SQL),
+        (
+            "without_watermarks",
+            BRIEF_ATOMIC_LINKAGE_WITHOUT_WATERMARKS_SQL,
+        ),
+    ] {
+        let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let details = statement
+            .query_map([], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let search_e = details
+            .iter()
+            .filter(|detail| detail.contains("SEARCH e "))
+            .collect::<Vec<_>>();
+        assert!(
+            !search_e.is_empty()
+                && search_e.iter().all(|detail| {
+                    detail.contains(
+                        "idx_audit_events_agent_event_seq_unique (agent_id=? AND event_seq=?)",
+                    ) || detail
+                        .contains("idx_audit_events_agent_seq_created (agent_id=? AND event_seq=?)")
+                }),
+            "{label}: {details:?}"
+        );
+        assert!(
+            details.iter().all(|detail| {
+                !detail.contains("idx_audit_events_event_seq")
+                    && !detail.starts_with("SCAN e")
+                    && !detail.contains("SCAN audit_events")
+            }),
+            "{label}: {details:?}"
+        );
+    }
+    Ok(())
+}
+
+fn reference_brief_atomic_linkage_report(
+    connection: &Connection,
+) -> Result<BriefAtomicLinkageReport> {
+    if !table_exists(connection, "briefs")? || !table_exists(connection, "audit_events")? {
+        return Ok(BriefAtomicLinkageReport::default());
+    }
+    let has_column: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('briefs') WHERE name = 'created_event_seq'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_column == 0 {
+        return Ok(BriefAtomicLinkageReport::default());
+    }
+    let has_watermarks = table_exists(connection, "audit_event_retention_watermarks")?;
+    let mut briefs_stmt = connection.prepare(
+        "SELECT evidence_id, agent_id, created_event_seq
+         FROM briefs WHERE created_event_seq IS NOT NULL",
+    )?;
+    let briefs = briefs_stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut pruned_exempt_linkages = 0u64;
+    let mut missing_linkages = 0u64;
+    let mut mismatched_linkages = 0u64;
+    for (brief_id, agent_id, seq) in &briefs {
+        let oldest_retained_seq: i64 = if has_watermarks {
+            connection
+                .query_row(
+                    "SELECT oldest_retained_seq FROM audit_event_retention_watermarks
+                     WHERE scope_key = 'agent:' || ?1",
+                    [agent_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let scope_events: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM audit_events e
+             WHERE e.event_seq = ?1
+               AND COALESCE(e.agent_id, json_extract(e.data_json, '$.data.agent_id')) = ?2",
+            params![seq, agent_id],
+            |row| row.get(0),
+        )?;
+        let matching_events: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM audit_events e
+             WHERE e.event_seq = ?1
+               AND e.kind = 'brief_created'
+               AND COALESCE(e.agent_id, json_extract(e.data_json, '$.data.agent_id')) = ?2
+               AND COALESCE(json_extract(e.data_json, '$.data.agent_id'), e.agent_id) = ?2
+               AND json_extract(e.data_json, '$.data.brief_id') = ?3",
+            params![seq, agent_id, brief_id],
+            |row| row.get(0),
+        )?;
+        if scope_events == 0 {
+            if has_watermarks && *seq > 0 && *seq < oldest_retained_seq {
+                pruned_exempt_linkages += 1;
+            } else {
+                missing_linkages += 1;
+            }
+        } else if !(scope_events == 1 && matching_events == 1) {
+            mismatched_linkages += 1;
+        }
+    }
+    let mut seen = std::collections::HashMap::<(String, i64), usize>::new();
+    for (_, agent_id, seq) in briefs {
+        *seen.entry((agent_id, seq)).or_default() += 1;
+    }
+    let shared_sequences = seen.values().filter(|&&count| count > 1).count() as u64;
+    Ok(BriefAtomicLinkageReport {
+        verified: missing_linkages == 0 && mismatched_linkages == 0 && shared_sequences == 0,
+        mismatched_linkages,
+        missing_linkages,
+        pruned_exempt_linkages,
+        shared_sequences,
+    })
+}
+
+#[test]
+fn brief_atomic_linkage_matches_reference_across_null_host_conflicts_shared_seqs_and_watermarks(
+) -> Result<()> {
+    // 1. Clean passing corpus combining 50 agents sharing seq=1, legacy NULL agent_id
+    //    host-scoped events, non-null agent_id without payload agent_id, and watermark-pruned briefs.
+    let connection = super::migrated_connection()?;
+    for index in 0..50 {
+        let agent = format!("agent-{index:02}");
+        let brief = format!("brief-{index:02}");
+        let event = format!("event-{index:02}");
+        insert_linked_brief(&connection, &agent, &brief, &event, 1)?;
+    }
+    // Non-null column agent_id with omitted payload $.data.agent_id remains valid.
+    insert_brief_only(
+        &connection,
+        "omit-payload-agent",
+        "brief-omit-agent",
+        Some(1),
+    )?;
+    connection.execute(
+        "INSERT INTO audit_events (
+           audit_event_id, event_seq, agent_id, kind, created_at, data_json
+         ) VALUES (
+           'event-omit-agent', 1, 'omit-payload-agent', 'brief_created', '2026-01-01T00:00:00.000Z',
+           json_object('data', json_object('brief_id', 'brief-omit-agent'))
+         )",
+        [],
+    )?;
+    // Legacy NULL column agent_id with matching payload $.data.agent_id and $.data.brief_id.
+    insert_brief_only(
+        &connection,
+        "legacy-host-ok",
+        "brief-legacy-host-ok",
+        Some(7),
+    )?;
+    connection.execute(
+        "INSERT INTO audit_events (
+           audit_event_id, event_seq, agent_id, kind, created_at, data_json
+         ) VALUES (
+           'event-legacy-host-ok', 7, NULL, 'brief_created', '2026-01-01T00:00:00.000Z',
+           json_object('data', json_object('agent_id', 'legacy-host-ok', 'brief_id', 'brief-legacy-host-ok'))
+         )",
+        [],
+    )?;
+    // Legacy NULL agent_id scope pruned strictly below same-agent watermark.
+    insert_brief_only(&connection, "legacy-pruned", "brief-legacy-pruned", Some(2))?;
+    set_retention_watermark(&connection, "agent:legacy-pruned", 5)?;
+
+    let actual = verify_brief_atomic_linkage(&connection)?;
+    let expected = reference_brief_atomic_linkage_report(&connection)?;
+    assert_eq!(actual, expected);
+    assert!(actual.verified, "{actual:?}");
+    assert_eq!(actual.pruned_exempt_linkages, 1);
+
+    // 2. Mixed anomaly corpus exercising every failure bucket simultaneously:
+    //    - non-null agent_id column vs payload $.data.agent_id conflict -> mismatched
+    //    - NULL agent_id wrong brief_id -> mismatched
+    //    - both non-null and NULL agent_id events matching the same (agent, seq) -> scope_events = 2 -> mismatched
+    //    - missing at watermark boundary and above watermark -> missing
+    //    - shared sequence within one agent -> shared_sequences
+    connection.execute_batch("DROP INDEX briefs_agent_created_event_seq;")?;
+
+    insert_brief_only(&connection, "conflict-agent", "brief-conflict", Some(1))?;
+    connection.execute(
+        "INSERT INTO audit_events (
+           audit_event_id, event_seq, agent_id, kind, created_at, data_json
+         ) VALUES (
+           'event-conflict', 1, 'conflict-agent', 'brief_created', '2026-01-01T00:00:00.000Z',
+           json_object('data', json_object('agent_id', 'different-agent', 'brief_id', 'brief-conflict'))
+         )",
+        [],
+    )?;
+
+    insert_brief_only(
+        &connection,
+        "legacy-mismatch",
+        "brief-legacy-mismatch",
+        Some(8),
+    )?;
+    connection.execute(
+        "INSERT INTO audit_events (
+           audit_event_id, event_seq, agent_id, kind, created_at, data_json
+         ) VALUES (
+           'event-legacy-mismatch', 8, NULL, 'brief_created', '2026-01-01T00:00:00.000Z',
+           json_object('data', json_object('agent_id', 'legacy-mismatch', 'brief_id', 'wrong-brief'))
+         )",
+        [],
+    )?;
+
+    insert_linked_brief(
+        &connection,
+        "dual-scope",
+        "brief-dual",
+        "event-dual-agent",
+        9,
+    )?;
+    connection.execute(
+        "INSERT INTO audit_events (
+           audit_event_id, event_seq, agent_id, kind, created_at, data_json
+         ) VALUES (
+           'event-dual-host', 9, NULL, 'brief_created', '2026-01-01T00:00:00.000Z',
+           json_object('data', json_object('agent_id', 'dual-scope', 'brief_id', 'brief-dual'))
+         )",
+        [],
+    )?;
+
+    set_retention_watermark(&connection, "agent:wm-bounds", 5)?;
+    insert_brief_only(&connection, "wm-bounds", "brief-wm-at", Some(5))?;
+    insert_brief_only(&connection, "wm-bounds", "brief-wm-above", Some(6))?;
+    insert_brief_only(&connection, "shared-agent", "brief-shared-a", Some(3))?;
+    insert_brief_only(&connection, "shared-agent", "brief-shared-b", Some(3))?;
+    set_retention_watermark(&connection, "agent:shared-agent", 10)?;
+
+    let actual = verify_brief_atomic_linkage(&connection)?;
+    let expected = reference_brief_atomic_linkage_report(&connection)?;
+    assert_eq!(actual, expected);
+    assert!(!actual.verified);
+    assert_eq!(actual.mismatched_linkages, 3);
+    assert_eq!(actual.missing_linkages, 2);
+    assert_eq!(actual.pruned_exempt_linkages, 3);
+    assert_eq!(actual.shared_sequences, 1);
+
+    // 3. Without audit_event_retention_watermarks table (has_watermarks = false branch),
+    //    previously exempt pruned briefs become missing_linkages identically in both.
+    connection.execute_batch("DROP TABLE audit_event_retention_watermarks;")?;
+    let actual_no_wm = verify_brief_atomic_linkage(&connection)?;
+    let expected_no_wm = reference_brief_atomic_linkage_report(&connection)?;
+    assert_eq!(actual_no_wm, expected_no_wm);
+    assert_eq!(actual_no_wm.pruned_exempt_linkages, 0);
+    assert_eq!(actual_no_wm.missing_linkages, 5);
+    assert_eq!(actual_no_wm.mismatched_linkages, 3);
+    assert_eq!(actual_no_wm.shared_sequences, 1);
+
+    // 4. Missing created_event_seq column degrades cleanly to BriefAtomicLinkageReport::default().
+    connection.execute_batch(
+        "DROP TABLE briefs;
+         CREATE TABLE briefs (evidence_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL);",
+    )?;
+    assert_eq!(
+        verify_brief_atomic_linkage(&connection)?,
+        BriefAtomicLinkageReport::default()
+    );
+    Ok(())
+}
