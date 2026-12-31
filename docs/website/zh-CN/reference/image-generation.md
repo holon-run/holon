@@ -148,15 +148,24 @@ xAI 接口不接受 OpenAI 风格的 `size`、`background` 或 `output_format` �
 - **Logo 和图标设计**：生成品牌素材或图标。
 - **插画**：为文档或演示创建视觉辅助素材。
 
-该工具属于 `LocalEnvironment` 能力族，默认对每个 Agent 可用。
+## 工具可用性
+
+`GenerateImage` 属于 `LocalEnvironment` 能力族，默认对每个 Agent 可用。只有至少
+存在一条可调用的图像生成路由时，运行时才会把该工具加入 Agent 的工具列表和提示词
+预览中。路由可调用的条件是：模型声明支持图像生成、所用 transport 支持图像生成，
+并且该提供商路由已配置凭据。
+
+未设置 `image_generation.default` 时，已配置的轮次模型只要支持图像生成，就能提供
+路由。如果不存在任何可调用的路由，`GenerateImage` 会从 Agent 的工具列表中省略。
 
 ## CLI 验证
 
 GenerateImage 是面向模型的工具，不能直接从 CLI 调用。Agent 通过正常的工具调用机制使用
-它。图像生成模型路由可以用以下命令查看：
+它。操作者和 Agent 可以用以下命令查看默认路由，并列出可调用的图像生成模型：
 
 ```bash
 holon config get image_generation.default
+holon config models list --operation generate_image
 ```
 
 ## 另见

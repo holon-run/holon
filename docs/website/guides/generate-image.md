@@ -11,8 +11,10 @@ describe what you want; the agent calls the tool and saves the result.
 
 ## Before you start
 
-- The agent can use `GenerateImage`.
-- An image-generation route and its credentials are configured. Follow
+- At least one callable image-generation route is configured with provider
+  credentials so the runtime includes `GenerateImage` in the agent's tool
+  list. See
+  [Tool availability](../reference/image-generation.md#tool-availability) and
   [Configure models](configure-models.md); a conversation model alone may not
   support image generation.
 - The runtime can reach the provider and write to the agent's media directory.
@@ -46,8 +48,9 @@ provider call does not guarantee that every requested detail appears.
 
 ## Troubleshooting
 
-- **No generation model:** Check the image-generation route and provider
-  credentials in [Configure models](configure-models.md).
+- **No generation model:** The runtime omits `GenerateImage` from the agent's
+  tool list until a callable route exists. Check the image-generation route
+  and provider credentials in [Configure models](configure-models.md).
 - **Unsupported option:** Use a size, format, and background supported by the
   configured model. The reference lists the tool's accepted values.
 - **Provider or network error:** Read the returned error before retrying. Do

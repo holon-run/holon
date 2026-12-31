@@ -96,7 +96,7 @@ order: 1
 </ul>
 <div class="home-mobile-stage__links">
 <a href="https://apps.apple.com/us/app/holon-agent-remote/id6819978897">iOS App Store ↗</a>
-<a href="https://github.com/holon-run/holon/releases/download/v0.64.0/holon-android-v0.64.0.apk">下载 Android APK ↗</a>
+<a href="https://github.com/holon-run/holon/releases/download/v0.65.0/holon-android-v0.65.0.apk">下载 Android APK ↗</a>
 <a href="/zh-CN/guides/connect-ios-client">iOS 配对指南 →</a>
 </div>
 </div>
@@ -116,7 +116,7 @@ order: 1
 </div>
 <div class="home-client-pills">
 <a class="home-pill" href="https://apps.apple.com/us/app/holon-agent-remote/id6819978897">iOS · App Store ↗</a>
-<a class="home-pill" href="https://github.com/holon-run/holon/releases/download/v0.64.0/holon-android-v0.64.0.apk">下载 Android APK ↗</a>
+<a class="home-pill" href="https://github.com/holon-run/holon/releases/download/v0.65.0/holon-android-v0.65.0.apk">下载 Android APK ↗</a>
 <a class="home-pill" href="https://github.com/holon-run/holon/releases/latest">macOS 菜单栏应用 (.dmg) ↗</a>
 </div>
 <p class="home-mobile__links"><a href="https://getholon.cn/">中国大陆下载镜像 ↗</a> · <a href="https://testflight.apple.com/join/XkTfN12S">iOS · TestFlight 测试版 ↗</a></p>
@@ -233,7 +233,7 @@ order: 1
 
 打开 `http://localhost:7878` 或运行 `holon tui`，从现成模板创建第一个常驻角色、绑定所需的连接器跑通一件事，之后随时按需添置新搭档。
 
-<p class="home-start__boundary">推荐版本：<a href="https://github.com/holon-run/holon/releases/tag/v0.64.0">v0.64.0</a></p>
+<p class="home-start__boundary">推荐版本：<a href="https://github.com/holon-run/holon/releases/tag/v0.65.0">v0.65.0</a></p>
 
 <div class="home-actions">
 <a class="home-button home-button--primary" href="/zh-CN/getting-started/">完整安装指南 · 各平台</a>
