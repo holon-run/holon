@@ -173,6 +173,10 @@ fn connector_access_exposes_all_declared_tools_and_events_and_clarifies_subscrip
     assert!(first.contains("does not automatically deliver events"));
     assert!(first.contains("holon inbox follow-pr"));
     assert!(first.contains("holon connector call <connector_id> <tool_name> --args-stdin"));
+    assert!(first.contains("--timeout <DURATION>"));
+    assert!(first.contains("request_timeout_ms"));
+    assert!(first.contains("connector_call_result_unknown"));
+    assert!(first.contains("do not retry automatically"));
     assert!(first.contains("`tool_a`"));
     assert!(first.contains("`tool_b`"));
     assert!(first.contains("`tool_c`"));

@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Result};
 use holon::{
     cli::{ConnectorCommands, ConnectorSessionCommands},
-    client::LocalClient,
+    client::{ControlRequestError, LocalClient, LocalHttpError},
 };
 use serde_json::{json, Map, Value};
 use std::io::{self, Read};
@@ -73,8 +73,27 @@ pub(super) async fn handle(client: LocalClient, command: ConnectorCommands) -> R
                 | ConnectorCommands::Session { .. }
                 | ConnectorCommands::RestartSessions { .. } => unreachable!(),
             };
-            let agent_id =
-                super::control_target(&client, explicit_agent, caller.as_deref()).await?;
+            let agent_id = if matches!(command, ConnectorCommands::Call { .. })
+                && explicit_agent.is_none()
+                && caller.is_none()
+                && !client.is_remote()
+            {
+                let resolved = client
+                    .configured_default_agent_id()
+                    .await
+                    .map_err(|err| {
+                        if err.downcast_ref::<LocalHttpError>().is_some() {
+                            err
+                        } else {
+                            ControlRequestError::not_sent("/api", err.to_string()).into()
+                        }
+                    })?
+                    .ok_or_else(|| anyhow!("no default agent configured; create an agent first"))?;
+                holon::types::ids::validate_agent_id_format(&resolved)?;
+                resolved
+            } else {
+                super::control_target(&client, explicit_agent, caller.as_deref()).await?
+            };
 
             let mut url = Url::parse("http://localhost")?;
             url.path_segments_mut()
@@ -96,6 +115,7 @@ pub(super) async fn handle(client: LocalClient, command: ConnectorCommands) -> R
                     args,
                     args_json,
                     args_stdin,
+                    timeout,
                     ..
                 } => {
                     validate_segment(&connector_id, "connector ID")?;
@@ -115,7 +135,9 @@ pub(super) async fn handle(client: LocalClient, command: ConnectorCommands) -> R
                     } else {
                         json!({ "tool_name": tool_name, "arguments": Value::Object(arguments) })
                     };
-                    client.post_control_json(url.path(), &body).await?
+                    client
+                        .post_connector_call_json(url.path(), &body, timeout)
+                        .await?
                 }
                 ConnectorCommands::Sessions { .. }
                 | ConnectorCommands::Session { .. }

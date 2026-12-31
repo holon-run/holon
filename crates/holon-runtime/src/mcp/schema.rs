@@ -279,7 +279,7 @@ pub(crate) fn render_index<'a>(
     if let Some(description) = description {
         let _ = writeln!(index, "\n{}", code(description));
     }
-    index.push_str("\nRead the schema before calling `holon connector call <connector_id> <tool_name> --args-stdin`.\n");
+    index.push_str("\nRead the schema before calling `holon connector call <connector_id> <tool_name> --args-stdin` (optional `--timeout <DURATION>`; do not auto-retry `connector_call_result_unknown`).\n");
     for (kind, entries) in [
         ("tools", tools.into_iter().collect::<Vec<_>>()),
         ("events", events.into_iter().collect()),

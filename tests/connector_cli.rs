@@ -7485,3 +7485,263 @@ async fn openapi_connector_upstream_http_errors_surface_status_without_leaks() -
     mock.abort();
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn connector_call_timeout_and_error_classification_cli_contract() -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UnixListener;
+
+    let home_dir = tempfile::tempdir()?;
+    let home = home_dir.path();
+    let run_dir = home.join("run");
+    fs::create_dir_all(&run_dir)?;
+    let socket_path = run_dir.join("holon.sock");
+
+    let run_call = |args: Vec<String>, sock: &Path, wall_limit: Duration| {
+        let home = home.to_path_buf();
+        let sock = sock.to_path_buf();
+        async move {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_holon"));
+            command
+                .env_clear()
+                .env("HOME", &home)
+                .env("HOLON_HOME", &home)
+                .env("HOLON_MODEL", "openai/gpt-5.4")
+                .env("HOLON_SOCKET_PATH", &sock)
+                .current_dir(&home)
+                .kill_on_drop(true)
+                .args(&args);
+            Ok::<Output, anyhow::Error>(timeout(wall_limit, command.output()).await??)
+        }
+    };
+
+    // 1. Invalid / non-positive --timeout values are rejected by clap (exit 2).
+    for bad in ["0", "0s", "0ms", "-5s", "bogus"] {
+        let out = run_call(
+            vec![
+                "connector".into(),
+                "call".into(),
+                "demo".into(),
+                "send_document".into(),
+                "--agent".into(),
+                "default".into(),
+                format!("--timeout={bad}"),
+            ],
+            &socket_path,
+            Duration::from_secs(5),
+        )
+        .await?;
+        assert_eq!(out.status.code(), Some(2), "bad timeout {bad}: {out:?}");
+    }
+
+    // 2. Help documents --timeout, request_timeout_ms, control_request_not_sent,
+    //    and connector_call_result_unknown without auto-retry.
+    let help_out = run_call(
+        vec!["connector".into(), "call".into(), "--help".into()],
+        &socket_path,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(help_out.status.success());
+    let help_text = String::from_utf8_lossy(&help_out.stdout);
+    assert!(help_text.contains("--timeout <DURATION>"), "{help_text}");
+    assert!(help_text.contains("request_timeout_ms"), "{help_text}");
+    assert!(
+        help_text.contains("control_request_not_sent"),
+        "{help_text}"
+    );
+    assert!(
+        help_text.contains("connector_call_result_unknown"),
+        "{help_text}"
+    );
+
+    // 3. Pre-send failure (stale/unreachable unix socket) -> control_request_not_sent, exit 1.
+    {
+        let dead = UnixListener::bind(&socket_path)?;
+        drop(dead);
+    }
+    let not_sent_out = run_call(
+        vec![
+            "connector".into(),
+            "call".into(),
+            "demo".into(),
+            "send_document".into(),
+            "--agent".into(),
+            "default".into(),
+        ],
+        &socket_path,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(!not_sent_out.status.success());
+    assert!(not_sent_out.stdout.is_empty());
+    let not_sent_stderr = String::from_utf8_lossy(&not_sent_out.stderr);
+    assert!(
+        not_sent_stderr.contains("control_request_not_sent"),
+        "{not_sent_stderr}"
+    );
+    fs::remove_file(&socket_path)?;
+
+    // 4. Live mock daemon over Unix socket:
+    //    - --timeout 200ms fires connector_call_result_unknown + non-zero exit + disconnect cancel
+    //    - post-send EOF fires connector_call_result_unknown + non-zero exit + no auto-retry
+    //    - without --timeout, a >10s call (10.5s) succeeds cleanly instead of hitting 10s read-idle
+    //    - without --timeout, a >10s server 504 returns the MCP HTTP error contract (not result_unknown)
+    let listener = UnixListener::bind(&socket_path)?;
+    let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        // Call A: hold after reading request until client times out and disconnects.
+        let (mut s1, _) = listener.accept().await?;
+        let mut req = [0u8; 2048];
+        let _ = s1.read(&mut req).await?;
+        let mut probe = [0u8; 16];
+        let eof = timeout(Duration::from_secs(3), s1.read(&mut probe)).await;
+        if matches!(eof, Ok(Ok(0)) | Ok(Err(_))) {
+            let _ = disconnect_tx.send(());
+        }
+        drop(s1);
+
+        // Call B: read request and close immediately (EOF after write).
+        let (mut s2, _) = listener.accept().await?;
+        let _ = s2.read(&mut req).await?;
+        drop(s2);
+
+        // Call C: delay 10.5s (> 10s ordinary read-idle) then return 200 JSON.
+        let (mut s3, _) = listener.accept().await?;
+        let _ = s3.read(&mut req).await?;
+        tokio::time::sleep(Duration::from_millis(10_500)).await;
+        let ok_body = r#"{"ok":true,"agent_id":"default","result":{"delivered":true}}"#;
+        s3.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body}",
+                ok_body.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+        drop(s3);
+
+        // Call D: return 504 server timeout error envelope.
+        let (mut s4, _) = listener.accept().await?;
+        let _ = s4.read(&mut req).await?;
+        let err_body = r#"{"ok":false,"error":"connector request timed out","code":"mcp_timeout"}"#;
+        s4.write_all(
+            format!(
+                "HTTP/1.1 504 Gateway Timeout\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                err_body.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+        Ok::<_, std::io::Error>(())
+    });
+
+    // Call A: explicit --timeout 200ms
+    let timeout_out = run_call(
+        vec![
+            "connector".into(),
+            "call".into(),
+            "demo".into(),
+            "send_document".into(),
+            "--agent".into(),
+            "default".into(),
+            "--timeout".into(),
+            "200ms".into(),
+        ],
+        &socket_path,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(!timeout_out.status.success());
+    assert!(timeout_out.stdout.is_empty());
+    let timeout_stderr = String::from_utf8_lossy(&timeout_out.stderr);
+    assert!(
+        timeout_stderr.contains("connector_call_result_unknown"),
+        "{timeout_stderr}"
+    );
+    assert!(
+        timeout_stderr.contains("Do not retry automatically"),
+        "{timeout_stderr}"
+    );
+    timeout(Duration::from_secs(3), disconnect_rx)
+        .await
+        .expect("daemon must observe client disconnect on timeout")?;
+
+    // Call B: post-send EOF without --timeout
+    let eof_out = run_call(
+        vec![
+            "connector".into(),
+            "call".into(),
+            "demo".into(),
+            "send_document".into(),
+            "--agent".into(),
+            "default".into(),
+        ],
+        &socket_path,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(!eof_out.status.success());
+    assert!(eof_out.stdout.is_empty());
+    let eof_stderr = String::from_utf8_lossy(&eof_out.stderr);
+    assert!(
+        eof_stderr.contains("connector_call_result_unknown"),
+        "{eof_stderr}"
+    );
+    assert!(
+        eof_stderr.contains("Do not retry automatically"),
+        "{eof_stderr}"
+    );
+
+    // Call C: long >10s call without --timeout succeeds cleanly
+    let slow_ok_out = run_call(
+        vec![
+            "connector".into(),
+            "call".into(),
+            "demo".into(),
+            "send_document".into(),
+            "--agent".into(),
+            "default".into(),
+        ],
+        &socket_path,
+        Duration::from_secs(20),
+    )
+    .await?;
+    assert!(
+        slow_ok_out.status.success(),
+        "long >10s call failed: {}",
+        String::from_utf8_lossy(&slow_ok_out.stderr)
+    );
+    let slow_json: Value = serde_json::from_slice(&slow_ok_out.stdout)?;
+    assert_eq!(slow_json["ok"], true);
+    assert_eq!(slow_json["result"]["delivered"], true);
+
+    // Call D: server HTTP error contract is preserved (not reclassified as result_unknown)
+    let server_err_out = run_call(
+        vec![
+            "connector".into(),
+            "call".into(),
+            "demo".into(),
+            "send_document".into(),
+            "--agent".into(),
+            "default".into(),
+        ],
+        &socket_path,
+        Duration::from_secs(5),
+    )
+    .await?;
+    assert!(!server_err_out.status.success());
+    let server_err_stderr = String::from_utf8_lossy(&server_err_out.stderr);
+    assert!(
+        server_err_stderr.contains("HTTP 504") && server_err_stderr.contains("mcp_timeout"),
+        "{server_err_stderr}"
+    );
+    assert!(
+        !server_err_stderr.contains("connector_call_result_unknown"),
+        "{server_err_stderr}"
+    );
+
+    server.await??;
+    Ok(())
+}
