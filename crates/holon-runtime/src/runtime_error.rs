@@ -1443,6 +1443,10 @@ fn runtime_db_failure_context(error: &AnyhowError) -> BTreeMap<String, String> {
     {
         context.insert("missing_evidence".into(), "no_transaction_marker".into());
     }
+    if let Some(read_context) = error.downcast_ref::<holon_storage::RuntimeDbReadContext>() {
+        context.insert("operation".into(), read_context.operation().into());
+        context.insert("phase".into(), read_context.phase().into());
+    }
     if holon_storage::persistence::is_original_input_recovery_failure(error) {
         context
             .entry("attempt".into())

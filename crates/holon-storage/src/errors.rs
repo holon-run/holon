@@ -13,6 +13,42 @@ pub struct RuntimeDbRetryableError {
     source: String,
 }
 
+/// Sanitized operation and phase evidence for a runtime database read.
+///
+/// This marker is intentionally separate from the SQLite error so callers can
+/// expose where a read failed without exposing SQL text or database contents.
+#[derive(Debug, Clone, Copy)]
+pub struct RuntimeDbReadContext {
+    operation: &'static str,
+    phase: &'static str,
+}
+
+impl RuntimeDbReadContext {
+    pub fn new(operation: &'static str, phase: &'static str) -> Self {
+        Self { operation, phase }
+    }
+
+    pub fn operation(&self) -> &'static str {
+        self.operation
+    }
+
+    pub fn phase(&self) -> &'static str {
+        self.phase
+    }
+}
+
+impl fmt::Display for RuntimeDbReadContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "runtime db read {} ({})",
+            self.operation, self.phase
+        )
+    }
+}
+
+impl StdError for RuntimeDbReadContext {}
+
 impl RuntimeDbRetryableError {
     pub fn new(operation: &'static str, path: &Path, source: impl fmt::Display) -> Self {
         Self {

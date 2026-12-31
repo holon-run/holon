@@ -1424,7 +1424,11 @@ pub async fn delete_agent(
             resources: state
                 .host
                 .runtime_db()
-                .deletion_resource_counts(&job.deletion_id)
+                .deletion_resource_counts_labeled(
+                    "deletion_response.resource_counts",
+                    "read_after_submit",
+                    &job.deletion_id,
+                )
                 .map_err(error_response)?,
             ok: true,
             created,
@@ -1470,7 +1474,11 @@ pub async fn delete_agent(
             resources: state
                 .host
                 .runtime_db()
-                .deletion_resource_counts(&job.deletion_id)
+                .deletion_resource_counts_labeled(
+                    "deletion_response.resource_counts",
+                    "read_after_submit",
+                    &job.deletion_id,
+                )
                 .map_err(error_response)?,
             ok: true,
             created,
@@ -1498,7 +1506,11 @@ pub async fn delete_agent(
         resources: state
             .host
             .runtime_db()
-            .deletion_resource_counts(&job.deletion_id)
+            .deletion_resource_counts_labeled(
+                "deletion_response.resource_counts",
+                "read_after_submit",
+                &job.deletion_id,
+            )
             .map_err(error_response)?,
         ok: true,
         created,

@@ -91,7 +91,8 @@ use std::time::Duration;
 
 pub use errors::{
     ReaderReprepareRequested, RuntimeDbProtectionError, RuntimeDbProtectionState,
-    RuntimeDbProtectionStatus, RuntimeDbRetryableError, RuntimeStateTransitionConflict,
+    RuntimeDbProtectionStatus, RuntimeDbReadContext, RuntimeDbRetryableError,
+    RuntimeStateTransitionConflict,
 };
 pub use read_scope::RuntimeDbReadScope;
 pub use reader_config::{

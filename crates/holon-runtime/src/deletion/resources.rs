@@ -3,7 +3,7 @@ use crate::host::RuntimeHost;
 use crate::runtime::worktree_evidence as evidence;
 use crate::runtime_db::agent_deletion_cleanup::handoff;
 use crate::types::{ExecutionRootEntry, WorkspaceEntry};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use holon_client::wire::{DeletionResource, RetryDeletionResource};
 use rusqlite::params;
@@ -16,7 +16,16 @@ impl crate::runtime_db::RuntimeDb {
         &self,
         deletion: &str,
     ) -> Result<Option<holon_domain::DeletionResourceCounts>> {
-        self.with_read(|db| {
+        self.deletion_resource_counts_labeled("deletion.resource_counts", "read", deletion)
+    }
+
+    pub fn deletion_resource_counts_labeled(
+        &self,
+        operation: &'static str,
+        phase: &'static str,
+        deletion: &str,
+    ) -> Result<Option<holon_domain::DeletionResourceCounts>> {
+        self.with_read_labeled(operation, |db| {
             Ok(db
                 .query_row(
                     "SELECT count(*) FILTER(WHERE status='pending'),
@@ -42,6 +51,7 @@ impl crate::runtime_db::RuntimeDb {
                 )
                 .optional()?)
         })
+        .with_context(|| holon_storage::RuntimeDbReadContext::new(operation, phase))
     }
 }
 
