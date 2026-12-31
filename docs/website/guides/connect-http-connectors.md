@@ -283,6 +283,14 @@ printf '{"account":"acct_9","limit":10}\n' | \
   holon connector call ledger listEntries --agent main --args-stdin
 ```
 
+By default `holon connector call` waits for the connector's
+`request_timeout_ms`; pass `--timeout <DURATION>` (for example `500ms`, `30s`,
+or `2m`) to cap the client wait for one call. Failures before the request is
+sent report `control_request_not_sent`. If a client timeout, EOF, or
+connection error occurs after the request is sent, the in-flight request is
+cancelled on disconnect and the command reports
+`connector_call_result_unknown`; check upstream state before retrying.
+
 Calling an unbound connector or tool returns `403 mcp_grant_denied` without
 sending an upstream request. GraphQL failures return a sanitized
 `502 mcp_transport_error` without exposing upstream error details.

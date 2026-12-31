@@ -1508,7 +1508,7 @@ Agent 的所有订阅。默认输出人类可读摘要，使用 `--json` 时输�
 ```bash
 holon connector list [--agent ID]
 holon connector tools <CONNECTOR_ID> [--agent ID]
-holon connector call <CONNECTOR_ID> <TOOL_NAME> [--arg KEY=VALUE]... [--args-json JSON] [--args-stdin] [--agent ID]
+holon connector call <CONNECTOR_ID> <TOOL_NAME> [--arg KEY=VALUE]... [--args-json JSON] [--args-stdin] [--timeout DURATION] [--agent ID]
 holon connector sessions <CONNECTOR_ID> [--agent ID]
 holon connector session kill <CONNECTOR_ID> <SESSION_KEY>
 holon connector restart-sessions <CONNECTOR_ID>
@@ -1519,7 +1519,7 @@ holon connector restart-sessions <CONNECTOR_ID>
 
 - `list` 返回绑定到目标 Agent 的已启用实例。
 - `tools <CONNECTOR_ID>` 列出该 Agent 的绑定所暴露的工具。
-- `call <CONNECTOR_ID> <TOOL_NAME>` 在宿主上执行已暴露的工具。每个 `--arg KEY=VALUE` 在 `VALUE` 为合法 JSON 字面量（数字、布尔值、数组、对象或 `null`）时按 JSON 解析，否则视为普通字符串。`--args-json` 必须为 JSON 对象；若存在同名键，`--arg` 覆盖 `--args-json` 中的对应键。`--args-stdin` 从标准输入读取一个 JSON 对象，且与 `--arg`、`--args-json` 互斥。
+- `call <CONNECTOR_ID> <TOOL_NAME>` 在宿主上执行已暴露的工具。每个 `--arg KEY=VALUE` 在 `VALUE` 为合法 JSON 字面量（数字、布尔值、数组、对象或 `null`）时按 JSON 解析，否则视为普通字符串。`--args-json` 必须为 JSON 对象；若存在同名键，`--arg` 覆盖 `--args-json` 中的对应键。`--args-stdin` 从标准输入读取一个 JSON 对象，且与 `--arg`、`--args-json` 互斥。默认情况下，调用会等待连接器的 `request_timeout_ms`；可传入 `--timeout <DURATION>`（例如 `500ms`、`30s` 或 `2m`）来限制本次调用的客户端等待时间。请求发送前的失败会报告 `control_request_not_sent`。请求发送后若发生客户端超时、EOF 或连接错误，会在断开连接时取消在途请求，命令会报告 `connector_call_result_unknown`；请先核对上游状态再重试。
 - `sessions <CONNECTOR_ID> [--agent ID]` 列出该连接器当前活跃的池化 MCP 工具会话（可用 `--agent` 过滤）。每项包含 `session_key`、`connector_id`、`scope`、`transport`、`idle`、`in_flight`、`idle_ttl_secs`、`idle_for_secs`、`last_activity_at`、`reuse_count`，以及可选的 `agent_id`、`child_pid` 和 `exclusive_keys`。
 - `session kill <CONNECTOR_ID> <SESSION_KEY>` 按 `session_key` 终止一个活跃的池化会话。空键会被拒绝；未知会话返回 `session_not_found`。
 - `restart-sessions <CONNECTOR_ID>` 驱逐该连接器的全部池化会话，并取消、重建其活跃订阅 worker，同时保留绑定 generation、远端 checkpoint 与连接器配置。返回 `evicted_pooled_sessions`、`stopped_subscription_workers` 与 `restarted_subscription_workers`。
