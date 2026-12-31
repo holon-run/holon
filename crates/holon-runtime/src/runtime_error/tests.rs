@@ -287,6 +287,34 @@ fn sqlite_lock_classification_requires_a_known_transaction_outcome() {
 }
 
 #[test]
+fn sqlite_error_with_read_context_preserves_safe_operation_and_phase() {
+    use anyhow::Context;
+
+    let error = AnyhowError::new(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error {
+            code: rusqlite::ErrorCode::Unknown,
+            extended_code: 1,
+        },
+        Some("private SQL text /secret/runtime.db".into()),
+    ))
+    .context(holon_storage::RuntimeDbReadContext::new(
+        "deletion_response.resource_counts",
+        "read_after_submit",
+    ));
+
+    let descriptor = describe_runtime_error(&error);
+    assert_eq!(descriptor.domain, RuntimeErrorDomain::Storage);
+    assert_eq!(descriptor.code, "runtime_db_error");
+    assert_eq!(
+        descriptor.safe_context["operation"],
+        "deletion_response.resource_counts"
+    );
+    assert_eq!(descriptor.safe_context["phase"], "read_after_submit");
+    let serialized = serde_json::to_string(&descriptor).unwrap();
+    assert!(!serialized.contains("/secret/runtime.db"));
+}
+
+#[test]
 fn sqlite_full_is_retryable_only_after_confirmed_rollback() {
     use crate::runtime_db::persistence::mark_persistence_failure;
 
