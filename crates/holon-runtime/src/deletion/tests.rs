@@ -103,6 +103,15 @@ async fn deletion_response_resource_counts_lock_window_preserves_context_and_rec
         .unwrap();
     drop(blocker);
 
+    let recreated = host
+        .create_public_named_agent(agent_id, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        recreated.identity.incarnation, 2,
+        "same-name recreation must advance the incarnation after the failed response read"
+    );
+
     host.shutdown().await.unwrap();
 }
 
