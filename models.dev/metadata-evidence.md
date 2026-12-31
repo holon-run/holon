@@ -5,6 +5,89 @@ unchanged catalog facts are preserved, not newly certified as vendor hard
 limits. An upstream candidate is evidence to review, not permission to change
 an endpoint, region, subscription entitlement, or runtime output policy.
 
+## Incremental review: 2027-01-01
+
+Pinned payload: SHA-256
+`70fc8abfa3c8d8d1ccde01e0741ee4be7d3ec82dee01eecaa242cc1dd40d7288`,
+7,576,767 bytes, sampled December 31, 2026 20:32 UTC (January 1, 2027
+04:32 Beijing), against main `53cff14cef70`. Pinned refresh (with
+`--supplement-path`): 17 drafted / 65 retained / 1 removed / 137 deferred.
+Coverage stays 619 → 619 routes (zero additions, zero removals); the
+supplement ledger remains 66 models / 17 routes. Validate at the checked-in
+baseline remains valid with 0 stale mappings; `metadata-review.json` is
+unchanged.
+
+The pinned payload contains 10,941 upstream model IDs across 330 providers
+(23 mapped / 307 unmapped). All seventeen drafted candidates repeat
+previously declined classes: five Macaron V1.1 variants, seven OpenAI
+healthcare variants, `gemini-4-argon`, `stepaudio-3-chat`, and three dated
+Volcengine Ark IDs including `kimi-k3-2-flash-261221`. The
+`openai/gpt-realtime-2.1` MissingUpstream removal is rejected a twenty-second
+time; OpenAI's official model page still lists the live 128,000-context /
+32,000-output Realtime-only model and its deprecation table has no row for
+it. The isolated draft also carries retained-entry field drift on fourteen
+models, all declined without same-endpoint evidence:
+
+- Description-only upstream drift: `dashscope/kimi-k3`,
+  `deepseek/deepseek-v4-flash-vision-exp`, `gemini/gemini-flash-latest`, and
+  `moonshot/kimi-k3.1-pro-highspeed`.
+- `dashscope/kimi-k3.1-pro-prime` proposes 1,048,576 context / 1,048,576
+  default and maximum output (plus 996,147 auto-compaction); it stays
+  unknown until the Anthropic-compatible endpoint publishes exact capacity.
+- `gemini/gemini-4-carbon` proposes 65,536 default/maximum output; the route
+  keeps 32,768 under the direct non-streaming GenerateContent long-decode
+  contract, where calls without a continuation token are capped at 32,768.
+- `stepfun/deepseek-v4.1-flash` proposes a 384,000 default output; StepFun's
+  docs were a 404 / JavaScript shell and publish no exact integer, so the
+  unknown default stays.
+- Volcengine drift (`deepseek-v4-flash-ga-260731`,
+  `deepseek-v4-pro-ga-260813`, `doubao-seed-2-1-pro-260628`,
+  `doubao-seed-2-1-turbo-260628`, `doubao-seed-character-260628`,
+  `glm-5-2-260617`, `glm-5-3-flash-260828`) proposes 1,048,576 context /
+  393,216 output on the DeepSeek entries, 262,144 context/output on
+  `doubao-seed-2-1-pro-260628` and `doubao-seed-2-1-turbo-260628`,
+  131,072 context / 32,768 output on `doubao-seed-character-260628`,
+  1,048,576 context / 131,072 output on the GLM entries, and remapped
+  `reasoning_effort_options`. Volcengine's official pages were JavaScript
+  shells this cycle; the existing reviewed capacity and effort fields stay.
+
+- No other capacity fact changes. Kimi Code Plan keeps its **2027-01-12
+  20:00 (UTC+8)** removal for K2.8 Preview / K2.7 Code Highspeed and
+  `k3.2-flash` still lacks output/plan-protocol fields; Moonshot's general
+  API still gives only "planned retirement at the end of December 2026"
+  without an exact effective time, so its routes stay. Tencent Notice 2632
+  keeps **2027-01-22 00:00 Beijing** for `deepseek-v4.1-flash-1017` /
+  `deepseek-v4.1-flash`; Notice 2636 keeps the same-ID `hy4-flash` upgrade;
+  Tencent TokenHub's model and announcement pages returned JavaScript or
+  challenge shells, so the **2027-01-07 00:00 Beijing** removal for
+  `kimi-k2.6` / `kimi-k2.7-code` / `kimi-k2.7-code-highspeed` could not be
+  re-confirmed and the existing record stays. Qianfan's retirement table
+  still has the six **2026-12-31** entries (already removed yesterday) and no
+  2027 additions; Volcengine's JS-shell pages could not re-confirm
+  `glm-5.3` **2027-01-05 14:00 (UTC+8)**, `kimi-k2.8-preview` /
+  `deepseek-v4-flash` **2027-01-06 14:00 (UTC+8)**, or general-Ark
+  `doubao-seed-2-0-pro-260215` **2027-01-22 14:00 (UTC+8)**, so those
+  existing records stay unchanged.
+- OpenAI Codex's model page confirms `gpt-5.6-sol` / `gpt-5.6-terra` picker
+  removal and December 23 automatic thread switching, but no API shutdown
+  and API-key sessions are unaffected; `openai-codex@default` routes stay.
+  `openai/gpt-image-2` retains **2027-02-10** with no Holon route;
+  `claude-opus-4-5-20251101` retains **2027-01-22** with no Holon route;
+  `gemini-3.1-flash-tts-preview` retains **2027-01-30** with no route.
+- Registered Anthropic, Gemini, and xAI routes remain Active/listed with no
+  new retirements or exact-capacity changes. OpenRouter's aggregate
+  `openrouter/auto` 2,000,000 context / 65,536 top-provider completion are
+  not copied. OpenCode Go's live runtime discovery list has 40 IDs (from 42)
+  and still includes `kimi-k3.2-flash`, `gemini-4-argon`, and `grok-4.7`;
+  absent `hy3`, `beam-free`, and `muse-spark-*` remain unconfirmed, and
+  discovery limits are not copied. Mistral, Venice, Fireworks, and Together
+  remain unreachable (TLS reset / 401 / 403) and unconfirmed rather than
+  retired; Cohere's official model page shows 28 Live models and no Holon
+  route; Copilot still lists Grok 4.5. DashScope `glm-5.2-fast-preview`
+  stays deferred, and Zhipu Coding Plan `glm-5.4`, DashScope Token Plan,
+  MiniMax M Plan, StepFun `stepaudio-3-chat`, BytePlus, Xiaomi Token Plan,
+  and the builtin-capacity candidates keep their existing decisions.
+
 ## Incremental review: 2026-12-31
 
 Pinned payload: SHA-256
