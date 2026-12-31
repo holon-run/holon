@@ -99,3 +99,65 @@ async fn public_https_client_ignores_environment_proxy_in_isolated_subprocess() 
 
     proxy_handle.abort();
 }
+
+#[test]
+fn remote_oauth_redirect_uri_enforces_fixed_non_loopback_https_and_callback_path() {
+    use super::session::{resolve_remote_oauth_redirect_uri, OAuthAuthCodeError};
+
+    assert_eq!(
+        resolve_remote_oauth_redirect_uri("https://holon.example.com")
+            .unwrap()
+            .as_str(),
+        "https://holon.example.com/oauth/callback"
+    );
+    assert_eq!(
+        resolve_remote_oauth_redirect_uri("https://holon.example.com/")
+            .unwrap()
+            .as_str(),
+        "https://holon.example.com/oauth/callback"
+    );
+    assert_eq!(
+        resolve_remote_oauth_redirect_uri("https://holon.example.com:8443/prefix/")
+            .unwrap()
+            .as_str(),
+        "https://holon.example.com:8443/prefix/oauth/callback"
+    );
+
+    for loopback in [
+        "http://127.0.0.1:7878",
+        "https://127.0.0.1:8443",
+        "https://127.0.0.2:8443",
+        "http://localhost:7878",
+        "https://localhost:8443",
+        "https://sub.localhost:8443",
+        "http://[::1]:7878",
+        "https://[::1]:8443",
+    ] {
+        assert!(
+            matches!(
+                resolve_remote_oauth_redirect_uri(loopback),
+                Err(OAuthAuthCodeError::CallbackBaseUrlLoopback)
+            ),
+            "expected loopback rejection for {loopback}"
+        );
+    }
+
+    for non_https in [
+        "",
+        "   ",
+        "not-a-url",
+        "http://holon.example.com",
+        "http://192.168.1.10:7878",
+        "https://user:pass@holon.example.com",
+        "https://holon.example.com?foo=bar",
+        "https://holon.example.com#frag",
+    ] {
+        assert!(
+            matches!(
+                resolve_remote_oauth_redirect_uri(non_https),
+                Err(OAuthAuthCodeError::CallbackBaseUrlHttpsRequired)
+            ),
+            "expected https-required rejection for {non_https:?}"
+        );
+    }
+}

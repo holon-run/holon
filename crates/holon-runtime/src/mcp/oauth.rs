@@ -1,9 +1,11 @@
 //! Shared OAuth 2.0 protocol helpers for remote MCP / HTTP connectors.
 //!
 //! Used by both `holon config credentials oauth` (CLI) and the control-plane
-//! Connector Package OAuth Device Code authorization flow. Keeps discovery,
-//! URL validation, dynamic client registration, device code polling, and
-//! error redaction in one place.
+//! Connector Package OAuth authorization flows (Device Code and Authorization
+//! Code + PKCE). Keeps discovery, URL validation, dynamic client registration,
+//! PKCE session state, device code polling, and error redaction in one place.
+
+pub mod session;
 
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
@@ -766,6 +768,29 @@ pub async fn discover(
 impl OAuthProvider {
     pub fn supports_device_code(&self) -> bool {
         self.device.is_some()
+    }
+
+    pub fn supports_public_client(&self) -> bool {
+        self.auth_methods
+            .as_ref()
+            .is_none_or(|methods| methods.iter().any(|method| method == "none"))
+    }
+
+    /// Whether this discovered OAuth provider supports headless Authorization
+    /// Code + PKCE S256 using public dynamic client registration (no
+    /// preconfigured client_id/secret).
+    pub fn supports_authorization_code_gui(&self) -> bool {
+        self.authorize.is_some()
+            && self.register.is_some()
+            && self.supports_public_client()
+            && self
+                .response_types_supported
+                .as_ref()
+                .is_none_or(|types| types.iter().any(|item| item == "code"))
+            && self
+                .grant_types_supported
+                .as_ref()
+                .is_none_or(|grants| grants.iter().any(|grant| grant == "authorization_code"))
     }
 
     pub fn supports_response_type(&self, response_type: &str) -> bool {

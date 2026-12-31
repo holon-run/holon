@@ -19349,6 +19349,200 @@
         "title": "PackageListResponse",
         "type": "object"
       },
+      "ConnectorPackageOAuthAuthCodeCapabilitiesResponse": {
+        "properties": {
+          "callback_base_url_is_loopback": {
+            "description": "Whether the host's configured `callback_base_url` targets a loopback\n address (`localhost`, `127.0.0.1`, or `::1`).",
+            "type": "boolean"
+          },
+          "callback_configured": {
+            "description": "Whether the host has a valid non-loopback HTTPS `callback_base_url`\n configured for remote Web GUI OAuth callbacks.",
+            "type": "boolean"
+          },
+          "issuer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider_supported": {
+            "description": "Whether the installed package's OAuth authorization server supports\n Authorization Code + PKCE S256 with public dynamic client registration.",
+            "type": "boolean"
+          },
+          "redirect_uri": {
+            "description": "Fixed redirect URI derived exclusively from `callback_base_url` +\n `/oauth/callback` when `callback_configured` is `true`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scopes_supported": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "supported": {
+            "description": "Whether both the provider supports Authorization Code + PKCE S256 with\n public dynamic client registration AND the host has a valid\n deployer-configured non-loopback HTTPS `callback_base_url`.",
+            "type": "boolean"
+          },
+          "unavailable_code": {
+            "description": "Stable diagnostic code explaining why authorization-code login cannot\n be started when `supported` is `false`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unavailable_reason": {
+            "description": "Human-readable guidance when `supported` is `false`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "supported",
+          "provider_supported",
+          "callback_configured",
+          "callback_base_url_is_loopback"
+        ],
+        "title": "PackageOAuthAuthCodeCapabilitiesResponse",
+        "type": "object"
+      },
+      "ConnectorPackageOAuthAuthCodeCompleteRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "authorization_response": {
+            "description": "Full callback URL copied from the browser address bar, or a raw\n authorization code.",
+            "type": "string"
+          },
+          "profile": {
+            "description": "OAuth credential profile ID associated with the session.",
+            "type": "string"
+          },
+          "session_id": {
+            "description": "One-time session handle returned by `oauth/authorization-code/start`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "profile",
+          "authorization_response"
+        ],
+        "title": "PackageOAuthAuthCodeCompleteRequest",
+        "type": "object"
+      },
+      "ConnectorPackageOAuthAuthCodeCompleteResponse": {
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "reload_generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ok",
+          "profile",
+          "kind",
+          "configured",
+          "scopes",
+          "reload_generation"
+        ],
+        "title": "PackageOAuthAuthCodeCompleteResponse",
+        "type": "object"
+      },
+      "ConnectorPackageOAuthAuthCodeStartRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "description": "New OAuth credential profile ID to create upon successful authorization.",
+            "type": "string"
+          },
+          "scopes": {
+            "default": [],
+            "description": "Optional OAuth scopes to request during authorization.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "profile"
+        ],
+        "title": "PackageOAuthAuthCodeStartRequest",
+        "type": "object"
+      },
+      "ConnectorPackageOAuthAuthCodeStartResponse": {
+        "properties": {
+          "authorization_url": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "redirect_uri": {
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "session_id",
+          "profile",
+          "authorization_url",
+          "redirect_uri",
+          "scopes",
+          "expires_at"
+        ],
+        "title": "PackageOAuthAuthCodeStartResponse",
+        "type": "object"
+      },
       "ConnectorPackageOAuthDeviceCancelResponse": {
         "properties": {
           "cancelled": {
@@ -59529,6 +59723,170 @@
           }
         ],
         "summary": "Export connector package files",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connector-packages/{source}/{id}/{version}/oauth/authorization-code": {
+      "get": {
+        "description": "Discover whether an installed OAuth connector package supports Authorization Code + PKCE S256 with public dynamic client registration and whether the host has a valid deployer-configured non-loopback HTTPS callback_base_url. Read-only; never registers clients, writes sessions, creates credentials, or modifies configuration.",
+        "operationId": "getConnectorPackageOAuthAuthorizationCodeCapabilities",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorPackageOAuthAuthCodeCapabilitiesResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Check connector package OAuth Authorization Code support",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connector-packages/{source}/{id}/{version}/oauth/authorization-code/complete": {
+      "post": {
+        "description": "Validate a pasted full OAuth callback URL or raw authorization code against the persisted single-use PKCE session, consume the session atomically under the shared credential store lock before token exchange, exchange the code with the PKCE verifier, and persist the new OAuth credential profile.",
+        "operationId": "completeConnectorPackageOAuthAuthorizationCodeLogin",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorPackageOAuthAuthCodeCompleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorPackageOAuthAuthCodeCompleteResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Complete connector package OAuth Authorization Code login",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/connector-packages/{source}/{id}/{version}/oauth/authorization-code/start": {
+      "post": {
+        "description": "Start a headless Authorization Code + PKCE S256 login session for an installed OAuth connector package using the host's fixed deployer-configured non-loopback HTTPS callback_base_url plus /oauth/callback. Persists a single-use 15-minute session in oauth_sessions and returns the authorization URL, session handle, expiry, and fixed redirect URI.",
+        "operationId": "startConnectorPackageOAuthAuthorizationCodeLogin",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorPackageOAuthAuthCodeStartRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorPackageOAuthAuthCodeStartResponse"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Start connector package OAuth Authorization Code login",
         "tags": [
           "control"
         ]

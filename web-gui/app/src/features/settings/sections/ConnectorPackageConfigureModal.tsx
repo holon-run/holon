@@ -79,6 +79,48 @@ type OAuthDeviceLoginState =
   | { status: "expired"; profile: string; error: string }
   | { status: "failed"; profile: string; error: string };
 
+type OAuthAuthCodeCapabilityState =
+  | { status: "idle" }
+  | { status: "checking" }
+  | {
+      status: "supported";
+      redirectUri: string;
+      issuer?: string | null;
+      scopesSupported?: string[];
+    }
+  | {
+      status: "callback_unavailable";
+      callbackBaseUrlIsLoopback: boolean;
+      unavailableCode?: string | null;
+      unavailableReason?: string | null;
+    }
+  | { status: "unsupported" };
+
+type OAuthAuthCodeLoginState =
+  | { status: "idle" }
+  | { status: "starting"; profile: string }
+  | {
+      status: "waiting";
+      profile: string;
+      sessionId: string;
+      authorizationUrl: string;
+      redirectUri: string;
+      expiresAt: string;
+      error?: string;
+    }
+  | {
+      status: "completing";
+      profile: string;
+      sessionId: string;
+      authorizationUrl: string;
+      redirectUri: string;
+      expiresAt: string;
+    }
+  | { status: "completed"; profile: string }
+  | { status: "expired"; profile: string; error: string }
+  | { status: "denied"; profile: string; error: string }
+  | { status: "failed"; profile: string; error: string };
+
 interface ActiveDeviceLoginSession {
   jobId: string;
   profile: string;
@@ -191,6 +233,14 @@ export function ConnectorPackageConfigureModal({
   const deviceScopesEditedRef = useRef(false);
   const deviceRedirectEditedRef = useRef(false);
 
+  const [authCodeCapability, setAuthCodeCapability] = useState<OAuthAuthCodeCapabilityState>({
+    status: "idle",
+  });
+  const [authCodeLogin, setAuthCodeLogin] = useState<OAuthAuthCodeLoginState>({ status: "idle" });
+  const [authCodeScopes, setAuthCodeScopes] = useState("");
+  const [authCodeCallbackInput, setAuthCodeCallbackInput] = useState("");
+  const [authCodeUrlCopied, setAuthCodeUrlCopied] = useState(false);
+
   const activeDeviceSessionRef = useRef<ActiveDeviceLoginSession | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null);
   const unmountedRef = useRef(false);
@@ -253,14 +303,63 @@ export function ConnectorPackageConfigureModal({
     };
   }, [canProbeOAuthDevice, client, pkg.id, pkg.source, pkg.version]);
 
+  useEffect(() => {
+    setAuthCodeLogin({ status: "idle" });
+    setAuthCodeScopes("");
+    setAuthCodeCallbackInput("");
+    setAuthCodeUrlCopied(false);
+    if (!canProbeOAuthDevice || !client || deviceCapability !== "unsupported") {
+      setAuthCodeCapability({ status: "idle" });
+      return;
+    }
+    const controller = new AbortController();
+    let active = true;
+    setAuthCodeCapability({ status: "checking" });
+    void client
+      .getConnectorPackageOAuthAuthorizationCodeCapabilities(pkg.source, pkg.id, pkg.version, {
+        signal: controller.signal,
+      })
+      .then((result) => {
+        if (!active) return;
+        if (result.supported && result.redirectUri) {
+          setAuthCodeCapability({
+            status: "supported",
+            redirectUri: result.redirectUri,
+            issuer: result.issuer,
+            scopesSupported: result.scopesSupported,
+          });
+        } else if (result.providerSupported && !result.callbackConfigured) {
+          setAuthCodeCapability({
+            status: "callback_unavailable",
+            callbackBaseUrlIsLoopback: result.callbackBaseUrlIsLoopback,
+            unavailableCode: result.unavailableCode,
+            unavailableReason: result.unavailableReason,
+          });
+        } else {
+          setAuthCodeCapability({ status: "unsupported" });
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setAuthCodeCapability({ status: "unsupported" });
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [canProbeOAuthDevice, client, deviceCapability, pkg.id, pkg.source, pkg.version]);
+
   const profileOptions = new Set(profiles.map((profile) => profile.profile));
   if (credentialProfile) profileOptions.add(credentialProfile);
 
   const deviceLoginInFlight =
     deviceLogin.status === "starting" || deviceLogin.status === "waiting" || deviceCancelling;
+  const authCodeLoginInFlight =
+    authCodeLogin.status === "starting" || authCodeLogin.status === "completing";
   const busy = saving || credentialSaving;
-  const formBusy = busy || deviceLoginInFlight;
-  const closeBlocked = busy || deviceLogin.status === "starting" || deviceCancelling;
+  const formBusy = busy || deviceLoginInFlight || authCodeLoginInFlight;
+  const closeBlocked =
+    busy || deviceLogin.status === "starting" || deviceCancelling || authCodeLoginInFlight;
 
   const applyDeviceJobState = useCallback(
     async (
@@ -503,6 +602,145 @@ export function ConnectorPackageConfigureModal({
     }
   }
 
+  async function handleStartAuthCodeLogin() {
+    if (!client) return;
+    const profile = newProfileId.trim();
+    setCredentialError(undefined);
+    setCredentialStatus(undefined);
+    setAuthCodeUrlCopied(false);
+    setAuthCodeCallbackInput("");
+    if (!profile) {
+      setCredentialError(t("settings.connectors.package.profileIdRequired"));
+      return;
+    }
+    if (credentialStore.profiles.some((item) => item.profile === profile)) {
+      setCredentialError(t("settings.connectors.package.profileExists"));
+      return;
+    }
+    setAuthCodeLogin({ status: "starting", profile });
+    try {
+      const scopes = authCodeScopes
+        .split(/\s+/)
+        .map((item) => item.trim())
+        .filter(Boolean);
+      const started = await client.startConnectorPackageOAuthAuthorizationCodeLogin(
+        pkg.source,
+        pkg.id,
+        pkg.version,
+        {
+          profile,
+          scopes,
+        },
+      );
+      if (unmountedRef.current) return;
+      setAuthCodeLogin({
+        status: "waiting",
+        profile: started.profile || profile,
+        sessionId: started.sessionId,
+        authorizationUrl: started.authorizationUrl,
+        redirectUri: started.redirectUri,
+        expiresAt: started.expiresAt,
+      });
+    } catch (error) {
+      if (unmountedRef.current) return;
+      setAuthCodeLogin({
+        status: "failed",
+        profile,
+        error:
+          error instanceof Error
+            ? error.message
+            : t("settings.connectors.package.oauthAuthCodeFailed"),
+      });
+    }
+  }
+
+  async function handleCompleteAuthCodeLogin() {
+    if (!client || authCodeLogin.status !== "waiting") return;
+    const authorizationResponse = authCodeCallbackInput.trim();
+    if (!authorizationResponse) {
+      setAuthCodeLogin({
+        ...authCodeLogin,
+        error: t("settings.connectors.package.oauthAuthCodeCallbackRequired"),
+      });
+      return;
+    }
+    const { profile, sessionId, authorizationUrl, redirectUri, expiresAt } = authCodeLogin;
+    setAuthCodeLogin({
+      status: "completing",
+      profile,
+      sessionId,
+      authorizationUrl,
+      redirectUri,
+      expiresAt,
+    });
+    try {
+      const completed = await client.completeConnectorPackageOAuthAuthorizationCodeLogin(
+        pkg.source,
+        pkg.id,
+        pkg.version,
+        {
+          sessionId,
+          profile,
+          authorizationResponse,
+        },
+      );
+      if (unmountedRef.current) return;
+      setAuthCodeCallbackInput("");
+      const savedProfile = completed.profile || profile;
+      try {
+        await onRefreshCredentials?.();
+      } catch {
+        // The profile is already persisted on the host; still select it.
+      }
+      if (unmountedRef.current) return;
+      setCredentialProfile(savedProfile);
+      setAuthCodeLogin({ status: "completed", profile: savedProfile });
+    } catch (error) {
+      if (unmountedRef.current) return;
+      const code = (error as { code?: string } | null)?.code;
+      const message =
+        error instanceof Error
+          ? error.message
+          : t("settings.connectors.package.oauthAuthCodeFailed");
+      if (code === "oauth_session_expired") {
+        setAuthCodeCallbackInput("");
+        setAuthCodeLogin({
+          status: "expired",
+          profile,
+          error: message || t("settings.connectors.package.oauthAuthCodeExpired"),
+        });
+      } else if (code === "oauth_authorization_denied") {
+        setAuthCodeCallbackInput("");
+        setAuthCodeLogin({
+          status: "denied",
+          profile,
+          error: message || t("settings.connectors.package.oauthAuthCodeDenied"),
+        });
+      } else if (
+        code === "oauth_session_not_found" ||
+        code === "oauth_token_exchange_failed" ||
+        code === "credential_profile_exists"
+      ) {
+        setAuthCodeCallbackInput("");
+        setAuthCodeLogin({
+          status: "failed",
+          profile,
+          error: message,
+        });
+      } else {
+        setAuthCodeLogin({
+          status: "waiting",
+          profile,
+          sessionId,
+          authorizationUrl,
+          redirectUri,
+          expiresAt,
+          error: message,
+        });
+      }
+    }
+  }
+
   function handleModalClose() {
     if (closeBlocked) return;
     clearPollTimer();
@@ -589,7 +827,7 @@ export function ConnectorPackageConfigureModal({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (deviceLoginInFlight) return;
+    if (deviceLoginInFlight || authCodeLoginInFlight) return;
     setFormError(undefined);
     const built = mcpPackage
       ? buildMcpPackageInstanceDefinition({
@@ -1121,6 +1359,243 @@ export function ConnectorPackageConfigureModal({
                               {deviceLogin.status === "idle"
                                 ? t("settings.connectors.package.oauthDeviceStartAction")
                                 : t("settings.connectors.package.oauthDeviceRetryAction")}
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              disabled={busy}
+                              onClick={onOpenCredentials}
+                            >
+                              {t("settings.connectors.package.openCredentialsAction")}
+                            </Button>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                    {deviceCapability === "unsupported" && authCodeCapability.status === "checking" ? (
+                      <p className="settings-muted">
+                        {t("settings.connectors.package.oauthAuthCodeChecking")}
+                      </p>
+                    ) : null}
+                    {deviceCapability === "unsupported" &&
+                    authCodeCapability.status === "callback_unavailable" ? (
+                      <div className="settings-callout settings-section-stack" role="status">
+                        <strong>
+                          {t("settings.connectors.package.oauthAuthCodeUnavailableHeading")}
+                        </strong>
+                        <p className="settings-muted">
+                          {authCodeCapability.callbackBaseUrlIsLoopback
+                            ? t("settings.connectors.package.oauthAuthCodeLoopbackGuidance")
+                            : t("settings.connectors.package.oauthAuthCodeHttpsRequiredGuidance")}
+                        </p>
+                        <div className="settings-inline-actions">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            disabled={busy}
+                            onClick={onOpenCredentials}
+                          >
+                            {t("settings.connectors.package.openCredentialsAction")}
+                          </Button>
+                        </div>
+                      </div>
+                    ) : null}
+                    {deviceCapability === "unsupported" && authCodeCapability.status === "supported" ? (
+                      <div className="settings-callout settings-section-stack">
+                        <strong>{t("settings.connectors.package.oauthAuthCodeHeading")}</strong>
+                        <p className="settings-muted">
+                          {t("settings.connectors.package.oauthAuthCodeHint")}
+                        </p>
+                        <p className="settings-muted">
+                          <span>
+                            {t("settings.connectors.package.oauthAuthCodeRedirectUriLabel")}:{" "}
+                          </span>
+                          <code>{authCodeCapability.redirectUri}</code>
+                        </p>
+                        <p className="settings-muted">
+                          {t("settings.connectors.package.oauthAuthCodeRedirectUriHint")}
+                        </p>
+                        {credentialError ? (
+                          <div className="settings-error-banner">{credentialError}</div>
+                        ) : null}
+                        {authCodeLogin.status === "denied" ||
+                        authCodeLogin.status === "expired" ||
+                        authCodeLogin.status === "failed" ? (
+                          <div className="settings-error-banner" role="alert">
+                            {authCodeLogin.error}
+                          </div>
+                        ) : null}
+                        {authCodeLogin.status === "completed" ? (
+                          <p className="settings-muted" role="status">
+                            {t("settings.connectors.package.oauthAuthCodeCompleted", {
+                              profile: authCodeLogin.profile,
+                            })}
+                          </p>
+                        ) : null}
+
+                        <div className="connector-form-grid">
+                          <label>
+                            <span>{t("settings.connectors.package.profileIdLabel")}</span>
+                            <input
+                              type="text"
+                              value={newProfileId}
+                              disabled={formBusy || authCodeLogin.status === "waiting"}
+                              placeholder={`${pkg.id}-${pkg.authType}`}
+                              onChange={(event) => setNewProfileId(event.target.value)}
+                            />
+                          </label>
+                        </div>
+
+                        <details className="connector-disclosure">
+                          <summary>{t("settings.connectors.package.oauthDeviceAdvancedToggle")}</summary>
+                          <div className="connector-disclosure-body settings-section-stack">
+                            <div className="connector-form-grid">
+                              <label>
+                                <span>{t("settings.connectors.package.oauthDeviceScopesLabel")}</span>
+                                <input
+                                  type="text"
+                                  value={authCodeScopes}
+                                  disabled={formBusy || authCodeLogin.status === "waiting"}
+                                  placeholder={t(
+                                    "settings.connectors.package.oauthDeviceScopesPlaceholder",
+                                  )}
+                                  onChange={(event) => setAuthCodeScopes(event.target.value)}
+                                />
+                              </label>
+                            </div>
+                          </div>
+                        </details>
+
+                        {authCodeLogin.status === "starting" ? (
+                          <p className="settings-muted" role="status">
+                            {t("settings.connectors.package.oauthAuthCodeStarting")}
+                          </p>
+                        ) : null}
+
+                        {authCodeLogin.status === "waiting" ||
+                        authCodeLogin.status === "completing" ? (
+                          <div className="settings-device-login-panel" role="status">
+                            {authCodeLogin.status === "waiting" && authCodeLogin.error ? (
+                              <div className="settings-error-banner" role="alert">
+                                {authCodeLogin.error}
+                              </div>
+                            ) : null}
+                            <p className="settings-muted">
+                              <span>
+                                {t("settings.connectors.package.oauthAuthCodeAuthorizationUrlLabel")}
+                                :{" "}
+                              </span>
+                              <code>{authCodeLogin.authorizationUrl}</code>
+                            </p>
+                            <p className="settings-muted">
+                              <span>
+                                {t("settings.connectors.package.oauthAuthCodeExpiresAtLabel")}:{" "}
+                              </span>
+                              <code>{authCodeLogin.expiresAt}</code>
+                            </p>
+                            <div className="settings-inline-actions">
+                              {safeVerificationUrl(authCodeLogin.authorizationUrl) ? (
+                                <Button
+                                  type="button"
+                                  variant="secondary"
+                                  onClick={() => {
+                                    const target = safeVerificationUrl(
+                                      authCodeLogin.authorizationUrl,
+                                    );
+                                    if (target) {
+                                      window.open(target, "_blank", "noopener,noreferrer");
+                                    }
+                                  }}
+                                >
+                                  {t("settings.connectors.package.oauthAuthCodeOpenAuthorizationAction")}{" "}
+                                  <ArrowRight size={14} aria-hidden="true" />
+                                </Button>
+                              ) : null}
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                onClick={() => {
+                                  if (navigator.clipboard?.writeText) {
+                                    void navigator.clipboard
+                                      .writeText(authCodeLogin.authorizationUrl)
+                                      .then(() => setAuthCodeUrlCopied(true))
+                                      .catch(() => {});
+                                  }
+                                }}
+                              >
+                                {authCodeUrlCopied ? (
+                                  <Check size={14} aria-hidden="true" />
+                                ) : (
+                                  <Copy size={14} aria-hidden="true" />
+                                )}
+                                {authCodeUrlCopied
+                                  ? t("settings.connectors.package.oauthAuthCodeUrlCopied")
+                                  : t(
+                                      "settings.connectors.package.oauthAuthCodeCopyAuthorizationUrlAction",
+                                    )}
+                              </Button>
+                            </div>
+                            <label>
+                              <span>
+                                {t("settings.connectors.package.oauthAuthCodeCallbackInputLabel")}
+                              </span>
+                              <input
+                                type="text"
+                                autoComplete="off"
+                                value={authCodeCallbackInput}
+                                disabled={authCodeLogin.status === "completing"}
+                                placeholder={t(
+                                  "settings.connectors.package.oauthAuthCodeCallbackInputPlaceholder",
+                                )}
+                                onChange={(event) => setAuthCodeCallbackInput(event.target.value)}
+                              />
+                            </label>
+                            <p className="settings-muted">
+                              {t("settings.connectors.package.oauthAuthCodeCallbackInputHint")}
+                            </p>
+                            <div className="settings-inline-actions">
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                disabled={authCodeLogin.status === "completing"}
+                                onClick={() => void handleCompleteAuthCodeLogin()}
+                              >
+                                <KeyRound size={14} aria-hidden="true" />
+                                {authCodeLogin.status === "completing"
+                                  ? t("settings.connectors.package.oauthAuthCodeCompleting")
+                                  : t("settings.connectors.package.oauthAuthCodeCompleteAction")}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                disabled={authCodeLogin.status === "completing"}
+                                onClick={() => {
+                                  setAuthCodeCallbackInput("");
+                                  setAuthCodeUrlCopied(false);
+                                  setAuthCodeLogin({ status: "idle" });
+                                }}
+                              >
+                                {t("settings.connectors.package.oauthAuthCodeResetAction")}
+                              </Button>
+                            </div>
+                          </div>
+                        ) : null}
+
+                        {authCodeLogin.status === "idle" ||
+                        authCodeLogin.status === "denied" ||
+                        authCodeLogin.status === "expired" ||
+                        authCodeLogin.status === "failed" ? (
+                          <div className="settings-inline-actions">
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              disabled={busy}
+                              onClick={() => void handleStartAuthCodeLogin()}
+                            >
+                              <KeyRound size={14} aria-hidden="true" />
+                              {authCodeLogin.status === "idle"
+                                ? t("settings.connectors.package.oauthAuthCodeStartAction")
+                                : t("settings.connectors.package.oauthAuthCodeRetryAction")}
                             </Button>
                             <Button
                               type="button"

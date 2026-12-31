@@ -1500,6 +1500,37 @@ HTTP 绑定凭据 profile，且不会启动子进程。撤销（`allow_launch: f
 
 从本地仓库移除一个已安装包，并返回 `{ source, id, version, removed }`。只要有连接器实例仍引用该精确版本，就以 `409 package_in_use` 失败。绝不会删除凭据 profile。
 
+**`GET /api/control/connector-packages/:source/:id/:version/oauth/authorization-code`** — 检查 OAuth 授权码（PKCE）支持
+
+针对已安装的 `auth: oauth` 包（不含 MCP stdio 包）的只读能力探测。返回 `{ supported, provider_supported, callback_configured, callback_base_url_is_loopback, redirect_uri?, unavailable_code?, unavailable_reason?, issuer?, scopes_supported? }`。仅当授权服务器支持 Authorization Code + PKCE（`S256`）及公开动态客户端注册，且宿主机配置了非 loopback 的 HTTPS `callback_base_url` 时，`supported` 才为 `true`。不会注册客户端、不会写入会话或凭据，也不会信任浏览器 `Host`/`Origin` 请求头。
+
+**`POST /api/control/connector-packages/:source/:id/:version/oauth/authorization-code/start`** — 发起 OAuth 授权码（PKCE）登录
+
+使用仅由宿主机受控非 loopback HTTPS `callback_base_url` 与固定路径 `/oauth/callback` 组成的固定 `redirect_uri`，在共享 `$HOLON_HOME/oauth_sessions` 目录中创建 15 分钟有效的一次性 PKCE（`S256`）会话。请求体：
+
+```json
+{
+  "profile": "membase-oauth",
+  "scopes": ["read", "write"]
+}
+```
+
+请求体拒绝未知字段（如 `redirect_uri`，返回 `422 invalid_json`）。宿主机 `callback_base_url` 为 loopback 时返回 `400 oauth_callback_base_url_loopback`，未配置或非 HTTPS 时返回 `400 oauth_callback_base_url_https_required`，凭据配置已存在时返回 `409 credential_profile_exists`。成功返回 `200`（`Cache-Control: no-store`）与 `{ ok, session_id, profile, authorization_url, redirect_uri, scopes, expires_at }`。
+
+**`POST /api/control/connector-packages/:source/:id/:version/oauth/authorization-code/complete`** — 完成 OAuth 授权码（PKCE）登录
+
+使用从浏览器粘贴的完整回调 URL（或原始授权码）完成待处理的一次性 PKCE 会话。请求体：
+
+```json
+{
+  "session_id": "<32-hex-session-id>",
+  "profile": "membase-oauth",
+  "authorization_response": "https://holon.example.com/oauth/callback?code=...&state=..."
+}
+```
+
+复用 CLI 共享的 `CredentialStoreLock`、`oauth_sessions` 目录、15 分钟 TTL、redirect URI / `state` / `iss` / 拒绝授权校验，以及在 token 交换前执行的一次性消费（即使交换失败也消费）。负例映射为稳定可诊断错误码（`oauth_session_not_found`、`oauth_session_expired`、`oauth_session_profile_mismatch`、`oauth_session_resource_mismatch`、`oauth_redirect_uri_mismatch`、`oauth_state_mismatch`、`oauth_issuer_mismatch`、`oauth_authorization_denied`、`oauth_invalid_authorization_response`、`oauth_token_exchange_failed`、`credential_profile_exists`），且不回显 token、verifier 或上游错误体。成功返回 `200`（`Cache-Control: no-store`）与 `{ ok, profile, kind, configured, scopes, expires_at?, reload_generation }`。
+
 **`GET /api/control/connector-packages/:source/:id/:version/oauth/device`** — 检查 OAuth Device Code 支持
 
 检查已安装的 `auth: oauth` 包（不包含 MCP stdio 包）是否支持 OAuth Device Code 登录：优先使用授权服务器发现到的合法 `device_authorization_endpoint`；仅在其缺失、发现成功且已验证 issuer 与官方远程 MCP OAuth 包声明的 `auth.deviceCode.issuer` 精确一致且元数据未排除 `device_code` 时，才允许使用包声明的补缺设备端点。该路由只读，返回 `{ supported, issuer?, scopes_supported?, default_scopes?, default_registration_redirect_uri? }`，不会注册客户端、不会向补缺端点发请求、不会创建凭据，也不会修改连接器配置。`default_scopes` 与 `default_registration_redirect_uri` 仅针对匹配 `auth.deviceCode` 的已校验官方包返回。

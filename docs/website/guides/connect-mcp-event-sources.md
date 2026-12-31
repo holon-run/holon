@@ -202,10 +202,26 @@ For all package commands and confirmation flags, see
 
   - **Remote MCP OAuth in the Web GUI:** when you add an `oauth` connector
     package, including a Remote MCP package, from the Web GUI catalog, the
-    configuration dialog can create and select the OAuth profile through
-    Device Code if the server advertises `device_authorization_endpoint`. You
-    can still select an existing host OAuth profile, or create one with the CLI
-    commands above when the provider does not support Device Code.
+    configuration dialog can create and select the OAuth profile in two ways:
+    - **Device Code:** used automatically when the server advertises
+      `device_authorization_endpoint` (or a verified official package declares
+      a matching `auth.deviceCode` fallback).
+    - **Authorization Code + PKCE (headless paste-callback flow):** used when
+      Device Code is unavailable and the authorization server supports
+      Authorization Code + PKCE (`S256`) with public dynamic client
+      registration (such as `membase-mcp`). For remote Web GUI sessions, the
+      Holon host derives a fixed redirect URI exclusively from its
+      deployer-configured non-loopback HTTPS `HOLON_CALLBACK_BASE_URL` plus
+      `/oauth/callback` (browser `Host`/`Origin`, GUI requests, and package
+      manifests cannot alter it); pre-register `<HOLON_CALLBACK_BASE_URL>/oauth/callback`
+      with the OAuth provider if required. After opening the authorization URL
+      in your browser and approving access, paste the full redirected callback
+      URL (or raw authorization code) into the dialog to complete the
+      single-use 15-minute PKCE session. When `callback_base_url` is
+      loopback-only or non-HTTPS, the GUI reports the reason and guides you to
+      configure an HTTPS `HOLON_CALLBACK_BASE_URL` or run `holon config
+      credentials oauth login` directly on the Holon host.
+    You can still select an existing host OAuth profile at any time.
 
   - **Manage OAuth credentials:** force a refresh when a refresh token is
     stored with `holon config credentials oauth refresh <PROFILE>`, or remove

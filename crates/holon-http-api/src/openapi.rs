@@ -1,9 +1,12 @@
 use crate::http::connector_packages::{
     CatalogListResponse, PackageExportResponse, PackageImportRequest, PackageImportResponse,
     PackageInstallRequest, PackageInstallResponse, PackageListResponse,
-    PackageOAuthDeviceCancelResponse, PackageOAuthDeviceCapabilitiesResponse,
-    PackageOAuthDeviceStartRequest, PackageOAuthDeviceStartResponse, PackageSwitchRequest,
-    PackageSwitchResponse, PackageUninstallResponse,
+    PackageOAuthAuthCodeCapabilitiesResponse, PackageOAuthAuthCodeCompleteRequest,
+    PackageOAuthAuthCodeCompleteResponse, PackageOAuthAuthCodeStartRequest,
+    PackageOAuthAuthCodeStartResponse, PackageOAuthDeviceCancelResponse,
+    PackageOAuthDeviceCapabilitiesResponse, PackageOAuthDeviceStartRequest,
+    PackageOAuthDeviceStartResponse, PackageSwitchRequest, PackageSwitchResponse,
+    PackageUninstallResponse,
 };
 use crate::http::connectors::{
     ConnectorBindingRemoveRequest, ConnectorBindingRemoveResponse, ConnectorBindingUpsertRequest,
@@ -165,6 +168,26 @@ fn component_schemas() -> Map<String, Value> {
     schemas.insert(
         "ConnectorPackageExportResponse".into(),
         component_schema::<PackageExportResponse>(),
+    );
+    schemas.insert(
+        "ConnectorPackageOAuthAuthCodeCapabilitiesResponse".into(),
+        component_schema::<PackageOAuthAuthCodeCapabilitiesResponse>(),
+    );
+    schemas.insert(
+        "ConnectorPackageOAuthAuthCodeStartRequest".into(),
+        component_schema::<PackageOAuthAuthCodeStartRequest>(),
+    );
+    schemas.insert(
+        "ConnectorPackageOAuthAuthCodeStartResponse".into(),
+        component_schema::<PackageOAuthAuthCodeStartResponse>(),
+    );
+    schemas.insert(
+        "ConnectorPackageOAuthAuthCodeCompleteRequest".into(),
+        component_schema::<PackageOAuthAuthCodeCompleteRequest>(),
+    );
+    schemas.insert(
+        "ConnectorPackageOAuthAuthCodeCompleteResponse".into(),
+        component_schema::<PackageOAuthAuthCodeCompleteResponse>(),
     );
     schemas.insert(
         "ConnectorPackageOAuthDeviceCapabilitiesResponse".into(),

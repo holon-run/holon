@@ -42,6 +42,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod oauth_auth_code;
+pub(crate) use oauth_auth_code::{
+    oauth_auth_code_capabilities, oauth_auth_code_complete, oauth_auth_code_start,
+};
+pub use oauth_auth_code::{
+    PackageOAuthAuthCodeCapabilitiesResponse, PackageOAuthAuthCodeCompleteRequest,
+    PackageOAuthAuthCodeCompleteResponse, PackageOAuthAuthCodeStartRequest,
+    PackageOAuthAuthCodeStartResponse,
+};
+
 mod oauth_device;
 pub(crate) use oauth_device::{
     oauth_device_cancel, oauth_device_capabilities, oauth_device_start, ConnectorOAuthDeviceJobs,
@@ -1812,6 +1822,8 @@ mod categories_tests;
 mod mcp_stdio_tests;
 #[cfg(test)]
 mod multi_protocol_tests;
+#[cfg(test)]
+mod oauth_auth_code_tests;
 #[cfg(test)]
 mod oauth_device_tests;
 #[cfg(test)]
