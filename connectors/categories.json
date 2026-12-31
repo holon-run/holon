@@ -5,6 +5,7 @@
     "slack",
     "todoist-mcp",
     "readwise-mcp",
+    "membase-mcp",
     "playwright-mcp",
     "chrome-devtools-mcp",
     "context7-mcp",
@@ -229,6 +230,9 @@
       "communication"
     ],
     "readwise-mcp": [
+      "productivity"
+    ],
+    "membase-mcp": [
       "productivity"
     ]
   }

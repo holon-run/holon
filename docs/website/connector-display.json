@@ -200,6 +200,16 @@
         "summary": "使用访问令牌连接 matrix.org 客户端接口，支持房间状态读取、历史消息拉取与发言。"
       }
     },
+    "membase-mcp": {
+      "zh-CN": {
+        "summary": "通过官方 Membase 托管 MCP 服务检索、写入与整理个人跨应用长期记忆（支持 OAuth 认证与刷新令牌）。",
+        "note": "写入需要 Read & write consent；删除类工具（forget_*/delete_*）无法由 MCP consent token 直接执行，需用户在 Membase app 确认。"
+      },
+      "en": {
+        "summary": "Search, add, and organize personal cross-app long-term memory through the official Membase hosted MCP server (OAuth with refresh tokens).",
+        "note": "Writes need a Read & write consent; removal tools (forget_*/delete_*) from an MCP consent token only ask the owner to confirm in the Membase app."
+      }
+    },
     "mempool-space": {
       "zh-CN": {
         "summary": "mempool.space 比特币公共接口，免认证查询内存池状态、手续费估算、地址交易与闪电网络数据。"

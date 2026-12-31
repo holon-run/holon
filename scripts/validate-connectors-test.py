@@ -202,6 +202,7 @@ class CatalogValidationTests(unittest.TestCase):
                             "kucoin-public",
                             "lifi-mcp",
                             "matrix",
+                            "membase-mcp",
                             "mempool-space",
                             "microsandbox-mcp",
                             "moralis",
