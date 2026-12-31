@@ -522,6 +522,10 @@ impl OAuthSession {
 /// credential store lock held across validation, single-use session
 /// consumption, token exchange, and credential persistence so a concurrent
 /// logout or completion cannot interleave and leave a resurrected profile.
+///
+/// Lock ownership moves into each `spawn_blocking` phase and returns with its
+/// result, so cancelling the outer future while a blocking load/consume or
+/// credential-save task is already running never releases the lock early.
 #[allow(clippy::too_many_arguments)]
 pub async fn complete_authorization_code_session(
     credential_path: &Path,
@@ -533,24 +537,18 @@ pub async fn complete_authorization_code_session(
     http: &Client,
     select_code: impl FnOnce(&OAuthSession) -> Result<String, OAuthAuthCodeError> + Send + 'static,
 ) -> Result<CompletedOAuthProfile, OAuthAuthCodeError> {
-    let lock_path = credential_path.to_owned();
-    let _lock = tokio::task::spawn_blocking(move || {
-        CredentialStoreLock::acquire_blocking(&lock_path, lock_timeout)
-    })
-    .await
-    .map_err(|_| {
-        OAuthAuthCodeError::CredentialStoreFailed("OAuth credential lock task failed".into())
-    })?
-    .map_err(|_| {
-        OAuthAuthCodeError::CredentialStoreFailed("could not lock Holon credential store".into())
-    })?;
-
     let load_path = credential_path.to_owned();
     let profile_owned = profile.to_owned();
     let session_id_owned = session_id.to_owned();
     let expected_resource_str = expected_resource.map(|url| url.as_str().to_owned());
 
-    let (session, code, endpoint) = tokio::task::spawn_blocking(move || {
+    let (lock, session, code, endpoint) = tokio::task::spawn_blocking(move || {
+        let lock =
+            CredentialStoreLock::acquire_blocking(&load_path, lock_timeout).map_err(|_| {
+                OAuthAuthCodeError::CredentialStoreFailed(
+                    "could not lock Holon credential store".into(),
+                )
+            })?;
         let sessions = OAuthSessions::new(&load_path)?;
         let session = sessions.load(&session_id_owned)?;
         if session.profile != profile_owned {
@@ -579,11 +577,11 @@ pub async fn complete_authorization_code_session(
         let endpoint = validate_url(&session.token_endpoint, "token endpoint")
             .map_err(|error| OAuthAuthCodeError::InvalidSession(error.to_string()))?;
         // A validated callback consumes the session before exchange, even when
-        // the exchange fails, while the credential store lock remains held
-        // through persistence so neither concurrent completion nor logout can
-        // race with this write.
+        // the exchange fails, while the credential store lock remains owned by
+        // this task and returned to the caller so neither concurrent completion
+        // nor logout can race with this write.
         sessions.consume(&session_id_owned)?;
-        Ok((session, code, endpoint))
+        Ok((lock, session, code, endpoint))
     })
     .await
     .map_err(|_| {
@@ -629,6 +627,10 @@ pub async fn complete_authorization_code_session(
     let save_path = credential_path.to_owned();
     let save_profile = profile.to_owned();
     tokio::task::spawn_blocking(move || {
+        // Move `lock` into the blocking closure so cancelling the outer future
+        // after submitting this task cannot release the credential store lock
+        // until the save finishes.
+        let _lock = lock;
         save_oauth_profile_locked(&save_path, &save_profile, state, allow_overwrite)
     })
     .await
@@ -686,12 +688,76 @@ pub async fn logout_oauth_profile(
     .map_err(|_| OAuthAuthCodeError::CredentialStoreFailed("OAuth logout task failed".into()))?
 }
 
+#[cfg(any(test, feature = "http-test-support"))]
+mod test_support {
+    use std::collections::HashMap;
+    use std::sync::{mpsc, Mutex, OnceLock};
+
+    struct SaveBarrier {
+        entered_tx: mpsc::SyncSender<()>,
+        release_rx: mpsc::Receiver<()>,
+    }
+
+    fn save_barriers() -> &'static Mutex<HashMap<String, SaveBarrier>> {
+        static BARRIERS: OnceLock<Mutex<HashMap<String, SaveBarrier>>> = OnceLock::new();
+        BARRIERS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Scoped RAII test barrier that pauses `save_oauth_profile_locked` for a
+    /// specific profile right before it reads/writes `credentials.json`.
+    pub struct TestSaveBarrierGuard {
+        profile: String,
+    }
+
+    impl TestSaveBarrierGuard {
+        pub fn new(profile: impl Into<String>) -> (Self, mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+            let profile = profile.into();
+            let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+            let (release_tx, release_rx) = mpsc::sync_channel(1);
+            save_barriers().lock().expect("save barriers").insert(
+                profile.clone(),
+                SaveBarrier {
+                    entered_tx,
+                    release_rx,
+                },
+            );
+            (Self { profile }, entered_rx, release_tx)
+        }
+    }
+
+    impl Drop for TestSaveBarrierGuard {
+        fn drop(&mut self) {
+            save_barriers()
+                .lock()
+                .expect("save barriers")
+                .remove(&self.profile);
+        }
+    }
+
+    pub(super) fn pause_before_save(profile: &str) {
+        let barrier = save_barriers()
+            .lock()
+            .expect("save barriers")
+            .remove(profile);
+        if let Some(barrier) = barrier {
+            let _ = barrier.entered_tx.send(());
+            let _ = barrier.release_rx.recv();
+        }
+    }
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+pub use test_support::TestSaveBarrierGuard;
+
 fn save_oauth_profile_locked(
     credential_path: &Path,
     profile: &str,
     state: OAuthCredentialState,
     allow_overwrite: bool,
 ) -> Result<(), OAuthAuthCodeError> {
+    #[cfg(any(test, feature = "http-test-support"))]
+    test_support::pause_before_save(profile);
+
     let mut store = load_credential_store_at(credential_path).map_err(|_| {
         OAuthAuthCodeError::CredentialStoreFailed("could not read Holon credential store".into())
     })?;

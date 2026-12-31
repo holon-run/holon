@@ -1371,3 +1371,140 @@ async fn oauth_auth_code_complete_serializes_with_concurrent_logout_during_token
     assert_eq!(replay_body["code"], json!("oauth_session_not_found"));
     assert_eq!(mock.exchanges.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn oauth_auth_code_cancelled_save_keeps_lock_until_blocking_write_finishes() {
+    use holon_runtime::mcp::oauth::session::{
+        logout_oauth_profile, TestSaveBarrierGuard, OAUTH_CREDENTIAL_LOCK_TIMEOUT,
+    };
+
+    let _lock = lock_origin().await;
+    let (mock, _server) = start_mock_auth_code_server().await;
+    let home = tempdir().unwrap();
+    let app = router(test_state_with_callback(
+        home.path(),
+        REMOTE_CALLBACK_BASE_URL,
+        None,
+    ));
+    let (install_status, install_body) = install_remote_mcp_oauth_package(
+        &app,
+        "membase-mcp",
+        "0.1.1",
+        "membase-mcp/0.1.1/connector.yaml",
+        "membase-mcp/0.1.1/README.md",
+        &mock.resource(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        install_status,
+        StatusCode::OK,
+        "install failed: {install_body}"
+    );
+
+    let (status, started) = request_json(
+        &app,
+        "POST",
+        "/api/control/connector-packages/official/membase-mcp/0.1.1/oauth/authorization-code/start",
+        Some(json!({ "profile": "membase-cancel-save" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "start failed: {started}");
+    let session_id = started["session_id"].as_str().unwrap().to_owned();
+    let session_path = home
+        .path()
+        .join("oauth_sessions")
+        .join(format!("{session_id}.json"));
+    let callback = prepare_callback(
+        started["authorization_url"].as_str().unwrap(),
+        &mock,
+        "cancel-save-code-456",
+    );
+
+    // Pause the blocking credential-save closure right before writing credentials.json.
+    let (_barrier_guard, save_entered_rx, save_release_tx) =
+        TestSaveBarrierGuard::new("membase-cancel-save");
+
+    let complete_app = app.clone();
+    let complete_session_id = session_id.clone();
+    let complete_callback = callback.to_string();
+    let complete_task = tokio::spawn(async move {
+        request_json(
+            &complete_app,
+            "POST",
+            "/api/control/connector-packages/official/membase-mcp/0.1.1/oauth/authorization-code/complete",
+            Some(json!({
+                "session_id": complete_session_id,
+                "profile": "membase-cancel-save",
+                "authorization_response": complete_callback,
+            })),
+        )
+        .await
+    });
+
+    // Wait until the blocking save closure has entered (after token exchange succeeded).
+    tokio::task::spawn_blocking(move || {
+        save_entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("blocking save closure did not enter in time")
+    })
+    .await
+    .expect("barrier wait task failed");
+
+    // Cancel the outer completion future while the blocking save task is paused.
+    complete_task.abort();
+    let _ = complete_task.await;
+
+    // Start a concurrent logout for the same profile.
+    let cred_path = credential_store_path(home.path());
+    let mut logout_task = tokio::spawn(async move {
+        logout_oauth_profile(
+            &cred_path,
+            "membase-cancel-save",
+            OAUTH_CREDENTIAL_LOCK_TIMEOUT,
+        )
+        .await
+    });
+
+    // Logout must stay blocked because the in-flight save closure still owns
+    // CredentialStoreLock even after the outer future was cancelled.
+    let early_logout =
+        tokio::time::timeout(std::time::Duration::from_millis(150), &mut logout_task).await;
+    assert!(
+        early_logout.is_err(),
+        "logout completed before cancelled blocking save released the credential lock"
+    );
+
+    // Resume the paused save closure and wait for logout to finish afterward.
+    save_release_tx
+        .send(())
+        .expect("release paused save closure");
+    logout_task
+        .await
+        .expect("logout task panicked")
+        .expect("logout failed");
+
+    // After both finish, the credential store must NOT retain the profile and
+    // the consumed session must not be replayable.
+    let store = load_credential_store_at(&credential_store_path(home.path())).unwrap();
+    assert!(
+        !store.profiles.contains_key("membase-cancel-save"),
+        "cancelled blocking save resurrected profile after logout returned"
+    );
+    assert!(!session_path.exists());
+
+    let (replay_status, replay_body) = request_json(
+        &app,
+        "POST",
+        "/api/control/connector-packages/official/membase-mcp/0.1.1/oauth/authorization-code/complete",
+        Some(json!({
+            "session_id": session_id,
+            "profile": "membase-cancel-save",
+            "authorization_response": callback.as_str(),
+        })),
+    )
+    .await;
+    assert_eq!(replay_status, StatusCode::NOT_FOUND);
+    assert_eq!(replay_body["code"], json!("oauth_session_not_found"));
+    assert_eq!(mock.exchanges.load(Ordering::SeqCst), 1);
+}
