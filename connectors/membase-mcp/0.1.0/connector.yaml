@@ -1,0 +1,17 @@
+formatVersion: 1
+id: membase-mcp
+version: 0.1.0
+name: Membase MCP
+summary: Membase personal long-term memory through the official Membase hosted MCP server.
+description: README.md
+protocol: mcp
+transport: streamable_http
+baseUrl: https://api.app.membase.com/mcp-http
+auth:
+  type: oauth
+permissions:
+  - tools
+requires:
+  capabilities:
+    - mcp
+    - mcp-streamable-http
