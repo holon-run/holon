@@ -1230,6 +1230,7 @@ internal fun Composer(
     val keyboard = LocalSoftwareKeyboardController.current
     MessageComposer(
         draft = state.draft,
+        agents = state.agents,
         attachments = state.attachments,
         sending = state.enqueueing,
         staging = state.stagingAttachment,

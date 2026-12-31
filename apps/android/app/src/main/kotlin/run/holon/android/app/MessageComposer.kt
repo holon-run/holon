@@ -21,9 +21,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -36,6 +46,7 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun MessageComposer(
     draft: String,
+    agents: List<run.holon.android.sdk.AgentSummary> = emptyList(),
     attachments: List<StagedAttachment>,
     sending: Boolean,
     staging: Boolean,
@@ -59,6 +70,54 @@ internal fun MessageComposer(
         if (draft != editor.text) editor = TextFieldValue(draft, TextRange(editor.selection.end.coerceAtMost(draft.length)))
     }
     val edit: (TextFieldValue) -> Unit = { value -> editor = value; onDraft(value.text) }
+    val completion = remember(editor.text, editor.selection, editor.composition) {
+        if (editor.composition != null || !editor.selection.collapsed) null
+        else agentCompletionAt(editor.text, editor.selection.end)
+    }
+    val options = remember(completion, agents) {
+        completion?.let { match ->
+            agents.filter { agent ->
+                agent.id.lowercase().contains(match.query) ||
+                    agent.displayName.lowercase().contains(match.query)
+            }
+        }.orEmpty()
+    }
+    var activeCompletionIndex by remember { mutableIntStateOf(0) }
+    LaunchedEffect(completion?.start, completion?.end, completion?.query, options.joinToString { it.id }) {
+        activeCompletionIndex = 0
+    }
+    val activeOption = options.getOrNull(activeCompletionIndex.coerceIn(0, (options.size - 1).coerceAtLeast(0)))
+    fun acceptAgent(agentId: String) {
+        val match = completion ?: return
+        if (!editor.selection.collapsed || editor.selection.end != match.end) return
+        val replacement = "@agent:$agentId"
+        val text = editor.text.replaceRange(match.start, match.end, replacement)
+        edit(TextFieldValue(text, TextRange(match.start + replacement.length)))
+    }
+    val completionKeys = Modifier.onPreviewKeyEvent { event ->
+        if (event.type != KeyEventType.KeyDown || options.isEmpty() ||
+            event.isShiftPressed || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed
+        ) {
+            false
+        } else {
+            when (event.key) {
+                Key.DirectionDown -> {
+                    activeCompletionIndex = (activeCompletionIndex + 1) % options.size
+                    true
+                }
+                Key.DirectionUp -> {
+                    activeCompletionIndex = (activeCompletionIndex - 1 + options.size) % options.size
+                    true
+                }
+                Key.Escape -> true
+                Key.Enter, Key.Tab -> {
+                    activeOption?.let { acceptAgent(it.id) }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
     Surface(color = MaterialTheme.colorScheme.background) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (staging) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -84,6 +143,41 @@ internal fun MessageComposer(
                 } else Spacer(Modifier.weight(1f))
                 if (draft.length > 160 || '\n' in draft) IconButton(onClick = { expanded = true }, modifier = Modifier.size(48.dp)) { Icon(Icons.Default.OpenInFull, ui("展开编辑"), Modifier.size(18.dp)) }
             }
+            if (options.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(vertical = 4.dp)) {
+                        options.take(8).forEachIndexed { index, agent ->
+                            val selected = index == activeCompletionIndex
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable { acceptAgent(agent.id) }
+                                    .semantics { contentDescription = "${agent.id} ${agent.displayName}" }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(agent.id, fontWeight = if (selected) FontWeight.Bold else null)
+                                if (agent.displayName.isNotBlank() && agent.displayName != agent.id) {
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        agent.displayName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Surface(shape = RoundedCornerShape(20.dp), border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), color = MaterialTheme.colorScheme.surface) {
                 Column(Modifier.fillMaxWidth().padding(4.dp)) {
                     BasicTextField(
@@ -94,7 +188,7 @@ internal fun MessageComposer(
                         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                         minLines = 1,
                         maxLines = 5,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.fillMaxWidth().then(completionKeys).padding(horizontal = 12.dp, vertical = 10.dp),
                         decorationBox = { inner ->
                             Box {
                                 if (draft.isEmpty()) Text(ui("给 Agent 发送消息…"), style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)

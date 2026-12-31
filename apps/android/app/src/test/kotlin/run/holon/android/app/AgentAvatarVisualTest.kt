@@ -65,7 +65,7 @@ class AgentAvatarVisualTest(
     @Test fun longModelSharesInputActionsAtLargeFont() {
         frame {
             MessageComposer(
-                "Review the latest changes.", emptyList(), false, false, true, false,
+                "Review the latest changes.", emptyList(), emptyList(), false, false, true, false,
                 {}, {}, {}, {}, {}, {}, {},
                 modelLabel = "provider@endpoint/a-very-long-model-name-with-reasoning",
                 onModel = {},
