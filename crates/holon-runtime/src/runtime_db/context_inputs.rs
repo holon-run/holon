@@ -28,7 +28,7 @@ use super::{
 };
 
 /// Root compatibility is checked by the caller against these exact read-view facts.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ContextScopeFacts {
     pub identity: Option<AgentIdentityRecord>,
     pub state: Option<Arc<AgentState>>,

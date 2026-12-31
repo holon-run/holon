@@ -3058,36 +3058,29 @@ fn prepare_runtime_storage_owned(
         "bootstrap import identity changed before its metadata handoff"
     );
     if let Some(reservation) = reservation.as_deref_mut() {
-        finish_bootstrap_metadata_phase(reservation, imported)?;
-        reservation.begin(crate::ids::audit_event_id())?;
+        finish_bootstrap_metadata_phase(reservation, imported.clone())?;
     }
-    let normalized = match runtime_db.timers().normalize_wakes_for_recovery_in_scope(
-        &input_scope,
-        input_budget,
-        recovered_at,
-    ) {
-        Ok(normalized) => normalized,
-        Err(error) => {
-            if crate::runtime_db::persistence_certainty(&error)
-                == Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted)
-            {
-                if let Some(reservation) = reservation.as_deref_mut() {
-                    super::mutation_owner::MutationReservation::definitely_not_committed_all(
-                        std::slice::from_mut(reservation),
-                    )?;
-                }
-            }
-            return Err(error);
-        }
+    let normalized = match reservation.as_deref_mut() {
+        Some(reservation) => runtime_db
+            .timers()
+            .normalize_wakes_for_recovery_in_scope_reserved(
+                &input_scope,
+                input_budget,
+                recovered_at,
+                &imported,
+                reservation,
+            )?,
+        None => runtime_db.timers().normalize_wakes_for_recovery_in_scope(
+            &input_scope,
+            input_budget,
+            recovered_at,
+        )?,
     };
     let audit_facts = Arc::new(super::mutation_owner::IdentityMutationFacts {
         identity: normalized.scope_facts.identity.map(Arc::new),
         state: normalized.scope_facts.state,
     });
     if let Some(reservation) = reservation.as_deref_mut() {
-        // Queue/wake normalization is its original independent transaction.
-        // Save its exact ACK before audit or further bootstrap work can fail.
-        finish_bootstrap_metadata_ack(reservation, audit_facts.clone())?;
         reservation.begin(crate::ids::audit_event_id())?;
     }
     // No Message/Episode evidence was rewritten by normalization. Its exact
@@ -3711,6 +3704,10 @@ mod derived_bootstrap_snapshot_tests;
 #[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]
 mod mutation_bootstrap_tests;
+
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
+#[cfg(test)]
+mod timer_wake_noop_fast_path_tests;
 
 #[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
 #[cfg(test)]

@@ -326,6 +326,88 @@ impl BootstrapWakeCleanup<'_, '_> {
             invalidation,
         })
     }
+
+    /// Read-only proof that `scheduling_domain_current` already exists at a
+    /// matching revision and zero target or live-frontier scheduling drift
+    /// requires a write transaction.
+    pub(crate) fn finish_noop_probe_tx(
+        mut self,
+        tx: &Transaction<'_>,
+    ) -> Result<Option<SchedulingMaintenanceAck>> {
+        if !self.new_wakes.is_empty() || !self.existing.inner.had_coverage {
+            return Ok(None);
+        }
+        if self
+            .existing
+            .targets
+            .values()
+            .any(|target| !target.was_published)
+        {
+            return Ok(None);
+        }
+        ensure_sealed_tx(tx, &self.existing.inner.scope)?;
+        let empty = BTreeSet::new();
+        let ValidatedMaintenance {
+            selected,
+            changed,
+            current,
+            reactivated,
+            pruned,
+            republish,
+        } = validate_actual(tx, &mut self.existing, &empty, &self.request, false)?;
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        if changed
+            || !selected.is_empty()
+            || !reactivated.is_empty()
+            || !pruned.is_empty()
+            || !republish.is_empty()
+            || current.revision != self.existing.inner.base_revision
+            || loader::unpublished_history(&current)
+        {
+            return Ok(None);
+        }
+        for key in self.existing.targets.keys() {
+            match ownership::ownership(tx, &self.existing.inner.scope, key)? {
+                ownership::Ownership::Published(member_revision)
+                    if member_revision <= current.revision => {}
+                _ => return Ok(None),
+            }
+        }
+        for (family, complete, published_set) in [
+            (
+                SchedulingFamily::Timer,
+                current.active_timers_complete,
+                &current.active_timers,
+            ),
+            (
+                SchedulingFamily::TimerWake,
+                current.pending_wakes_complete,
+                &current.pending_wakes,
+            ),
+            (
+                SchedulingFamily::ExternalTrigger,
+                current.active_triggers_complete,
+                &current.active_triggers,
+            ),
+        ] {
+            for key in loader::live_ids(tx, &self.existing.inner.scope, family)? {
+                match ownership::ownership(tx, &self.existing.inner.scope, &key)? {
+                    ownership::Ownership::Published(member_revision)
+                        if member_revision <= current.revision
+                            && (!complete || published_set.contains(&key)) => {}
+                    ownership::Ownership::Pruned | ownership::Ownership::Foreign => {}
+                    _ => return Ok(None),
+                }
+            }
+        }
+        Ok(Some(SchedulingMaintenanceAck {
+            _scope: self.existing.inner.scope.clone(),
+            qualified_actual_keys: BTreeSet::new(),
+            invalidation: None,
+        }))
+    }
 }
 
 #[cfg(holon_lib_test_shard = "b")]
