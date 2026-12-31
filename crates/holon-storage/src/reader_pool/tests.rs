@@ -526,6 +526,65 @@ fn recording_fixture(
 }
 
 #[test]
+fn reader_pool_connect_failure_evidence_requires_stable_single_waiter() -> Result<()> {
+    let (_directory, db) = recording_fixture(1, Duration::from_secs(1))?;
+    let control = &db.readers.shared.control;
+    let first = control.begin_checkout();
+    let connect_started = Instant::now();
+    let failed_at = Instant::now();
+    *control.last_connect_failure.lock().unwrap() = Some(ConnectFailureEvidence {
+        checkout_generation: Some(first.generation()),
+        connect_started,
+        at: failed_at,
+        sqlite_codes: Some((5, rusqlite::ffi::SQLITE_BUSY)),
+    });
+
+    assert_eq!(
+        control.connect_failure_codes(
+            first.generation(),
+            connect_started - Duration::from_millis(1)
+        ),
+        Some((5, rusqlite::ffi::SQLITE_BUSY))
+    );
+
+    // A second waiter joining while the background connect is in flight makes
+    // the failure ambiguous; it must not inherit the first waiter's evidence.
+    let second = control.begin_checkout();
+    assert_eq!(
+        control.connect_failure_codes(
+            second.generation(),
+            connect_started - Duration::from_millis(1)
+        ),
+        None
+    );
+
+    // If the first waiter exits before the background connect reports failure,
+    // the remaining waiter must not be blamed for that failure. This also
+    // exercises the empty/singleton slice handling without indexing an empty
+    // active-checkout list.
+    drop(first);
+    assert_eq!(
+        control.connect_failure_codes(
+            second.generation(),
+            connect_started - Duration::from_millis(1)
+        ),
+        None
+    );
+    drop(second);
+
+    let third = control.begin_checkout();
+    assert_eq!(
+        control.connect_failure_codes(
+            third.generation(),
+            connect_started - Duration::from_millis(1)
+        ),
+        None
+    );
+    drop(third);
+    Ok(())
+}
+
+#[test]
 fn reader_pool_diagnostics_record_lifecycle_and_success() -> Result<()> {
     let _guard = diagnostics_guard();
     clear_recorded();

@@ -60,6 +60,7 @@ type ReaderTestHook = dyn Fn(ReaderTestEvent, &RuntimeDbWriterState) -> Result<(
 #[derive(Clone, Copy)]
 struct ConnectFailureEvidence {
     checkout_generation: Option<u64>,
+    connect_started: Instant,
     at: Instant,
     sqlite_codes: Option<(i32, i32)>,
 }
@@ -973,7 +974,9 @@ impl ReaderPoolControl {
             return None;
         }
         let failure = self.last_connect_failure.lock().ok()?.as_ref().copied()?;
-        if failure.checkout_generation != Some(checkout_generation) || failure.at < checkout_started
+        if failure.checkout_generation != Some(checkout_generation)
+            || failure.connect_started < checkout_started
+            || failure.at < checkout_started
         {
             return None;
         }
@@ -1146,6 +1149,15 @@ impl ManageConnection for ReaderManager {
 
     fn connect(&self) -> std::result::Result<ReaderConnection, ConnectError> {
         let control = &self.control;
+        let connect_started = Instant::now();
+        let active_at_start = control
+            .active_checkouts
+            .lock()
+            .ok()
+            .and_then(|active| match active.as_slice() {
+                [generation] => Some(*generation),
+                _ => None,
+            });
         control
             .stats
             .connect_attempts
@@ -1193,15 +1205,28 @@ impl ManageConnection for ReaderManager {
                 .fetch_add(1, Ordering::Relaxed);
             let sqlite_codes = crate::persistence::sqlite_extended_code(&error)
                 .map(|extended_code| (extended_code & 0xff, extended_code));
-            let checkout_generation = control
-                .active_checkouts
-                .lock()
-                .ok()
-                .and_then(|active| (active.len() == 1).then_some(active[0]));
+            let active_at_end =
+                control
+                    .active_checkouts
+                    .lock()
+                    .ok()
+                    .and_then(|active| match active.as_slice() {
+                        [generation] => Some(*generation),
+                        _ => None,
+                    });
+            // r2d2 invokes `connect` on a background worker without passing
+            // the checkout that caused it. Attribute evidence only when the
+            // same sole waiter was present at both connect boundaries.
+            let checkout_generation = match (active_at_start, active_at_end) {
+                (Some(start), Some(end)) if start == end => Some(start),
+                _ => None,
+            };
+            let at = Instant::now();
             if let Ok(mut failure) = control.last_connect_failure.lock() {
                 *failure = Some(ConnectFailureEvidence {
                     checkout_generation,
-                    at: Instant::now(),
+                    connect_started,
+                    at,
                     sqlite_codes,
                 });
             }
