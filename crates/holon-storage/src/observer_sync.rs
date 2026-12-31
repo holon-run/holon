@@ -678,12 +678,10 @@ impl<'a> DeferredReadViewGuard<'a> {
     }
 
     fn finish(mut self) -> Result<()> {
-        if self.owned {
-            self.owned = false;
-            if !self.connection.is_autocommit() {
-                self.connection.execute_batch("COMMIT")?;
-            }
+        if self.owned && !self.connection.is_autocommit() {
+            self.connection.execute_batch("COMMIT")?;
         }
+        self.owned = false;
         Ok(())
     }
 }
@@ -696,6 +694,13 @@ impl Drop for DeferredReadViewGuard<'_> {
     }
 }
 
+/// Checks via `O(log N)` primary-key range boundaries that no row stores a
+/// non-`text` SQLite storage class (`null`, `integer`, `real`, or `blob`) in
+/// `evidence_id`. Startup verification intentionally checks SQLite storage
+/// class rather than scanning heap rows for invalid UTF-8 bytes inside `text`
+/// values (for example `CAST(X'80' AS TEXT)`) to preserve the `O(log N)` cold
+/// startup budget; runtime snapshot assembly still enforces strict UTF-8
+/// decoding via `projection_text` on selected rows.
 fn verify_evidence_id_text_storage(connection: &Connection, table: &str, sql: &str) -> Result<()> {
     if let Some(storage_class) = connection
         .query_row(sql, [], |row| row.get::<_, String>(0))
@@ -1744,7 +1749,8 @@ impl ObserverSync {
             }
         }
         // Keep metadata, roster/conversation SQL-shape validation, and whole-table
-        // conversation evidence_id text storage-class checks even without members.
+        // conversation evidence_id SQLite `text` storage-class checks (not full-table
+        // UTF-8 byte scans; selected rows still decode UTF-8 at runtime) even without members.
         self.read_metadata(connection, "runtime_id")?;
         self.read_metadata(connection, "event_log_epoch")?;
         self.read_metadata(connection, "visibility_policy_generation")?

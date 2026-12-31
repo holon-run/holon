@@ -559,3 +559,48 @@ fn projection_verification_skips_latest_conversation_sorts_and_holds_one_deferre
     assert!(verifier.is_autocommit());
     Ok(())
 }
+
+#[test]
+fn deferred_read_view_commit_failure_rolls_back_to_autocommit_and_preserves_caller_tx() -> Result<()>
+{
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+
+    fn deny_commit(context: AuthContext<'_>) -> Authorization {
+        match context.action {
+            // rusqlite 0.31 maps SQLite's `"COMMIT"` action string to `TransactionOperation::Unknown`
+            // while mapping `"BEGIN"` and `"ROLLBACK"` to `Begin` and `Rollback`.
+            AuthAction::Transaction {
+                operation: TransactionOperation::Unknown | TransactionOperation::Release,
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }
+    }
+
+    let mut connection = migrated_connection()?;
+    assert!(connection.is_autocommit());
+
+    // 1. Owned deferred read view: if `COMMIT` fails while still inside the transaction,
+    //    `Drop` must execute `ROLLBACK` so `connection.is_autocommit()` is restored.
+    connection.authorizer(Some(deny_commit));
+    let error = SYNC
+        .verify_projection_snapshot_view(&connection)
+        .unwrap_err();
+    assert!(
+        connection.is_autocommit(),
+        "commit failure leaked open transaction: {error:#}"
+    );
+    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    assert!(SYNC.verify_projection_snapshot_view(&connection)?);
+    assert!(connection.is_autocommit());
+
+    // 2. Caller-owned transaction: `DeferredReadViewGuard` must neither commit nor roll back
+    //    the outer transaction.
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    transaction.authorizer(Some(deny_commit));
+    assert!(SYNC.verify_projection_snapshot_view(&transaction)?);
+    assert!(!transaction.is_autocommit());
+    transaction.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    transaction.rollback()?;
+    assert!(connection.is_autocommit());
+    Ok(())
+}
