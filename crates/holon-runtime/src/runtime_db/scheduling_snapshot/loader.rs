@@ -384,6 +384,13 @@ fn ids(
         .map(|id| SchedulingKey::new(family, id))
         .collect())
 }
+pub(in crate::runtime_db::scheduling_snapshot) fn live_ids(
+    tx: &Transaction<'_>,
+    scope: &InputEvidenceScope,
+    family: SchedulingFamily,
+) -> Result<Vec<SchedulingKey>> {
+    ids(tx, scope, family, IdWindow::Live, None)
+}
 fn load(
     tx: &Transaction<'_>,
     scope: &InputEvidenceScope,

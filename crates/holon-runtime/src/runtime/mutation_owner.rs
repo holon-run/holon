@@ -1208,6 +1208,33 @@ impl MutationReservation {
         Ok(())
     }
 
+    /// Confirms this live single-owner reservation exclusively owns `scope`
+    /// with no open or unreconciled recovery ticket, guarding read-first
+    /// bootstrap no-op probes without creating an empty ticket.
+    pub(crate) fn validate_idle_for_scope(
+        &self,
+        scope: &InputEvidenceScope,
+    ) -> Result<(), MutationOwnerError> {
+        if self.owner.agent_id != scope.agent_id
+            || self.owner.incarnation != scope.identity_incarnation
+            || self.ticket.is_some()
+        {
+            return Err(MutationOwnerError::TicketMismatch);
+        }
+        let publication = self
+            .owner
+            .slot
+            .publication
+            .lock()
+            .expect("publication poisoned");
+        self.owner
+            .validate_publication(&publication, "validate_idle_for_scope")?;
+        if let Some(recovery) = &publication.recovery {
+            return Err(MutationOwnerError::NeedsReconcile(recovery.key.clone()));
+        }
+        Ok(())
+    }
+
     fn validate_order(reservations: &[Self]) -> Result<(), MutationOwnerError> {
         for pair in reservations.windows(2) {
             if (&pair[0].owner.agent_id, pair[0].owner.incarnation)

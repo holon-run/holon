@@ -5471,6 +5471,162 @@ pub(in crate::runtime_db) fn normalize_timer_wakes_at_with_writes_tx(
     })
 }
 
+fn probe_noop_timer_wakes_tx(
+    tx: &Transaction<'_>,
+    input: TimerWakeNormalizationInput,
+) -> Result<Option<TimerWakeRecoveryResult>> {
+    let TimerWakeNormalizationInput {
+        live_messages,
+        pending_wakes,
+    } = input;
+    let mut retained_wakes = 0usize;
+    let mut wakes_by_timer = BTreeMap::new();
+    let terminal_source_sql = format!(
+        "SELECT 1 FROM {PENDING_TERMINAL_TIMER_WAKE_SOURCES}
+           AND w.timer_id = ?1 AND w.message_id = ?2
+         LIMIT 1"
+    );
+    for (timer_id, message_id, fire_count) in pending_wakes {
+        let quarantined_owner: Option<String> = tx
+            .query_row(
+                "SELECT q.agent_id
+                 FROM queue_entries q
+                 JOIN queue_message_dispositions d ON d.agent_id=q.agent_id
+                   AND d.message_id=q.message_id AND d.identity_incarnation=q.identity_incarnation
+                 JOIN timers t ON t.timer_id=?1 AND t.agent_id=q.agent_id
+                   AND t.identity_incarnation=q.identity_incarnation
+                 JOIN agent_identities i ON i.agent_id=q.agent_id
+                   AND i.status='active'
+                   AND CASE WHEN json_valid(i.payload_json) THEN
+                     CASE WHEN json_extract(i.payload_json,'$.agent_id')=i.agent_id
+                            AND json_extract(i.payload_json,'$.status')=i.status THEN
+                       CASE WHEN json_type(i.payload_json,'$.incarnation') IS NULL THEN 1
+                            WHEN json_type(i.payload_json,'$.incarnation')='integer'
+                               THEN json_extract(i.payload_json,'$.incarnation') END
+                     END
+                   END=q.identity_incarnation
+                 WHERE q.message_id=?2 AND q.status='quarantined' AND d.disposition='dead_lettered'",
+                params![timer_id, message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(owner) = quarantined_owner {
+            if !timer_message_has_unsettled_consumption_tx(tx, &owner, &message_id)? {
+                return Ok(None);
+            }
+        }
+        let has_terminal_source = tx
+            .query_row(&terminal_source_sql, params![timer_id, message_id], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()?
+            .is_some();
+        if has_terminal_source {
+            return Ok(None);
+        }
+        if wakes_by_timer
+            .insert(timer_id, (message_id, fire_count))
+            .is_some()
+        {
+            return Ok(None);
+        }
+    }
+
+    let mut messages_by_timer = BTreeMap::<String, Vec<(QueueEntryRecord, MessageEnvelope)>>::new();
+    for (entry, message) in live_messages {
+        let MessageOrigin::Timer { timer_id } = &message.origin else {
+            continue;
+        };
+        messages_by_timer
+            .entry(timer_id.clone())
+            .or_default()
+            .push((entry, message));
+    }
+
+    for (timer_id, messages) in messages_by_timer {
+        let timer = timer_tx(tx, &timer_id)?;
+        let timer_accepts_wake = timer.as_ref().is_some_and(|timer| {
+            matches!(
+                timer.status,
+                TimerStatus::Active | TimerStatus::Paused | TimerStatus::Completed
+            )
+        });
+        let existing_wake = wakes_by_timer.remove(&timer_id);
+        let mut first_recoverable = None;
+        if timer_accepts_wake && existing_wake.is_none() {
+            for (index, (_, message)) in messages.iter().enumerate() {
+                let cancelled = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM timer_wakes
+                     WHERE timer_id = ?1 AND message_id = ?2 AND status = 'cancelled')",
+                    params![timer_id, message.id],
+                    |row| row.get::<_, bool>(0),
+                )?;
+                if !cancelled {
+                    first_recoverable = Some(index);
+                    break;
+                }
+            }
+        }
+        let keep_index = if timer_accepts_wake {
+            existing_wake
+                .as_ref()
+                .and_then(|(message_id, _)| {
+                    messages
+                        .iter()
+                        .position(|(_, message)| message.id == *message_id)
+                })
+                .or(first_recoverable)
+        } else {
+            None
+        };
+
+        for (index, (entry, _)) in messages.iter().enumerate() {
+            if Some(index) == keep_index {
+                continue;
+            }
+            if timer_message_has_unsettled_consumption_tx(tx, &entry.agent_id, &entry.message_id)? {
+                continue;
+            }
+            return Ok(None);
+        }
+
+        match keep_index {
+            Some(index) => {
+                let (_, message) = &messages[index];
+                if existing_wake
+                    .as_ref()
+                    .is_some_and(|(message_id, _)| message_id == &message.id)
+                {
+                    retained_wakes += 1;
+                } else {
+                    return Ok(None);
+                }
+            }
+            None => {
+                if let Some((message_id, fire_count)) = existing_wake {
+                    let retained = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM timer_wakes
+                         WHERE timer_id = ?1 AND message_id = ?2
+                           AND fire_count = ?3 AND status = 'pending')",
+                        params![timer_id, message_id, fire_count],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                    if !retained {
+                        return Ok(None);
+                    }
+                    retained_wakes += 1;
+                }
+            }
+        }
+    }
+
+    retained_wakes += wakes_by_timer.len();
+    Ok(Some(TimerWakeRecoveryResult {
+        retained_wakes,
+        ..Default::default()
+    }))
+}
+
 fn cancelled_timers_with_waits_tx(tx: &Transaction<'_>, agent: &str) -> Result<Vec<TimerRecord>> {
     let mut query = tx.prepare("SELECT t.payload_json FROM timers t WHERE t.agent_id=?1 AND t.status='cancelled' AND EXISTS(SELECT 1 FROM wait_conditions w WHERE w.agent_id=t.agent_id AND w.subject_ref=t.timer_id AND w.kind='timer' AND w.status IN ('active','triggered')) ORDER BY t.timer_id")?;
     let mut rows = query.query([agent])?;
@@ -5627,6 +5783,117 @@ impl TimerRepository<'_> {
     ) -> Result<TimerWakeRecoveryResult> {
         self.db
             .transaction(|tx| normalize_timer_wakes_for_recovery_tx(tx, agent_id, recovered_at))
+    }
+
+    /// Read-first bootstrap timer-wake normalization guarded by an active,
+    /// idle single-owner `MutationReservation` for `scope`.
+    ///
+    /// Probes on `read_for_preparation` (`DEFERRED` read-only snapshot) using
+    /// the full `prepare_bootstrap_wake_normalization_tx` + `observe_inputs_tx`
+    /// + `finish_noop_probe_tx` proof chain. Returns without taking a writer
+    /// turn or opening an empty `MutationReservation` ticket only when zero
+    /// timer/queue/wake/wait mutations are needed, `scope_facts` matches
+    /// `expected_facts`, and `scheduling_domain_current` already exists at a
+    /// matching revision. Otherwise re-reads and executes the full atomic
+    /// `IMMEDIATE` write path from scratch.
+    pub(crate) fn normalize_wakes_for_recovery_in_scope_reserved(
+        &self,
+        scope: &crate::runtime::resident_input_evidence::InputEvidenceScope,
+        budget: &crate::runtime::input_evidence_budget::InputEvidenceBudgetLedger,
+        recovered_at: DateTime<Utc>,
+        expected_facts: &super::context_inputs::ContextScopeFacts,
+        reservation: &mut crate::runtime::mutation_owner::MutationReservation,
+    ) -> Result<ScopedTimerWakeRecovery> {
+        use crate::runtime::mutation_owner::{
+            IdentityMutationFacts, KnownCommit, MutationReservation,
+        };
+
+        reservation.validate_idle_for_scope(scope)?;
+        let probe =
+            self.db
+                .read_for_preparation_labelled("bootstrap.timer_wake_noop_probe", |tx| {
+                    if !cancelled_timers_with_waits_tx(tx, &scope.agent_id)?.is_empty() {
+                        return Ok(None);
+                    }
+                    let proof =
+                        super::scheduling_snapshot::prepare_bootstrap_wake_normalization_tx(
+                            tx, scope, budget,
+                        )?;
+                    let input = read_timer_wake_normalization_tx(tx, &scope.agent_id)?;
+                    let proof = proof.observe_inputs_tx(tx, &input)?;
+                    let Some(result) = probe_noop_timer_wakes_tx(tx, input)? else {
+                        return Ok(None);
+                    };
+                    let scope_facts =
+                        super::context_inputs::ContextDurableRead::new(tx, &scope.agent_id)
+                            .scope_facts()?;
+                    if !scope_facts.identity.as_ref().is_some_and(|identity| {
+                        identity.incarnation == scope.identity_incarnation
+                            && identity.status == AgentRegistryStatus::Active
+                    }) || &scope_facts != expected_facts
+                    {
+                        return Ok(None);
+                    }
+                    let Some(scheduling_ack) = proof.finish_noop_probe_tx(tx)? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(ScopedTimerWakeRecovery {
+                        result,
+                        queue_entries: Vec::new(),
+                        scope_facts,
+                        scheduling_ack,
+                    }))
+                });
+
+        match probe {
+            Ok(Some(noop)) => {
+                reservation.validate_idle_for_scope(scope)?;
+                return Ok(noop);
+            }
+            Ok(None) => {}
+            Err(error)
+                if error.is::<super::RuntimeDbRetryableError>()
+                    || error.is::<super::RuntimeDbProtectionError>() =>
+            {
+                return Err(error);
+            }
+            Err(_) => {
+                // Re-run from scratch inside the authoritative IMMEDIATE write
+                // transaction so revision mismatches, retired scopes, or corrupt
+                // rows follow the exact canonical write-path error/certainty contract.
+            }
+        }
+
+        reservation.begin(crate::ids::audit_event_id())?;
+        let normalized =
+            match self.normalize_wakes_for_recovery_in_scope(scope, budget, recovered_at) {
+                Ok(normalized) => normalized,
+                Err(error) => {
+                    if super::persistence_certainty(&error)
+                        == Some(super::PersistenceCertainty::DefinitelyNotCommitted)
+                    {
+                        MutationReservation::definitely_not_committed_all(std::slice::from_mut(
+                            reservation,
+                        ))?;
+                    }
+                    return Err(error);
+                }
+            };
+        let facts = std::sync::Arc::new(IdentityMutationFacts {
+            identity: normalized
+                .scope_facts
+                .identity
+                .clone()
+                .map(std::sync::Arc::new),
+            state: normalized.scope_facts.state.clone(),
+        });
+        MutationReservation::committed_all(
+            std::slice::from_mut(reservation),
+            vec![KnownCommit::Metadata(facts)],
+        )?;
+        let known = MutationReservation::validate_group_known(std::slice::from_ref(reservation))?;
+        MutationReservation::reconcile_all(std::slice::from_mut(reservation), known)?;
+        Ok(normalized)
     }
 
     pub(crate) fn normalize_wakes_for_recovery_in_scope(
