@@ -148,7 +148,14 @@ When native runtime tools are unavailable (for example, inside an ACP subagent h
   `mcp` remains an alias for `connector`.
   `--args-json` accepts a JSON object. Use `--args-stdin` to read one JSON
   object from a file, pipe, or quoted heredoc instead; it cannot be combined
-  with `--arg` or `--args-json`. Returned image blocks include a `saved_path`
+  with `--arg` or `--args-json`. By default `holon connector call` waits for
+  the server connector's `request_timeout_ms` instead of the 10s local
+  read-idle timeout; pass `--timeout <DURATION>` (e.g. `500ms`, `30s`, `2m`) to
+  cap client wait time for a single call. Pre-send failures report
+  `control_request_not_sent`. Client timeouts, EOF, or connection errors after
+  the request is sent cancel the in-flight daemon request on disconnect and
+  report `connector_call_result_unknown` — do not retry automatically without
+  checking upstream state. Returned image blocks include a `saved_path`
   in the agent's `tmp/` directory rather than base64; open the file with
   `ViewImage`. These commands do not install plugins or accept raw endpoint
   URLs or credentials.

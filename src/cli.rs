@@ -18,6 +18,40 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
     }
 }
 
+pub fn parse_positive_duration_ms(raw: &str, flag: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{flag} must not be empty"));
+    }
+    let (num_str, multiplier) = if let Some(s) = trimmed.strip_suffix("ms") {
+        (s, 1u64)
+    } else if let Some(s) = trimmed.strip_suffix('s') {
+        (s, 1_000u64)
+    } else if let Some(s) = trimmed.strip_suffix('m') {
+        (s, 60_000u64)
+    } else if let Some(s) = trimmed.strip_suffix('h') {
+        (s, 3_600_000u64)
+    } else if let Some(s) = trimmed.strip_suffix('d') {
+        (s, 86_400_000u64)
+    } else {
+        (trimmed, 1_000u64)
+    };
+    let value: u64 = num_str.trim().parse().map_err(|_| {
+        format!("invalid {flag} duration '{raw}'; expected e.g. 30s, 15m, 2h, 500ms")
+    })?;
+    let ms = value
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("{flag} duration '{raw}' overflowed"))?;
+    if ms == 0 {
+        return Err(format!("{flag} duration must be greater than zero"));
+    }
+    Ok(ms)
+}
+
+fn parse_connector_call_timeout(raw: &str) -> Result<std::time::Duration, String> {
+    parse_positive_duration_ms(raw, "--timeout").map(std::time::Duration::from_millis)
+}
+
 const MEMORY_GET_MAX_CHARS: usize = 50_000;
 
 fn parse_max_chars(value: &str) -> Result<usize, String> {
@@ -321,6 +355,14 @@ pub enum ConnectorCommands {
         agent: Option<String>,
     },
     /// Invoke an exposed tool on a bound connector through the runtime host
+    ///
+    /// By default, waits synchronously for the server connector `request_timeout_ms`
+    /// instead of the 10s local control read-idle timeout. Pass `--timeout <DURATION>`
+    /// to cap client wait time for this call only. Failures before request write/flush
+    /// report `control_request_not_sent`. Client timeout, EOF, or connection errors
+    /// after the request is written cancel the in-flight daemon request on disconnect
+    /// and report `connector_call_result_unknown`; do not retry automatically without
+    /// checking upstream state.
     Call {
         connector_id: String,
         tool_name: String,
@@ -331,6 +373,9 @@ pub enum ConnectorCommands {
         /// Read one JSON object from standard input
         #[arg(long, conflicts_with_all = ["args", "args_json"])]
         args_stdin: bool,
+        /// Optional client-side timeout for this call only (e.g. 500ms, 30s, 2m); omit to wait for server connector `request_timeout_ms`
+        #[arg(long, value_name = "DURATION", value_parser = parse_connector_call_timeout)]
+        timeout: Option<std::time::Duration>,
         #[arg(long)]
         agent: Option<String>,
     },

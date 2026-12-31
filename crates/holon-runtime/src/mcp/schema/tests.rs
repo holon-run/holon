@@ -40,3 +40,16 @@ fn manifest_round_trips_written_schema_names_at_the_stem_limit() {
     assert_ne!(read.tools[1].file, format!("{above_limit}.json"));
     assert!(dir.join("tools").join(&read.tools[1].file).is_file());
 }
+
+#[test]
+fn render_index_mentions_timeout_and_result_unknown_no_auto_retry() {
+    let dir = Path::new("/tmp/connectors/demo");
+    let tool = Entry {
+        name: "send_document".into(),
+        file: "send_document.json".into(),
+    };
+    let index = render_index("demo", Some("Demo"), dir, [&tool], []);
+    assert!(index.contains("holon connector call <connector_id> <tool_name> --args-stdin"));
+    assert!(index.contains("--timeout <DURATION>"));
+    assert!(index.contains("connector_call_result_unknown"));
+}

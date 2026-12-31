@@ -439,33 +439,7 @@ fn add_filters(body: &mut Value, args: InboxFilterArgs) {
 }
 
 fn parse_duration_ms(raw: &str) -> Result<u64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        bail!("--ttl must not be empty");
-    }
-    let (num_str, multiplier) = if let Some(s) = trimmed.strip_suffix("ms") {
-        (s, 1u64)
-    } else if let Some(s) = trimmed.strip_suffix('s') {
-        (s, 1_000u64)
-    } else if let Some(s) = trimmed.strip_suffix('m') {
-        (s, 60_000u64)
-    } else if let Some(s) = trimmed.strip_suffix('h') {
-        (s, 3_600_000u64)
-    } else if let Some(s) = trimmed.strip_suffix('d') {
-        (s, 86_400_000u64)
-    } else {
-        (trimmed, 1_000u64)
-    };
-    let value: u64 = num_str.trim().parse().map_err(|_| {
-        anyhow!("invalid --ttl duration '{raw}'; expected e.g. 30s, 15m, 2h, 500ms")
-    })?;
-    let ms = value
-        .checked_mul(multiplier)
-        .ok_or_else(|| anyhow!("--ttl duration '{raw}' overflowed"))?;
-    if ms == 0 {
-        bail!("--ttl duration must be greater than zero");
-    }
-    Ok(ms)
+    holon::cli::parse_positive_duration_ms(raw, "--ttl").map_err(anyhow::Error::msg)
 }
 
 fn validate_webhook_name(name: &str) -> Result<()> {

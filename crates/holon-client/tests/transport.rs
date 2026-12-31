@@ -538,3 +538,344 @@ async fn delete_control_sends_no_request_body_over_unix() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn unix_connector_call_timeout_cancels_server_connection_and_classifies_errors() -> Result<()>
+{
+    use holon_client::{
+        ControlRequestError, ControlRequestFailureKind, CONNECTOR_CALL_RESULT_UNKNOWN_CODE,
+        CONTROL_REQUEST_NOT_SENT_CODE,
+    };
+
+    let socket_dir = tempdir()?;
+    let config = unix_event_stream_config(&socket_dir)?;
+
+    // 1. Pre-send failure against a non-listening socket path -> control_request_not_sent.
+    let stale_socket_path = config.socket_path.clone();
+    {
+        let dead_listener = UnixListener::bind(&stale_socket_path)?;
+        drop(dead_listener);
+    }
+    assert!(stale_socket_path.exists());
+    let not_sent = LocalClient::new(config.clone())?
+        .post_connector_call_json::<_, serde_json::Value>(
+            "/control/agents/default/connectors/demo/tools/call",
+            &serde_json::json!({"tool_name": "ping"}),
+            None,
+        )
+        .await
+        .expect_err("stale socket must fail before sending");
+    let not_sent = not_sent.downcast_ref::<ControlRequestError>().unwrap();
+    assert_eq!(not_sent.kind, ControlRequestFailureKind::RequestNotSent);
+    assert!(not_sent.has_code(CONTROL_REQUEST_NOT_SENT_CODE));
+    std::fs::remove_file(&stale_socket_path)?;
+
+    // 2. Live Unix socket server: timeout (observing client disconnect), EOF, and HTTP 504.
+    let listener = UnixListener::bind(&config.socket_path)?;
+    let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        // Request A: read request, wait until client disconnects on --timeout.
+        let (mut stream, _) = listener.accept().await?;
+        let mut req = vec![0u8; 1024];
+        let _ = stream.read(&mut req).await?;
+        let mut probe = [0u8; 16];
+        let eof = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut probe)).await;
+        if matches!(eof, Ok(Ok(0)) | Ok(Err(_))) {
+            let _ = disconnect_tx.send(());
+        }
+        drop(stream);
+
+        // Request B: read request, drop immediately without sending headers (post-send EOF).
+        let (mut stream, _) = listener.accept().await?;
+        let mut req = vec![0u8; 1024];
+        let _ = stream.read(&mut req).await?;
+        drop(stream);
+
+        // Request C: return a valid HTTP 504 error envelope (MCP contract preserved).
+        let (mut stream, _) = listener.accept().await?;
+        let mut req = vec![0u8; 1024];
+        let _ = stream.read(&mut req).await?;
+        let body = r#"{"ok":false,"error":"connector request timed out","code":"mcp_timeout"}"#;
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 504 Gateway Timeout\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await?;
+        Ok::<_, std::io::Error>(())
+    });
+
+    let client = LocalClient::new(config)?;
+    let timed_out = client
+        .post_connector_call_json::<_, serde_json::Value>(
+            "/control/agents/default/connectors/demo/tools/call",
+            &serde_json::json!({"tool_name": "upload"}),
+            Some(Duration::from_millis(120)),
+        )
+        .await
+        .expect_err("explicit timeout must fire");
+    let timed_out = timed_out.downcast_ref::<ControlRequestError>().unwrap();
+    assert_eq!(
+        timed_out.kind,
+        ControlRequestFailureKind::ConnectorCallResultUnknown
+    );
+    assert!(timed_out.has_code(CONNECTOR_CALL_RESULT_UNKNOWN_CODE));
+    assert!(timed_out.to_string().contains("Do not retry automatically"));
+    tokio::time::timeout(Duration::from_secs(2), disconnect_rx)
+        .await
+        .expect("server must observe disconnect cancellation when client times out")?;
+
+    let eof_err = client
+        .post_connector_call_json::<_, serde_json::Value>(
+            "/control/agents/default/connectors/demo/tools/call",
+            &serde_json::json!({"tool_name": "upload"}),
+            None,
+        )
+        .await
+        .expect_err("post-send EOF must fail");
+    let eof_err = eof_err.downcast_ref::<ControlRequestError>().unwrap();
+    assert_eq!(
+        eof_err.kind,
+        ControlRequestFailureKind::ConnectorCallResultUnknown
+    );
+    assert!(eof_err.has_code(CONNECTOR_CALL_RESULT_UNKNOWN_CODE));
+
+    let http_err = client
+        .post_connector_call_json::<_, serde_json::Value>(
+            "/control/agents/default/connectors/demo/tools/call",
+            &serde_json::json!({"tool_name": "upload"}),
+            None,
+        )
+        .await
+        .expect_err("HTTP 504 must return LocalHttpError");
+    assert!(http_err.downcast_ref::<ControlRequestError>().is_none());
+    let http_err = http_err.downcast_ref::<LocalHttpError>().unwrap();
+    assert_eq!(http_err.status_code, 504);
+    assert!(http_err.has_code("mcp_timeout"));
+
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_connector_call_classifies_connect_refused_timeout_and_eof() -> Result<()> {
+    use holon_client::{
+        ControlRequestError, ControlRequestFailureKind, CONNECTOR_CALL_RESULT_UNKNOWN_CODE,
+        CONTROL_REQUEST_NOT_SENT_CODE,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Connect refused -> control_request_not_sent.
+    let closed = TcpListener::bind("127.0.0.1:0").await?;
+    let closed_addr = closed.local_addr()?;
+    drop(closed);
+    let closed_client = LocalClient::remote(
+        ConnectionConfig {
+            home_dir: Default::default(),
+            default_agent_id: "default".into(),
+            socket_path: Default::default(),
+            control_token: None,
+            http_addr: closed_addr.to_string(),
+        },
+        format!("http://{closed_addr}"),
+        "test-token",
+    )?;
+    let err = closed_client
+        .post_connector_call_json::<_, serde_json::Value>(
+            "/control/agents/default/connectors/demo/tools/call",
+            &serde_json::json!({"tool_name": "ping"}),
+            None,
+        )
+        .await
+        .expect_err("closed remote port must fail");
+    let typed = err.downcast_ref::<ControlRequestError>().unwrap();
+    assert_eq!(typed.kind, ControlRequestFailureKind::RequestNotSent);
+    assert!(typed.has_code(CONTROL_REQUEST_NOT_SENT_CODE));
+
+    // 2. Live remote TCP listener: timeout -> result_unknown, EOF -> result_unknown, 200 -> ok.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        // Request A: stall past 120ms client timeout.
+        let (mut s1, _) = listener.accept().await?;
+        let mut buf = [0u8; 1024];
+        let _ = s1.read(&mut buf).await?;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), s1.read(&mut buf)).await;
+        drop(s1);
+
+        // Request B: read request, close immediately (EOF).
+        let (mut s2, _) = listener.accept().await?;
+        let _ = s2.read(&mut buf).await?;
+        drop(s2);
+
+        // Request C: succeed with JSON.
+        let (mut s3, _) = listener.accept().await?;
+        let _ = s3.read(&mut buf).await?;
+        let body = r#"{"ok":true,"agent_id":"default","result":{"done":true}}"#;
+        s3.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+        Ok::<_, std::io::Error>(())
+    });
+
+    let client = LocalClient::remote(
+        ConnectionConfig {
+            home_dir: Default::default(),
+            default_agent_id: "default".into(),
+            socket_path: Default::default(),
+            control_token: None,
+            http_addr: addr.to_string(),
+        },
+        format!("http://{addr}"),
+        "test-token",
+    )?;
+
+    let err = client
+        .post_connector_call_json::<_, serde_json::Value>(
+            "/control/agents/default/connectors/demo/tools/call",
+            &serde_json::json!({"tool_name": "upload"}),
+            Some(std::time::Duration::from_millis(120)),
+        )
+        .await
+        .expect_err("remote timeout must fail");
+    let typed = err.downcast_ref::<ControlRequestError>().unwrap();
+    assert_eq!(
+        typed.kind,
+        ControlRequestFailureKind::ConnectorCallResultUnknown
+    );
+    assert!(typed.has_code(CONNECTOR_CALL_RESULT_UNKNOWN_CODE));
+
+    let err = client
+        .post_connector_call_json::<_, serde_json::Value>(
+            "/control/agents/default/connectors/demo/tools/call",
+            &serde_json::json!({"tool_name": "upload"}),
+            None,
+        )
+        .await
+        .expect_err("remote EOF must fail");
+    let typed = err.downcast_ref::<ControlRequestError>().unwrap();
+    assert_eq!(
+        typed.kind,
+        ControlRequestFailureKind::ConnectorCallResultUnknown
+    );
+    assert!(typed.has_code(CONNECTOR_CALL_RESULT_UNKNOWN_CODE));
+
+    let ok: serde_json::Value = client
+        .post_connector_call_json(
+            "/control/agents/default/connectors/demo/tools/call",
+            &serde_json::json!({"tool_name": "upload"}),
+            None,
+        )
+        .await?;
+    assert_eq!(ok["result"]["done"], true);
+
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_connector_call_slow_dns_resolver_times_out_before_post_and_reports_not_sent(
+) -> Result<()> {
+    use holon_client::{
+        transport_security::HostResolver, ControlRequestError, ControlRequestFailureKind,
+        CONTROL_REQUEST_NOT_SENT_CODE,
+    };
+    use std::{
+        future::Future,
+        net::SocketAddr,
+        pin::Pin,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
+
+    struct DelayedResolver {
+        delay: Duration,
+        target: SocketAddr,
+    }
+
+    impl HostResolver for DelayedResolver {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>>> + Send + 'a>> {
+            let delay = self.delay;
+            let target = self.target;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(vec![target])
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let post_hits = Arc::new(AtomicUsize::new(0));
+    let hits_server = Arc::clone(&post_hits);
+    let server = tokio::spawn(async move {
+        if let Ok((_stream, _)) = listener.accept().await {
+            hits_server.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let resolver = Arc::new(DelayedResolver {
+        delay: Duration::from_millis(700),
+        target: addr,
+    });
+    let client = LocalClient::remote_with_policy(
+        ConnectionConfig {
+            home_dir: Default::default(),
+            default_agent_id: "default".into(),
+            socket_path: Default::default(),
+            control_token: None,
+            http_addr: addr.to_string(),
+        },
+        format!("http://slow-dns.local:{}", addr.port()),
+        "test-token",
+        false,
+        resolver,
+    )?;
+
+    let started = Instant::now();
+    let err = client
+        .post_connector_call_json::<_, serde_json::Value>(
+            "/control/agents/default/connectors/demo/tools/call",
+            &serde_json::json!({"tool_name": "send_document"}),
+            Some(Duration::from_millis(120)),
+        )
+        .await
+        .expect_err("slow DNS resolution must fail within --timeout");
+    let elapsed = started.elapsed();
+
+    let typed = err
+        .downcast_ref::<ControlRequestError>()
+        .unwrap_or_else(|| panic!("expected ControlRequestError, got {err:#}"));
+    assert_eq!(typed.kind, ControlRequestFailureKind::RequestNotSent);
+    assert!(typed.has_code(CONTROL_REQUEST_NOT_SENT_CODE));
+    assert!(
+        elapsed < Duration::from_millis(550),
+        "DNS timeout should not wait for full resolver delay (elapsed={elapsed:?})"
+    );
+    // Give any stray connection attempt a brief moment, then assert zero POSTs.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        post_hits.load(Ordering::SeqCst),
+        0,
+        "timed-out DNS preparation must never issue POST"
+    );
+
+    server.abort();
+    Ok(())
+}

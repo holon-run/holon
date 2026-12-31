@@ -406,6 +406,121 @@ impl std::fmt::Display for LocalHttpError {
 
 impl std::error::Error for LocalHttpError {}
 
+pub const CONTROL_REQUEST_NOT_SENT_CODE: &str = "control_request_not_sent";
+pub const CONNECTOR_CALL_RESULT_UNKNOWN_CODE: &str = "connector_call_result_unknown";
+
+const CONTROL_REQUEST_NOT_SENT_HINT: &str =
+    "The request was not sent to the Holon daemon before this failure.";
+const CONNECTOR_CALL_RESULT_UNKNOWN_HINT: &str =
+    "The request was already sent to the runtime host; disconnecting cancels the in-flight daemon request, but upstream side effects may already have occurred and the outcome is unknown. Do not retry automatically; verify upstream state before retrying (or increase connector request_timeout_ms / --timeout if the call legitimately runs longer).";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlRequestFailureKind {
+    /// Failure occurred before the HTTP request was completely written and flushed.
+    RequestNotSent,
+    /// Client timeout, EOF, or connection/read error occurred after the request
+    /// was written and flushed; upstream execution outcome is unknown.
+    ConnectorCallResultUnknown,
+}
+
+impl ControlRequestFailureKind {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::RequestNotSent => CONTROL_REQUEST_NOT_SENT_CODE,
+            Self::ConnectorCallResultUnknown => CONNECTOR_CALL_RESULT_UNKNOWN_CODE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlRequestError {
+    pub kind: ControlRequestFailureKind,
+    pub path: String,
+    pub message: String,
+    pub hint: String,
+}
+
+impl ControlRequestError {
+    pub fn not_sent(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            kind: ControlRequestFailureKind::RequestNotSent,
+            path: path.into(),
+            message: message.into(),
+            hint: CONTROL_REQUEST_NOT_SENT_HINT.to_string(),
+        }
+    }
+
+    pub fn result_unknown(path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            kind: ControlRequestFailureKind::ConnectorCallResultUnknown,
+            path: path.into(),
+            message: message.into(),
+            hint: CONNECTOR_CALL_RESULT_UNKNOWN_HINT.to_string(),
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        self.kind.code()
+    }
+
+    pub fn has_code(&self, expected: &str) -> bool {
+        self.code() == expected
+    }
+}
+
+impl std::fmt::Display for ControlRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} [{}] Hint: {}", self.message, self.code(), self.hint)
+    }
+}
+
+impl std::error::Error for ControlRequestError {}
+
+/// Shared absolute deadline budget for a single `holon connector call`
+/// operation, spanning preparation (default-agent lookup / remote DNS
+/// resolution), connection, request write/flush, and response reading.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectorCallBudget {
+    timeout: Duration,
+    deadline: tokio::time::Instant,
+}
+
+impl ConnectorCallBudget {
+    pub fn start(timeout: Duration) -> Result<Self> {
+        Self::start_for_path("/api", timeout)
+    }
+
+    pub(crate) fn start_for_path(path: &str, timeout: Duration) -> Result<Self> {
+        if timeout.is_zero() {
+            return Err(ControlRequestError::not_sent(
+                path,
+                "connector call timeout must be greater than zero",
+            )
+            .into());
+        }
+        Ok(Self {
+            timeout,
+            deadline: tokio::time::Instant::now() + timeout,
+        })
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    pub fn format_timeout(&self) -> String {
+        format_duration(self.timeout)
+    }
+
+    pub fn deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+
+    pub fn remaining(&self) -> Option<Duration> {
+        remaining_before_deadline(self.deadline)
+    }
+}
+
 enum EventStreamTransport {
     Http(reqwest::Response),
     #[cfg(unix)]
@@ -444,6 +559,156 @@ async fn read_http_response_body(
             return Ok(body);
         };
         body.extend_from_slice(&chunk);
+    }
+}
+
+fn remaining_before_deadline(deadline: tokio::time::Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(tokio::time::Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+}
+
+fn pre_send_budget(default: Duration, deadline: Option<tokio::time::Instant>) -> Option<Duration> {
+    match deadline {
+        Some(deadline) => {
+            remaining_before_deadline(deadline).map(|remaining| remaining.min(default))
+        }
+        None => Some(default),
+    }
+}
+
+async fn read_http_response_body_for_connector_call(
+    mut response: reqwest::Response,
+    path: &str,
+    network: TuiNetworkPolicy,
+    timeout: Option<Duration>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let chunk_result = match (timeout, deadline) {
+            (Some(limit), Some(deadline)) => {
+                let Some(remaining) = remaining_before_deadline(deadline) else {
+                    return Err(ControlRequestError::result_unknown(
+                        path,
+                        format!(
+                            "connector call timed out after {} waiting for remote response {path}; result is unknown",
+                            format_duration(limit)
+                        ),
+                    )
+                    .into());
+                };
+                match tokio::time::timeout(remaining, response.chunk()).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return Err(ControlRequestError::result_unknown(
+                            path,
+                            format!(
+                                "connector call timed out after {} waiting for remote response {path}; result is unknown",
+                                format_duration(limit)
+                            ),
+                        )
+                        .into());
+                    }
+                }
+            }
+            _ => match tokio::time::timeout(network.read_idle_timeout, response.chunk()).await {
+                Ok(result) => result,
+                Err(_) => {
+                    return Err(ControlRequestError::result_unknown(
+                        path,
+                        format!(
+                            "read idle timeout after {} while reading remote response {path}; result is unknown",
+                            format_duration(network.read_idle_timeout)
+                        ),
+                    )
+                    .into());
+                }
+            },
+        };
+        let chunk = chunk_result.map_err(|err| {
+            ControlRequestError::result_unknown(
+                path,
+                format!(
+                    "connection error reading remote response {path} ({err}); result is unknown"
+                ),
+            )
+        })?;
+        let Some(chunk) = chunk else {
+            return Ok(body);
+        };
+        body.extend_from_slice(&chunk);
+    }
+}
+
+async fn read_connector_call_response(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    path: &str,
+    transport: &str,
+    network: TuiNetworkPolicy,
+    timeout: Option<Duration>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut body = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read_result = match (timeout, deadline) {
+            (Some(limit), Some(deadline)) => {
+                let Some(remaining) = remaining_before_deadline(deadline) else {
+                    return Err(ControlRequestError::result_unknown(
+                        path,
+                        format!(
+                            "connector call timed out after {} waiting for {transport} response {path}; result is unknown",
+                            format_duration(limit)
+                        ),
+                    )
+                    .into());
+                };
+                match tokio::time::timeout(remaining, stream.read(&mut buffer)).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return Err(ControlRequestError::result_unknown(
+                            path,
+                            format!(
+                                "connector call timed out after {} waiting for {transport} response {path}; result is unknown",
+                                format_duration(limit)
+                            ),
+                        )
+                        .into());
+                    }
+                }
+            }
+            _ if body.is_empty() => stream.read(&mut buffer).await,
+            _ => match tokio::time::timeout(network.read_idle_timeout, stream.read(&mut buffer))
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    return Err(ControlRequestError::result_unknown(
+                        path,
+                        format!(
+                            "read idle timeout after {} while reading {transport} response {path}; result is unknown",
+                            format_duration(network.read_idle_timeout)
+                        ),
+                    )
+                    .into());
+                }
+            },
+        };
+        let read = read_result.map_err(|err| {
+            ControlRequestError::result_unknown(
+                path,
+                format!(
+                    "connection error waiting for {transport} response {path} ({err}); result is unknown"
+                ),
+            )
+        })?;
+        if read == 0 {
+            return Ok(body);
+        }
+        body.extend_from_slice(&buffer[..read]);
     }
 }
 
@@ -2438,6 +2703,98 @@ impl LocalClient {
             .with_context(|| format!("failed to decode response body for POST {}", path))
     }
 
+    /// POST a control-plane connector tool call (`tools/call`) with an
+    /// operation-scoped wait policy and delivery-phase error classification.
+    ///
+    /// - When `timeout` is `None`, waits for the first response byte without
+    ///   the ordinary 10s/30s `read_idle_timeout`, relying on the server's
+    ///   connector `request_timeout_ms`.
+    /// - When `timeout` is `Some(limit)`, bounds this call only without
+    ///   changing the client's default network policy.
+    /// - Failures before the request is completely written and flushed return
+    ///   [`ControlRequestError`] with code `control_request_not_sent`.
+    /// - Client timeouts, unexpected EOF, or connection/read errors after the
+    ///   request is written and flushed return [`ControlRequestError`] with
+    ///   code `connector_call_result_unknown`.
+    /// - Valid non-2xx HTTP responses preserve [`LocalHttpError`].
+    pub async fn post_connector_call_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        payload: &B,
+        timeout: Option<Duration>,
+    ) -> Result<T> {
+        let normalized_path = api_path(path);
+        let budget = timeout
+            .map(|limit| ConnectorCallBudget::start_for_path(&normalized_path, limit))
+            .transpose()?;
+        self.post_connector_call_json_with_budget(path, payload, budget)
+            .await
+    }
+
+    /// Variant of [`Self::post_connector_call_json`] that accepts a pre-started
+    /// [`ConnectorCallBudget`] so preparation steps (such as default-agent
+    /// resolution) and the tool-call POST share one absolute deadline.
+    pub async fn post_connector_call_json_with_budget<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        payload: &B,
+        budget: Option<ConnectorCallBudget>,
+    ) -> Result<T> {
+        let path = api_path(path);
+        if !path.starts_with("/api/") || !path.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(ControlRequestError::not_sent(
+                &path,
+                format!("invalid connector call request path {path:?}"),
+            )
+            .into());
+        }
+        let request = RequestSpec::post_json(&path, payload).map_err(|err| {
+            ControlRequestError::not_sent(
+                &path,
+                format!("failed to encode connector call request for {path}: {err}"),
+            )
+        })?;
+        let timeout = budget.map(|b| b.timeout());
+        let deadline = budget.map(|b| b.deadline());
+        let (body, framed) = if self.remote.is_some() {
+            (
+                self.send_remote_connector_call(&request, timeout, deadline)
+                    .await?,
+                true,
+            )
+        } else {
+            #[cfg(unix)]
+            {
+                if self.config.socket_path.exists() {
+                    self.send_unix_connector_call(&request, timeout, deadline)
+                        .await?
+                } else {
+                    self.send_tcp_connector_call(&request, timeout, deadline)
+                        .await?
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                self.send_tcp_connector_call(&request, timeout, deadline)
+                    .await?
+            }
+        };
+        serde_json::from_slice(&body).map_err(|err| {
+            if !framed && err.is_eof() {
+                ControlRequestError::result_unknown(
+                    &path,
+                    format!(
+                        "unexpected EOF decoding response body for POST {path} ({err}); result is unknown"
+                    ),
+                )
+                .into()
+            } else {
+                anyhow::Error::new(err)
+                    .context(format!("failed to decode response body for POST {path}"))
+            }
+        })
+    }
+
     pub async fn delete_control_json<B: Serialize, T: DeserializeOwned>(
         &self,
         path: &str,
@@ -2563,19 +2920,65 @@ impl LocalClient {
         reqwest::RequestBuilder,
         Option<holon_config::NormalizedOrigin>,
     )> {
+        self.prepare_http_request_with_policy(request, include_control_auth, self.network, None)
+            .await
+    }
+
+    async fn prepare_http_request_with_policy(
+        &self,
+        request: &RequestSpec,
+        include_control_auth: bool,
+        mut policy: TuiNetworkPolicy,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(
+        reqwest::RequestBuilder,
+        Option<holon_config::NormalizedOrigin>,
+    )> {
         let (client, remote_origin, bearer) = if let Some(remote) = &self.remote {
             // 1. Re-verify active session for profile-session clients BEFORE touching the network.
             let bearer = remote
                 .bearer_secret_after_session_check()?
                 .map(ToOwned::to_owned);
             // 2. Re-validate DNS and transport policy on every request and reconnect.
-            let target = transport_security::evaluate_origin_transport(
-                &remote.origin,
-                remote.resolver.as_ref(),
-            )
-            .await?;
+            let target = match deadline {
+                Some(deadline) => {
+                    let Some(remaining) = remaining_before_deadline(deadline) else {
+                        return Err(anyhow!(
+                            "timed out before resolving remote target for {}",
+                            request.path
+                        ));
+                    };
+                    tokio::time::timeout(
+                        remaining,
+                        transport_security::evaluate_origin_transport(
+                            &remote.origin,
+                            remote.resolver.as_ref(),
+                        ),
+                    )
+                    .await
+                    .map_err(|_| {
+                        anyhow!("timed out resolving remote target for {}", request.path)
+                    })??
+                }
+                None => {
+                    transport_security::evaluate_origin_transport(
+                        &remote.origin,
+                        remote.resolver.as_ref(),
+                    )
+                    .await?
+                }
+            };
             transport_security::enforce_lan_http_confirmation(&target, remote.lan_http_confirmed)?;
-            let pinned = transport_security::build_pinned_http_client(&target, self.network)?;
+            if let Some(deadline) = deadline {
+                let Some(remaining) = remaining_before_deadline(deadline) else {
+                    return Err(anyhow!(
+                        "timed out before connecting to remote target for {}",
+                        request.path
+                    ));
+                };
+                policy.connect_timeout = policy.connect_timeout.min(remaining);
+            }
+            let pinned = transport_security::build_pinned_http_client(&target, policy)?;
             (pinned, Some(remote.origin.clone()), bearer)
         } else {
             let bearer = if include_control_auth {
@@ -2671,6 +3074,308 @@ impl LocalClient {
         } else {
             format!("http://{}{}", self.config.http_addr, path)
         }
+    }
+
+    async fn send_remote_connector_call(
+        &self,
+        request: &RequestSpec,
+        timeout: Option<Duration>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Vec<u8>> {
+        if let (Some(limit), Some(deadline)) = (timeout, deadline) {
+            if remaining_before_deadline(deadline).is_none() {
+                return Err(ControlRequestError::not_sent(
+                    &request.path,
+                    format!(
+                        "connector call timed out after {} before sending remote request {}",
+                        format_duration(limit),
+                        request.path
+                    ),
+                )
+                .into());
+            }
+        }
+        let (builder, remote_origin) = self
+            .prepare_http_request_with_policy(request, true, self.network, deadline)
+            .await
+            .map_err(|err| ControlRequestError::not_sent(&request.path, err.to_string()))?;
+        let response = match (timeout, deadline) {
+            (Some(limit), Some(deadline)) => {
+                let Some(remaining) = remaining_before_deadline(deadline) else {
+                    return Err(ControlRequestError::not_sent(
+                        &request.path,
+                        format!(
+                            "connector call timed out after {} before sending remote request {}",
+                            format_duration(limit),
+                            request.path
+                        ),
+                    )
+                    .into());
+                };
+                match tokio::time::timeout(remaining, builder.send()).await {
+                    Ok(Ok(response)) => response,
+                    Ok(Err(err)) => {
+                        return Err(classify_remote_connector_send_error(&request.path, err).into());
+                    }
+                    Err(_) => {
+                        return Err(ControlRequestError::result_unknown(
+                            &request.path,
+                            format!(
+                                "connector call timed out after {} waiting for remote response {}; result is unknown",
+                                format_duration(limit),
+                                request.path
+                            ),
+                        )
+                        .into());
+                    }
+                }
+            }
+            _ => match builder.send().await {
+                Ok(response) => response,
+                Err(err) => {
+                    return Err(classify_remote_connector_send_error(&request.path, err).into());
+                }
+            },
+        };
+        let status = response.status();
+        if let Some(origin) = remote_origin.as_ref() {
+            transport_security::reject_redirect_if_present(origin, status, response.headers())?;
+        }
+        let bytes = read_http_response_body_for_connector_call(
+            response,
+            &request.path,
+            self.network,
+            timeout,
+            deadline,
+        )
+        .await?;
+        decode_or_error(status.as_u16(), bytes, &request.path)
+    }
+
+    async fn send_tcp_connector_call(
+        &self,
+        request: &RequestSpec,
+        timeout: Option<Duration>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(Vec<u8>, bool)> {
+        let url = url::Url::parse(&format!("http://{}", self.config.http_addr))
+            .ok()
+            .filter(|url| {
+                url.username().is_empty()
+                    && url.password().is_none()
+                    && url.path() == "/"
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+            .ok_or_else(|| {
+                ControlRequestError::not_sent(
+                    &request.path,
+                    "invalid daemon TCP endpoint: expected a host and optional port",
+                )
+            })?;
+        let host = url.host_str().ok_or_else(|| {
+            ControlRequestError::not_sent(&request.path, "missing daemon TCP host")
+        })?;
+        let port = url.port().unwrap_or(80);
+        let Some(connect_budget) = pre_send_budget(self.network.connect_timeout, deadline) else {
+            return Err(ControlRequestError::not_sent(
+                &request.path,
+                format!("timed out before connecting to Holon control TCP endpoint {host}:{port}"),
+            )
+            .into());
+        };
+        let stream = tokio::time::timeout(
+            connect_budget,
+            tokio::net::TcpStream::connect((
+                host.trim_start_matches('[').trim_end_matches(']'),
+                port,
+            )),
+        )
+        .await
+        .map_err(|_| {
+            ControlRequestError::not_sent(
+                &request.path,
+                format!("timed out connecting to Holon control TCP endpoint {host}:{port}"),
+            )
+        })?
+        .map_err(|err| {
+            ControlRequestError::not_sent(
+                &request.path,
+                format!("failed to connect to Holon control TCP endpoint {host}:{port}: {err}"),
+            )
+        })?;
+        self.send_daemon_http1_connector_call(
+            stream,
+            request,
+            true,
+            &url[url::Position::BeforeHost..url::Position::AfterPort],
+            "TCP",
+            timeout,
+            deadline,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn send_unix_connector_call(
+        &self,
+        request: &RequestSpec,
+        timeout: Option<Duration>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(Vec<u8>, bool)> {
+        let Some(connect_budget) = pre_send_budget(self.network.connect_timeout, deadline) else {
+            return Err(ControlRequestError::not_sent(
+                &request.path,
+                format!(
+                    "timed out before connecting to Holon control socket {}",
+                    self.config.socket_path.display()
+                ),
+            )
+            .into());
+        };
+        let stream = tokio::time::timeout(
+            connect_budget,
+            tokio::net::UnixStream::connect(&self.config.socket_path),
+        )
+        .await
+        .map_err(|_| {
+            ControlRequestError::not_sent(
+                &request.path,
+                format!(
+                    "timed out connecting to Holon control socket {}",
+                    self.config.socket_path.display()
+                ),
+            )
+        })?
+        .map_err(|err| {
+            ControlRequestError::not_sent(
+                &request.path,
+                format!(
+                    "failed to connect to Holon control socket {}: {err}",
+                    self.config.socket_path.display()
+                ),
+            )
+        })?;
+        self.send_daemon_http1_connector_call(
+            stream,
+            request,
+            true,
+            "localhost",
+            "unix-socket",
+            timeout,
+            deadline,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_daemon_http1_connector_call(
+        &self,
+        mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        request: &RequestSpec,
+        include_control_auth: bool,
+        host: &str,
+        transport: &str,
+        timeout: Option<Duration>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(Vec<u8>, bool)> {
+        use tokio::io::AsyncWriteExt;
+
+        let method = match request.method {
+            HttpMethod::Get => "GET",
+            HttpMethod::Post => "POST",
+            HttpMethod::Put => "PUT",
+            HttpMethod::Delete => "DELETE",
+            HttpMethod::Patch => "PATCH",
+        };
+        let mut raw = format!(
+            "{method} {} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept: application/json\r\n",
+            request.path
+        );
+        if include_control_auth {
+            if let Some(token) = &self.config.control_token {
+                let auth = authorization_header_value(token)
+                    .map_err(|err| ControlRequestError::not_sent(&request.path, err.to_string()))?;
+                raw.push_str(&format!("Authorization: {auth}\r\n"));
+            }
+        }
+        if let Some(caller) = &self.caller_agent_id {
+            raw.push_str(&format!("{HOLON_CALLER_AGENT_ID_HEADER}: {caller}\r\n"));
+        }
+        let body_len = request.body.as_ref().map(|body| body.len()).unwrap_or(0);
+        raw.push_str(&format!("Content-Length: {body_len}\r\n"));
+        if request.body.is_some() {
+            raw.push_str("Content-Type: application/json\r\n");
+        }
+        raw.push_str("\r\n");
+
+        // Reject an already-expired deadline before polling the first write:
+        // tokio::time::timeout(Duration::ZERO, ...) can still poll the inner
+        // future once and flush a small side-effecting request onto a ready socket.
+        let Some(write_budget) = pre_send_budget(self.network.read_idle_timeout, deadline) else {
+            return Err(ControlRequestError::not_sent(
+                &request.path,
+                format!(
+                    "timed out before writing {transport} request for {}",
+                    request.path
+                ),
+            )
+            .into());
+        };
+        tokio::time::timeout(write_budget, async {
+            stream.write_all(raw.as_bytes()).await?;
+            if let Some(body) = request.body.as_ref() {
+                stream.write_all(body).await?;
+            }
+            stream.flush().await
+        })
+        .await
+        .map_err(|_| {
+            ControlRequestError::not_sent(
+                &request.path,
+                format!("timed out writing {transport} request for {}", request.path),
+            )
+        })?
+        .map_err(|err| {
+            ControlRequestError::not_sent(
+                &request.path,
+                format!(
+                    "failed to write {transport} request for {}: {err}",
+                    request.path
+                ),
+            )
+        })?;
+
+        let response = read_connector_call_response(
+            &mut stream,
+            &request.path,
+            transport,
+            self.network,
+            timeout,
+            deadline,
+        )
+        .await?;
+        if response.is_empty() {
+            return Err(ControlRequestError::result_unknown(
+                &request.path,
+                format!(
+                    "unexpected EOF waiting for {transport} response {}; result is unknown",
+                    request.path
+                ),
+            )
+            .into());
+        }
+        let parsed = parse_http_response_strict(&response).map_err(|err| {
+            ControlRequestError::result_unknown(
+                &request.path,
+                format!(
+                    "incomplete or unreadable {transport} response for {} ({err}); result is unknown",
+                    request.path
+                ),
+            )
+        })?;
+        let body = decode_or_error(parsed.status_code, parsed.body, &request.path)?;
+        Ok((body, parsed.framed))
     }
 
     async fn send_tcp_discovery(&self, request: &RequestSpec) -> Result<Vec<u8>> {
@@ -3584,6 +4289,92 @@ fn decode_or_error(status_code: u16, body: Vec<u8>, path: &str) -> Result<Vec<u8
     .into())
 }
 
+fn classify_remote_connector_send_error(path: &str, err: reqwest::Error) -> ControlRequestError {
+    if err.is_connect() || err.is_builder() {
+        ControlRequestError::not_sent(
+            path,
+            format!("failed to connect for remote request {path}: {err}"),
+        )
+    } else {
+        ControlRequestError::result_unknown(
+            path,
+            format!(
+                "connection error waiting for remote response {path} ({err}); result is unknown"
+            ),
+        )
+    }
+}
+
+struct ParsedHttpResponseStrict {
+    status_code: u16,
+    body: Vec<u8>,
+    framed: bool,
+}
+
+fn parse_http_response_strict(buffer: &[u8]) -> Result<ParsedHttpResponseStrict> {
+    let header_end = buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| anyhow!("malformed HTTP response: missing header terminator"))?;
+    let header_bytes = &buffer[..header_end];
+    let body = &buffer[header_end + 4..];
+    let header_text = std::str::from_utf8(header_bytes)
+        .context("malformed HTTP response: headers are not valid UTF-8")?;
+    let mut lines = header_text.lines();
+    let status_line = lines
+        .next()
+        .ok_or_else(|| anyhow!("malformed HTTP response: missing status line"))?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| anyhow!("malformed HTTP response: missing status code"))?
+        .parse::<u16>()
+        .context("malformed HTTP response: invalid status code")?;
+    let mut chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            chunked = true;
+        } else if let Some(value) = lower.strip_prefix("content-length:") {
+            let parsed = value
+                .trim()
+                .parse::<usize>()
+                .context("malformed HTTP response: invalid Content-Length")?;
+            content_length = Some(parsed);
+        }
+    }
+
+    if chunked {
+        return Ok(ParsedHttpResponseStrict {
+            status_code,
+            body: decode_chunked_body(body)?,
+            framed: true,
+        });
+    }
+
+    if let Some(expected_len) = content_length {
+        if body.len() < expected_len {
+            return Err(anyhow!(
+                "unexpected EOF: truncated response body (got {} of {} bytes)",
+                body.len(),
+                expected_len
+            ));
+        }
+        return Ok(ParsedHttpResponseStrict {
+            status_code,
+            body: body[..expected_len].to_vec(),
+            framed: true,
+        });
+    }
+
+    Ok(ParsedHttpResponseStrict {
+        status_code,
+        body: body.to_vec(),
+        framed: false,
+    })
+}
+
 fn parse_http_response(buffer: &[u8]) -> Result<ParsedHttpResponse> {
     let header_end = buffer
         .windows(4)
@@ -3660,3 +4451,6 @@ mod tests;
 
 #[cfg(test)]
 mod discovery_timeout_tests;
+
+#[cfg(test)]
+mod connector_call_tests;
