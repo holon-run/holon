@@ -96,7 +96,7 @@ order: 1
 </ul>
 <div class="home-mobile-stage__links">
 <a href="https://apps.apple.com/us/app/holon-agent-remote/id6819978897">iOS App Store ↗</a>
-<a href="https://github.com/holon-run/holon/releases/download/v0.64.0/holon-android-v0.64.0.apk">Android APK ↗</a>
+<a href="https://github.com/holon-run/holon/releases/download/v0.65.0/holon-android-v0.65.0.apk">Android APK ↗</a>
 <a href="/guides/connect-ios-client">iOS pairing guide →</a>
 </div>
 </div>
@@ -116,7 +116,7 @@ order: 1
 </div>
 <div class="home-client-pills">
 <a class="home-pill" href="https://apps.apple.com/us/app/holon-agent-remote/id6819978897">iOS · App Store ↗</a>
-<a class="home-pill" href="https://github.com/holon-run/holon/releases/download/v0.64.0/holon-android-v0.64.0.apk">Android APK ↗</a>
+<a class="home-pill" href="https://github.com/holon-run/holon/releases/download/v0.65.0/holon-android-v0.65.0.apk">Android APK ↗</a>
 <a class="home-pill" href="https://github.com/holon-run/holon/releases/latest">macOS Menu Bar (.dmg) ↗</a>
 </div>
 <p class="home-mobile__links"><a href="https://testflight.apple.com/join/XkTfN12S">iOS beta via TestFlight ↗</a></p>
@@ -233,7 +233,7 @@ You do not need to wire up a multi-agent graph upfront. Install Holon, run `holo
 
 Open `http://localhost:7878` or run `holon tui` to create your first role agent from a template, bind a connector for one recurring job, and add teammates as needed.
 
-<p class="home-start__boundary">Recommended release: <a href="https://github.com/holon-run/holon/releases/tag/v0.64.0">v0.64.0</a></p>
+<p class="home-start__boundary">Recommended release: <a href="https://github.com/holon-run/holon/releases/tag/v0.65.0">v0.65.0</a></p>
 
 <div class="home-actions">
 <a class="home-button home-button--primary" href="/getting-started/">Setup guide · all platforms</a>

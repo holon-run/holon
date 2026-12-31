@@ -177,17 +177,29 @@ Agents call GenerateImage when a task involves visual creation:
 - **Logo and icon design** — generate branding assets or icons.
 - **Illustration** — create visual aids for documentation or presentations.
 
-The tool is part of the `LocalEnvironment` capability family and is available
-to every agent by default.
+## Tool availability
+
+`GenerateImage` belongs to the `LocalEnvironment` capability family and is
+available to every agent by default. The runtime includes it in an agent's
+tool list and prompt preview only when at least one callable image-generation
+route exists. A route is callable when the model advertises image-generation
+support, its transport supports image generation, and the provider route has
+credentials configured.
+
+If `image_generation.default` is unset, a configured turn model that supports
+image generation can supply a route. If no route is callable, `GenerateImage`
+is omitted from the agent's tool list.
 
 ## CLI verification
 
 GenerateImage is a model-facing tool; it is not directly callable from the
-CLI. Agents use it through the normal tool-calling mechanism. The image
-generation model routing can be inspected with:
+CLI. Agents use it through the normal tool-calling mechanism. Operators and
+agents can inspect the default route and list callable image-generation
+models with:
 
 ```bash
 holon config get image_generation.default
+holon config models list --operation generate_image
 ```
 
 ## See also
