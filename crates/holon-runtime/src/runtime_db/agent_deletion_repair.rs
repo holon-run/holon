@@ -7,7 +7,7 @@
 
 mod sealed;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
@@ -267,33 +267,84 @@ fn has_exact_json_keys(
     obj.len() == expected.len() && expected.iter().all(|key| obj.contains_key(*key))
 }
 
-fn is_proven_host_connector_binding_write_tx(
+fn is_valid_connector_binding_write_event(
+    event: &AuditEvent,
+    expected_event_id: &str,
+    identity: &AgentIdentityRecord,
+) -> bool {
+    let Some(obj) = event.data.as_object() else {
+        return false;
+    };
+    event.id == expected_event_id
+        && event.kind == "connector_binding_write"
+        && event.created_at >= identity.created_at
+        && has_exact_json_keys(
+            obj,
+            &[
+                "source",
+                "agent_id",
+                "connector_id",
+                "operation",
+                "tools",
+                "events",
+                "event_scopes",
+                "result",
+            ],
+        )
+        && obj.get("agent_id").and_then(serde_json::Value::as_str)
+            == Some(identity.agent_id.as_str())
+        && obj
+            .get("connector_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        && matches!(
+            obj.get("operation").and_then(serde_json::Value::as_str),
+            Some("bind" | "unbind")
+        )
+        && obj.get("result").and_then(serde_json::Value::as_str) == Some("prepared")
+        && obj.get("source").is_some_and(serde_json::Value::is_string)
+        && obj.get("tools").is_some_and(serde_json::Value::is_array)
+        && obj.get("events").is_some_and(serde_json::Value::is_array)
+        && obj
+            .get("event_scopes")
+            .is_some_and(serde_json::Value::is_array)
+}
+
+fn proven_host_connector_binding_write_created_at_tx(
     tx: &Transaction<'_>,
     prepared_event_id: &str,
-    expected_agent_id: &str,
-) -> Result<bool> {
-    let raw: Option<String> = tx
-        .query_row(
-            "SELECT data_json FROM audit_events
-             WHERE audit_event_id = ?1
-               AND agent_id IS NULL
-               AND kind = 'connector_binding_write'",
-            [prepared_event_id],
-            |r| r.get(0),
-        )
+    identity: &AgentIdentityRecord,
+    has_incarnation_col: bool,
+) -> Result<Option<DateTime<Utc>>> {
+    let sql = if has_incarnation_col {
+        "SELECT data_json, identity_incarnation FROM audit_events
+         WHERE audit_event_id = ?1
+           AND agent_id IS NULL
+           AND kind = 'connector_binding_write'"
+    } else {
+        "SELECT data_json, NULL FROM audit_events
+         WHERE audit_event_id = ?1
+           AND agent_id IS NULL
+           AND kind = 'connector_binding_write'"
+    };
+    let row: Option<(String, Option<i64>)> = tx
+        .query_row(sql, [prepared_event_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    let Some(raw) = raw else {
-        return Ok(false);
+    let Some((raw, row_incarnation)) = row else {
+        return Ok(None);
     };
+    if let Some(inc) = row_incarnation {
+        if u64::try_from(inc).ok() != Some(identity.incarnation) {
+            return Ok(None);
+        }
+    }
     let Ok(event) = serde_json::from_str::<AuditEvent>(&raw) else {
-        return Ok(false);
+        return Ok(None);
     };
-    let Some(obj) = event.data.as_object() else {
-        return Ok(false);
-    };
-    Ok(event.id == prepared_event_id
-        && event.kind == "connector_binding_write"
-        && obj.get("agent_id").and_then(serde_json::Value::as_str) == Some(expected_agent_id))
+    if !is_valid_connector_binding_write_event(&event, prepared_event_id, identity) {
+        return Ok(None);
+    }
+    Ok(Some(event.created_at))
 }
 
 fn table_has_column_tx(tx: &Transaction<'_>, table: &str, column: &str) -> Result<bool> {
@@ -351,8 +402,8 @@ fn inspect_target_repair_audits_tx(
     })?;
     let expected_scope_prefix = format!("deletion_repair:{}:", job.deletion_id);
     let mut proven = Vec::new();
-    let mut proven_binding_write_ids = BTreeSet::new();
-    let mut pending_outcome_prepared_ids = Vec::new();
+    let mut proven_binding_writes = BTreeMap::new();
+    let mut pending_outcomes = Vec::new();
     for row in rows {
         let (audit_event_id, kind, data_json, row_incarnation) = row?;
         if let Some(inc) = row_incarnation {
@@ -411,46 +462,10 @@ fn inspect_target_repair_audits_tx(
                 let Ok(event) = serde_json::from_str::<AuditEvent>(&data_json) else {
                     return Ok(Err("unproven_private_audit_residue".to_owned()));
                 };
-                let Some(obj) = event.data.as_object() else {
-                    return Ok(Err("unproven_private_audit_residue".to_owned()));
-                };
-                let shape_ok = event.id == audit_event_id
-                    && event.kind == "connector_binding_write"
-                    && event.created_at >= identity.created_at
-                    && has_exact_json_keys(
-                        obj,
-                        &[
-                            "source",
-                            "agent_id",
-                            "connector_id",
-                            "operation",
-                            "tools",
-                            "events",
-                            "event_scopes",
-                            "result",
-                        ],
-                    )
-                    && obj.get("agent_id").and_then(serde_json::Value::as_str)
-                        == Some(identity.agent_id.as_str())
-                    && obj
-                        .get("connector_id")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-                    && matches!(
-                        obj.get("operation").and_then(serde_json::Value::as_str),
-                        Some("bind" | "unbind")
-                    )
-                    && obj.get("result").and_then(serde_json::Value::as_str) == Some("prepared")
-                    && obj.get("source").is_some_and(serde_json::Value::is_string)
-                    && obj.get("tools").is_some_and(serde_json::Value::is_array)
-                    && obj.get("events").is_some_and(serde_json::Value::is_array)
-                    && obj
-                        .get("event_scopes")
-                        .is_some_and(serde_json::Value::is_array);
-                if !shape_ok {
+                if !is_valid_connector_binding_write_event(&event, &audit_event_id, identity) {
                     return Ok(Err("unproven_private_audit_residue".to_owned()));
                 }
-                proven_binding_write_ids.insert(audit_event_id.clone());
+                proven_binding_writes.insert(audit_event_id.clone(), event.created_at);
                 proven.push(ProvenLegacyRepairAudit {
                     audit_event_id,
                     kind,
@@ -520,7 +535,7 @@ fn inspect_target_repair_audits_tx(
                 if !shape_ok {
                     return Ok(Err("unproven_private_audit_residue".to_owned()));
                 }
-                pending_outcome_prepared_ids.push(prepared_id.to_owned());
+                pending_outcomes.push((prepared_id.to_owned(), event.created_at));
                 proven.push(ProvenLegacyRepairAudit {
                     audit_event_id,
                     kind,
@@ -531,9 +546,21 @@ fn inspect_target_repair_audits_tx(
             _ => return Ok(Err("unproven_private_audit_residue".to_owned())),
         }
     }
-    for prepared_id in pending_outcome_prepared_ids {
-        if !proven_binding_write_ids.contains(&prepared_id)
-            && !is_proven_host_connector_binding_write_tx(tx, &prepared_id, &identity.agent_id)?
+    for (prepared_id, outcome_created_at) in pending_outcomes {
+        let prepared_created_at = match proven_binding_writes.get(&prepared_id).copied() {
+            Some(ts) => Some(ts),
+            None => proven_host_connector_binding_write_created_at_tx(
+                tx,
+                &prepared_id,
+                identity,
+                has_incarnation_col,
+            )?,
+        };
+        let Some(prepared_created_at) = prepared_created_at else {
+            return Ok(Err("unproven_private_audit_residue".to_owned()));
+        };
+        if !(identity.created_at <= prepared_created_at
+            && prepared_created_at <= outcome_created_at)
         {
             return Ok(Err("unproven_private_audit_residue".to_owned()));
         }

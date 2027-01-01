@@ -5701,4 +5701,423 @@ async fn deletion_repair_preflights_archive_and_converges_pre_5939_connector_aud
             .unwrap();
         assert_eq!(q_target_audits, 0);
     }
+
+    // Part 4: Host-scoped `connector_binding_write` correlation enforces full
+    // structural parity (`result == "prepared"`, `operation`, exact 8 keys) and
+    // timestamp window `identity.created_at <= prepared.created_at <= outcome.created_at`:
+    //   (a) previous-incarnation same-name host `connector_binding_write` stays blocked (0 migration);
+    //   (b) missing-field or non-prepared host `connector_binding_write` stays blocked (0 migration);
+    //   (c) inverted `prepared.created_at > outcome.created_at` stays blocked (0 migration);
+    //   (d) current-incarnation valid host `connector_binding_write` converges cleanly.
+    {
+        let (_home, host) = test_host();
+        let db = host.runtime_db();
+
+        // (a) Same-name previous-incarnation host-scoped `connector_binding_write`.
+        let reincarnated_agent = "host-corr-prev-incarnation";
+        let (reincarnated_id, _reincarnated_job) =
+            park_child_at_post_index_home(&host, reincarnated_agent).await;
+        let prev_incarnation_ts = reincarnated_id.created_at - chrono::Duration::seconds(30);
+        let outcome_ts = reincarnated_id.created_at + chrono::Duration::seconds(2);
+
+        let mut old_host_bind = crate::types::AuditEvent::legacy(
+            "connector_binding_write",
+            serde_json::json!({
+                "source": "operator",
+                "agent_id": reincarnated_agent,
+                "connector_id": "github-inbox",
+                "operation": "bind",
+                "tools": ["*"],
+                "events": [],
+                "event_scopes": [],
+                "result": "prepared",
+            }),
+        );
+        old_host_bind.id = "evt_old_incarnation_host_bind".into();
+        old_host_bind.event_seq = 9001;
+        old_host_bind.created_at = prev_incarnation_ts;
+
+        let mut cur_target_outcome = crate::types::AuditEvent::legacy(
+            "connector_write_outcome",
+            serde_json::json!({
+                "prepared_event_id": old_host_bind.id,
+                "result": "applied",
+                "durability": "confirmed",
+            }),
+        );
+        cur_target_outcome.id = "evt_cur_outcome_pointing_to_old_host".into();
+        cur_target_outcome.event_seq = 1;
+        cur_target_outcome.created_at = outcome_ts;
+
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO audit_events
+                   (audit_event_id, event_seq, agent_id, kind, created_at, data_json, identity_incarnation)
+                 VALUES (?1, ?2, NULL, 'connector_binding_write', ?3, ?4, NULL)",
+                rusqlite::params![
+                    old_host_bind.id,
+                    old_host_bind.event_seq as i64,
+                    old_host_bind.created_at.to_rfc3339(),
+                    serde_json::to_string(&old_host_bind)?,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO audit_events
+                   (audit_event_id, event_seq, agent_id, kind, created_at, data_json, identity_incarnation)
+                 VALUES (?1, 1, ?2, 'connector_write_outcome', ?3, ?4, NULL)",
+                rusqlite::params![
+                    cur_target_outcome.id,
+                    reincarnated_agent,
+                    cur_target_outcome.created_at.to_rfc3339(),
+                    serde_json::to_string(&cur_target_outcome)?,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let prev_inspect = host
+            .inspect_deletion_repair(reincarnated_agent)
+            .await
+            .unwrap();
+        assert!(
+            !prev_inspect.diagnostic.safe_to_repair,
+            "previous-incarnation host prepared event must not satisfy current outcome: {:?}",
+            prev_inspect.diagnostic
+        );
+        assert!(prev_inspect
+            .diagnostic
+            .blockers
+            .iter()
+            .any(|b| b == "unproven_private_audit_residue"));
+        assert!(host
+            .apply_deletion_repair(
+                reincarnated_agent,
+                "operator",
+                &repair_request_from(&prev_inspect, true)
+            )
+            .await
+            .is_err());
+        assert!(
+            !crate::runtime_db::agent_deletion_repair::rehome_proven_post_purge_target_audits(
+                db,
+                reincarnated_agent
+            )
+            .unwrap()
+        );
+        let prev_target_count: i64 = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1",
+                [reincarnated_agent],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            prev_target_count, 1,
+            "must not migrate cross-incarnation outcome"
+        );
+
+        // (b) Missing-field (`result` / `operation` omitted) & inverted-order (`prepared > outcome`)
+        //     host-scoped `connector_binding_write` rows both stay blocked with 0 migration.
+        for (suffix, host_data, prepared_offset_secs, outcome_offset_secs) in [
+            (
+                "missing-fields",
+                serde_json::json!({
+                    "source": "operator",
+                    "agent_id": "host-corr-missing-fields",
+                    "connector_id": "github-inbox",
+                }),
+                1_i64,
+                3_i64,
+            ),
+            (
+                "inverted-time",
+                serde_json::json!({
+                    "source": "operator",
+                    "agent_id": "host-corr-inverted-time",
+                    "connector_id": "github-inbox",
+                    "operation": "unbind",
+                    "tools": ["*"],
+                    "events": [],
+                    "event_scopes": [],
+                    "result": "prepared",
+                }),
+                5_i64,
+                2_i64,
+            ),
+        ] {
+            let bad_host_agent = format!("host-corr-{suffix}");
+            let (bad_id, _bad_job) = park_child_at_post_index_home(&host, &bad_host_agent).await;
+            let mut host_bind =
+                crate::types::AuditEvent::legacy("connector_binding_write", host_data);
+            host_bind.id = format!("evt_host_bind_{suffix}");
+            host_bind.event_seq = if suffix == "missing-fields" {
+                9002
+            } else {
+                9003
+            };
+            host_bind.created_at =
+                bad_id.created_at + chrono::Duration::seconds(prepared_offset_secs);
+
+            let mut target_outcome = crate::types::AuditEvent::legacy(
+                "connector_write_outcome",
+                serde_json::json!({
+                    "prepared_event_id": host_bind.id,
+                    "result": "applied",
+                    "durability": "confirmed",
+                }),
+            );
+            target_outcome.id = format!("evt_target_outcome_{suffix}");
+            target_outcome.event_seq = 1;
+            target_outcome.created_at =
+                bad_id.created_at + chrono::Duration::seconds(outcome_offset_secs);
+
+            db.transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO audit_events
+                       (audit_event_id, event_seq, agent_id, kind, created_at, data_json, identity_incarnation)
+                     VALUES (?1, ?2, NULL, 'connector_binding_write', ?3, ?4, NULL)",
+                    rusqlite::params![
+                        host_bind.id,
+                        host_bind.event_seq as i64,
+                        host_bind.created_at.to_rfc3339(),
+                        serde_json::to_string(&host_bind)?,
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO audit_events
+                       (audit_event_id, event_seq, agent_id, kind, created_at, data_json, identity_incarnation)
+                     VALUES (?1, 1, ?2, 'connector_write_outcome', ?3, ?4, NULL)",
+                    rusqlite::params![
+                        target_outcome.id,
+                        bad_host_agent,
+                        target_outcome.created_at.to_rfc3339(),
+                        serde_json::to_string(&target_outcome)?,
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+            let bad_inspect = host.inspect_deletion_repair(&bad_host_agent).await.unwrap();
+            assert!(
+                !bad_inspect.diagnostic.safe_to_repair,
+                "case={suffix} must stay blocked: {:?}",
+                bad_inspect.diagnostic
+            );
+            assert!(bad_inspect
+                .diagnostic
+                .blockers
+                .iter()
+                .any(|b| b == "unproven_private_audit_residue"));
+            assert!(host
+                .apply_deletion_repair(
+                    &bad_host_agent,
+                    "operator",
+                    &repair_request_from(&bad_inspect, true)
+                )
+                .await
+                .is_err());
+            assert!(
+                !crate::runtime_db::agent_deletion_repair::rehome_proven_post_purge_target_audits(
+                    db,
+                    &bad_host_agent
+                )
+                .unwrap()
+            );
+            let still_target: i64 = db
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1",
+                    [&bad_host_agent],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(still_target, 1, "case={suffix} must leave 0 migrations");
+        }
+
+        // (c) Target-scoped `connector_binding_write` with `prepared.created_at > outcome.created_at`
+        //     also stays blocked with 0 migrations.
+        {
+            let inv_target_agent = "target-corr-inverted-time";
+            let (inv_id, _inv_job) = park_child_at_post_index_home(&host, inv_target_agent).await;
+            let mut target_bind = crate::types::AuditEvent::legacy(
+                "connector_binding_write",
+                serde_json::json!({
+                    "source": "operator",
+                    "agent_id": inv_target_agent,
+                    "connector_id": "github-inbox",
+                    "operation": "unbind",
+                    "tools": ["*"],
+                    "events": [],
+                    "event_scopes": [],
+                    "result": "prepared",
+                }),
+            );
+            target_bind.id = "evt_target_bind_inverted".into();
+            target_bind.event_seq = 1;
+            target_bind.created_at = inv_id.created_at + chrono::Duration::seconds(5);
+
+            let mut target_outcome = crate::types::AuditEvent::legacy(
+                "connector_write_outcome",
+                serde_json::json!({
+                    "prepared_event_id": target_bind.id,
+                    "result": "applied",
+                    "durability": "confirmed",
+                }),
+            );
+            target_outcome.id = "evt_target_outcome_inverted".into();
+            target_outcome.event_seq = 2;
+            target_outcome.created_at = inv_id.created_at + chrono::Duration::seconds(2);
+
+            db.transaction(|tx| {
+                for (seq, evt) in [(1_i64, &target_bind), (2_i64, &target_outcome)] {
+                    tx.execute(
+                        "INSERT INTO audit_events
+                           (audit_event_id, event_seq, agent_id, kind, created_at, data_json, identity_incarnation)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+                        rusqlite::params![
+                            evt.id,
+                            seq,
+                            inv_target_agent,
+                            evt.kind,
+                            evt.created_at.to_rfc3339(),
+                            serde_json::to_string(evt)?,
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+            let inv_inspect = host
+                .inspect_deletion_repair(inv_target_agent)
+                .await
+                .unwrap();
+            assert!(!inv_inspect.diagnostic.safe_to_repair);
+            assert!(inv_inspect
+                .diagnostic
+                .blockers
+                .iter()
+                .any(|b| b == "unproven_private_audit_residue"));
+            assert!(
+                !crate::runtime_db::agent_deletion_repair::rehome_proven_post_purge_target_audits(
+                    db,
+                    inv_target_agent
+                )
+                .unwrap()
+            );
+        }
+
+        // (d) Current-incarnation valid host-scoped `connector_binding_write`
+        //     (`identity.created_at <= prepared.created_at <= outcome.created_at`)
+        //     converges cleanly and completes deletion.
+        let ok_host_agent = "host-corr-valid-current";
+        let (ok_id, _ok_job) = park_child_at_post_index_home(&host, ok_host_agent).await;
+        let mut valid_host_bind = crate::types::AuditEvent::legacy(
+            "connector_binding_write",
+            serde_json::json!({
+                "source": "operator",
+                "agent_id": ok_host_agent,
+                "connector_id": "github-inbox",
+                "operation": "unbind",
+                "tools": ["*"],
+                "events": [],
+                "event_scopes": [],
+                "result": "prepared",
+            }),
+        );
+        valid_host_bind.id = "evt_valid_host_bind_current".into();
+        valid_host_bind.event_seq = 9004;
+        valid_host_bind.created_at = ok_id.created_at + chrono::Duration::seconds(1);
+
+        let mut valid_target_outcome = crate::types::AuditEvent::legacy(
+            "connector_write_outcome",
+            serde_json::json!({
+                "prepared_event_id": valid_host_bind.id,
+                "result": "applied",
+                "durability": "confirmed",
+            }),
+        );
+        valid_target_outcome.id = "evt_valid_target_outcome_current".into();
+        valid_target_outcome.event_seq = 1;
+        valid_target_outcome.created_at = ok_id.created_at + chrono::Duration::seconds(2);
+
+        db.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO audit_events
+                   (audit_event_id, event_seq, agent_id, kind, created_at, data_json, identity_incarnation)
+                 VALUES (?1, ?2, NULL, 'connector_binding_write', ?3, ?4, NULL)",
+                rusqlite::params![
+                    valid_host_bind.id,
+                    valid_host_bind.event_seq as i64,
+                    valid_host_bind.created_at.to_rfc3339(),
+                    serde_json::to_string(&valid_host_bind)?,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO audit_events
+                   (audit_event_id, event_seq, agent_id, kind, created_at, data_json, identity_incarnation)
+                 VALUES (?1, 1, ?2, 'connector_write_outcome', ?3, ?4, NULL)",
+                rusqlite::params![
+                    valid_target_outcome.id,
+                    ok_host_agent,
+                    valid_target_outcome.created_at.to_rfc3339(),
+                    serde_json::to_string(&valid_target_outcome)?,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let ok_inspect = host.inspect_deletion_repair(ok_host_agent).await.unwrap();
+        assert!(
+            ok_inspect.diagnostic.safe_to_repair,
+            "valid current-incarnation host prepared event must allow repair: {:?}",
+            ok_inspect.diagnostic
+        );
+        let ok_applied = host
+            .apply_deletion_repair(
+                ok_host_agent,
+                "operator",
+                &repair_request_from(&ok_inspect, true),
+            )
+            .await
+            .unwrap();
+        assert!(ok_applied.applied);
+        let (ok_target_rows, ok_host_rows): (i64, i64) = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM audit_events WHERE agent_id = ?1),
+                    (SELECT COUNT(*) FROM audit_events
+                     WHERE agent_id IS NULL
+                       AND audit_event_id IN ('evt_valid_host_bind_current', 'evt_valid_target_outcome_current'))",
+                [ok_host_agent],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(ok_target_rows, 0);
+        assert_eq!(ok_host_rows, 2);
+
+        let _ = fs::remove_dir_all(host.agent_data_dir(ok_host_agent).join("tmp/linked"));
+        let ok_pending = db
+            .agent_deletions()
+            .latest_for_agent(ok_host_agent)
+            .unwrap()
+            .unwrap();
+        host.execute_deletion_job(ok_pending).await.unwrap();
+        assert_eq!(
+            db.agent_deletions()
+                .latest_for_agent(ok_host_agent)
+                .unwrap()
+                .unwrap()
+                .status,
+            AgentDeletionStatus::Completed
+        );
+    }
 }

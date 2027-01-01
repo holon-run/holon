@@ -143,6 +143,16 @@ impl RuntimeTransitionRepository<'_> {
             )?;
         }
         validate_agent_state_mutation_tx(tx, Some(&command.agent_state))?;
+        if agent_deletion && command.agent_state.expected.is_none() {
+            let actual = agent_state_tx(tx, &command.agent_id)?;
+            if actual.is_some() && actual.as_ref() != Some(command.agent_state.record.as_ref()) {
+                return Err(RuntimeStateTransitionConflict::concurrent_mutation(
+                    "agent_state",
+                    &command.agent_id,
+                )
+                .into());
+            }
+        }
         validate_focus_target_tx(tx, &command.agent_state.record)?;
         let execution_protocol = if synchronize_execution_protocol {
             execution_protocol_repository::synchronize_work_item_revisions_tx(
@@ -178,7 +188,14 @@ impl RuntimeTransitionRepository<'_> {
         )?;
         inject_fault(command.fault, TransitionFaultPoint::AfterValidation)?;
 
-        let agent_state_applied = apply_agent_state_mutation_tx(tx, Some(&command.agent_state))?;
+        let skip_absent_deleted_state = agent_deletion
+            && command.agent_state.expected.is_none()
+            && agent_state_tx(tx, &command.agent_id)?.is_none();
+        let agent_state_applied = if skip_absent_deleted_state {
+            false
+        } else {
+            apply_agent_state_mutation_tx(tx, Some(&command.agent_state))?
+        };
         let mut applied = agent_state_applied;
         let mut work_items = Vec::new();
         for work_item in &command.work_items {
@@ -232,7 +249,7 @@ impl RuntimeTransitionRepository<'_> {
             &command.index_changes,
             command.fault,
             PostCommitEffects {
-                agent_state: Some(command.agent_state.clone()),
+                agent_state: (!skip_absent_deleted_state).then(|| command.agent_state.clone()),
                 work_items,
                 wait_condition_writes,
                 briefs: command.brief_evidence.clone(),
