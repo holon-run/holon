@@ -81,7 +81,12 @@ private fun inlineCodeSpan(value: String, target: Int): Boolean {
             val closingStart = search
             while (search < lineEnd && value[search] == '`') search += 1
             if (search - closingStart == delimiterLength) {
-                return target > cursor && target < closingStart
+                if (target > cursor && target < closingStart) return true
+                if (target > search) {
+                    cursor = search
+                    break
+                }
+                return false
             }
         }
     }

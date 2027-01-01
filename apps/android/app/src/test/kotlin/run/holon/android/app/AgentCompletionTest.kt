@@ -44,6 +44,15 @@ class AgentCompletionTest {
     }
 
     @Test
+    fun `continues scanning after an earlier inline code span`() {
+        val value = "前 `x` 后 `` @web ``"
+        assertNull(agentCompletionAt(value, value.indexOf("@web") + 4))
+
+        val afterSecondSpan = "$value @api"
+        assertEquals("api", agentCompletionAt(afterSecondSpan, afterSecondSpan.length)?.query)
+    }
+
+    @Test
     fun `navigation wraps within the rendered candidate range`() {
         assertEquals(7, agentCompletionIndexAfterMove(0, -1, maxAgentCompletionOptions))
         assertEquals(0, agentCompletionIndexAfterMove(7, 1, maxAgentCompletionOptions))
