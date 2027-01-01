@@ -398,9 +398,9 @@ use crate::runtime::resident_scheduling::{
 ///
 /// Timers (all `Completed` so only the history window exposes them):
 /// - `t-d`: updated 1970-01-01T00:16:42.000Z
-/// - `t-b`: updated 1970-01-01T00:16:41.000Z (same cold millis as `t-a`)
-/// - `t-a`: updated 1970-01-01T00:16:41.000Z (same cold millis as `t-b`)
-/// - `t-c`: updated 1970-01-01T00:16:40.000Z
+/// - `t-a`: updated 1970-01-01T00:16:41.000Z + 100ns (same cold millis as `t-b`)
+/// - `t-b`: updated 1970-01-01T00:16:41.000Z + 500ns (same cold millis as `t-a`)
+/// - `t-c`: created 1970-01-01T00:16:40.000Z, updated 1970-01-01T00:16:43.000Z
 ///
 /// Triggers:
 /// - `g-d`: created 1970-01-01T00:16:42.000Z
@@ -419,14 +419,14 @@ fn fixed_projection_capture() -> CapturedScheduling {
     let at = |seconds: i64, nanos: u32| DateTime::from_timestamp(seconds, nanos).unwrap();
     let base = 1_000i64;
     // Created / updated instants:
-    // t-a created base+1, updated base+1.000000500  (nanos in the same milli)
-    // t-b created base+1, updated base+1.000000100
-    // t-c created base+0, updated base+0
+    // t-a created base+1, updated base+1.000000100  (nanos in the same milli)
+    // t-b created base+1, updated base+1.000000500
+    // t-c created base+0, updated base+3 (earliest created, latest updated)
     // t-d created base+2, updated base+2
     let timers = [
-        ("t-a", at(base + 1, 0), at(base + 1, 500)),
-        ("t-b", at(base + 1, 0), at(base + 1, 100)),
-        ("t-c", at(base, 0), at(base, 0)),
+        ("t-a", at(base + 1, 0), at(base + 1, 100)),
+        ("t-b", at(base + 1, 0), at(base + 1, 500)),
+        ("t-c", at(base, 0), at(base + 3, 0)),
         ("t-d", at(base + 2, 0), at(base + 2, 0)),
     ];
     let triggers = [
@@ -560,7 +560,7 @@ fn trigger_ids(triggers: &[ExternalTriggerRecordLoan]) -> Vec<String> {
 /// Derived by hand (see the fixture doc comment):
 /// - loaded timers order by created_at desc, tie by id: `[t-d, t-a, t-b, t-c]`
 /// - cold timers select by updated_millis desc, created_millis desc, tie by
-///   id, then reverse: `[t-c, t-b, t-a, t-d]`
+///   id, then reverse: `[t-b, t-a, t-d, t-c]`
 /// - loaded triggers order by created_at desc, tie by id: `[g-d, g-b, g-a]`
 /// - cold triggers select by created_millis desc, tie by id: `[g-d, g-a, g-b]`
 #[test]
@@ -572,7 +572,7 @@ fn loaded_and_cold_projection_orders_from_same_capture() -> Result<()> {
 
     let cold = fixed_projection_capture();
     let (cold_timers, cold_triggers, _) = project_cold_scheduling_records(cold, 4)?;
-    assert_eq!(timer_ids(&cold_timers), ["t-c", "t-b", "t-a", "t-d"]);
+    assert_eq!(timer_ids(&cold_timers), ["t-b", "t-a", "t-d", "t-c"]);
     assert_eq!(trigger_ids(&cold_triggers), ["g-d", "g-a", "g-b"]);
     Ok(())
 }
@@ -600,9 +600,10 @@ fn timer_limit_zero_keeps_triggers_and_truncation_keeps_selected_ids() -> Result
 
     let cold = fixed_projection_capture();
     let (timers, triggers, _) = project_cold_scheduling_records(cold, 2)?;
-    // Cold selection picks the first two by its own order (t-d, t-a) then
-    // reverses the kept slice: [t-a, t-d].
-    assert_eq!(timer_ids(&timers), ["t-a", "t-d"]);
+    // Cold selection keeps the head of its updated-millis order, whose first
+    // two are (t-c, t-d) because t-c is the latest updated, then reverses
+    // the kept slice: [t-d, t-c].
+    assert_eq!(timer_ids(&timers), ["t-d", "t-c"]);
     assert_eq!(trigger_ids(&triggers), ["g-d", "g-a", "g-b"]);
     Ok(())
 }
@@ -686,7 +687,7 @@ fn loans_survive_released_vectors_and_material_and_can_be_last_holder() -> Resul
     drop(material);
     drop(trigger);
     let wire = serde_json::to_value(&*timer)?;
-    assert_eq!(wire["id"], "t-a");
+    assert_eq!(wire["id"], "t-d");
     drop(wire);
     drop(timer);
     assert!(
