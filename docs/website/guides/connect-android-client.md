@@ -114,6 +114,17 @@ already submitted to the runtime is unaffected.
   Unavailable or unconfigured model options are filtered automatically so only callable candidates appear in the picker.
   - For ACP-backed agents, the picker displays ACP model and thinking-level choices, shows the current effective model and any pending next-turn model when they differ, surfaces model or thinking-level errors, and supports refreshing live choices (when available) or resetting either setting to default. Changes save to the agent without switching a running task and take effect on the next turn.
 - **System Share Sheet Integration:** Share text, links, or documents from other Android apps directly into an agent's input composer.
+- **Agent @ Completion:** Type a standalone `@` in the input composer to open
+  a completion menu listing up to 8 agents loaded in the app, filtered by
+  agent ID or display name (case-insensitive substring match). The menu does
+  not open for embedded forms such as `me@web`, `@@web`, or `@` in a URL,
+  inside Markdown code spans or fenced code blocks, or during IME composition.
+  Tap a suggestion to confirm. With an external keyboard, use `↑` / `↓` to
+  move through the list and `Enter` or `Tab` to confirm; `Esc` closes the menu
+  without changing your text. Confirming replaces only the `@...` fragment
+  before the cursor with plain text `@agent:<agent_id>`; the message is sent
+  as normal text to the current conversation and does not wake the referenced
+  agent.
 - **Offline Outbox:** Prompts written while offline are queued and sent when the
   connection returns, without duplicate submissions.
 - **In-App Browser:** Local App routes and web links open inside the app and
