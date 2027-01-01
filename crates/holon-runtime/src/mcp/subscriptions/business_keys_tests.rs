@@ -613,6 +613,8 @@ async fn poll_and_push_missing_or_invalid_business_keys_do_not_dedup_or_drop() {
                     include_acked: true,
                     limit: Some(50),
                     ack_through: None,
+                    ack: false,
+                    include_payload: false,
                 },
                 Utc::now(),
             )?;
