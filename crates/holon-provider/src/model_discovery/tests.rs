@@ -2318,29 +2318,45 @@ fn discovery_cache_key_separates_sibling_endpoints() {
 
 #[test]
 fn discovery_cache_key_reads_legacy_provider_keys() {
-    let legacy = r#"{
-        "providers": {
-            "local-custom": {
+    let fetched_at = (Utc::now() - chrono::TimeDelta::seconds(120))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let legacy = format!(
+        r#"{{
+        "providers": {{
+            "local-custom": {{
                 "provider": "local-custom",
-                "fetched_at": "2026-01-01T00:00:00Z",
+                "fetched_at": "{fetched_at}",
                 "source_url": "http://127.0.0.1:8000/v1/models",
                 "models": []
-            }
-        }
-    }"#;
-    let cache: ModelDiscoveryCacheFile = serde_json::from_str(legacy).unwrap();
+            }}
+        }}
+    }}"#
+    );
+    let cache: ModelDiscoveryCacheFile = serde_json::from_str(&legacy).unwrap();
     let provider = custom_openai_provider("http://127.0.0.1:8000".into());
     assert_eq!(
         discovery_cache_status_for_provider(
             &provider,
             None,
             &cache,
-            Duration::from_secs(60 * 60 * 24 * 365),
+            Duration::from_secs(60 * 60),
             false
         )
         .state,
         ModelDiscoveryCacheState::Fresh,
         "a bare provider key keeps the default-endpoint cache entry readable"
+    );
+    assert_eq!(
+        discovery_cache_status_for_provider(
+            &provider,
+            None,
+            &cache,
+            Duration::from_secs(60),
+            false
+        )
+        .state,
+        ModelDiscoveryCacheState::Stale,
+        "a legacy provider-key entry still becomes stale past its TTL"
     );
 }
 
