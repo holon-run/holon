@@ -54,7 +54,7 @@ class HolonVisualSnapshotTest {
                 OperatorInputText("请检查发布准备情况。", null, "Operator", ui("待处理"))
                 PendingMessagesCard(samplePendingInputs(), false, {}, {})
                 Text("结果和输入框仍有足够阅读空间。", style = MaterialTheme.typography.bodyMedium)
-                MessageComposer("", emptyList(), false, false, false, false, {}, {}, {}, {}, {}, {}, {})
+                MessageComposer("", emptyList(), emptyList(), false, false, false, false, {}, {}, {}, {}, {}, {}, {})
             }
         }
     }
@@ -63,7 +63,7 @@ class HolonVisualSnapshotTest {
         paparazzi.snapshot {
             PreviewFrame {
                 PendingMessagesCard(samplePendingInputs(), true, {}, {})
-                MessageComposer("", emptyList(), false, false, false, false, {}, {}, {}, {}, {}, {}, {})
+                MessageComposer("", emptyList(), emptyList(), false, false, false, false, {}, {}, {}, {}, {}, {}, {})
             }
         }
     }
@@ -111,7 +111,7 @@ class HolonVisualSnapshotTest {
         paparazzi.snapshot {
             PreviewFrame {
                 BriefContent(HolonBrief("brief", "tester", null, "result", "2026-09-29T07:12:00Z", "## 验收结果\n\n已完成 **消息接收** 和文件浏览。\n\n- 结果直接展示\n- 过程按需展开", listOf(HolonBriefAttachment("file", "android-acceptance.md", "workspace://test/report.md", null)), null), onFile = { _, _ -> }, onWork = {})
-                MessageComposer("", emptyList(), false, false, false, false, {}, {}, {}, {}, {}, {}, {})
+                MessageComposer("", emptyList(), emptyList(), false, false, false, false, {}, {}, {}, {}, {}, {}, {})
             }
         }
     }
@@ -123,7 +123,7 @@ class HolonVisualSnapshotTest {
             CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 1.5f)) {
                 PreviewFrame(darkTheme = true) {
                     BriefPlaceholder(BriefLoadState.Failed("Connection interrupted"), offline = true, onRetry = {})
-                    MessageComposer("Please review the report.\nKeep the draft while viewing files.", emptyList(), false, false, true, false, {}, {}, {}, {}, {}, {}, {})
+                    MessageComposer("Please review the report.\nKeep the draft while viewing files.", emptyList(), emptyList(), false, false, true, false, {}, {}, {}, {}, {}, {}, {})
                 }
             }
         }
