@@ -57,18 +57,6 @@ pub(super) async fn handle(client: LocalClient, json: bool, command: InboxComman
             aggregate_inbox_status(&client, &agent_path, url.path()).await?
         }
         InboxCommands::Read {
-            entry_id: Some(entry_id),
-            ..
-        } => {
-            if matches!(entry_id.as_str(), "" | "." | "..") {
-                bail!("invalid inbox entry ID");
-            }
-            url.path_segments_mut()
-                .map_err(|_| anyhow!("failed to construct inbox entry path"))?
-                .extend(["entries", &entry_id]);
-            client.get_control_json(url.path()).await?
-        }
-        InboxCommands::Read {
             ack_through: Some(through_position),
             query,
             ..
@@ -80,11 +68,44 @@ pub(super) async fn handle(client: LocalClient, json: bool, command: InboxComman
                 )
                 .await?
         }
-        InboxCommands::Read { query, .. } => {
-            let query = page_query(&query);
-            client
-                .get_control_json(&format!("{}/entries{query}", url.path()))
-                .await?
+        InboxCommands::Read {
+            entry_id,
+            ack,
+            no_ack,
+            query,
+            ..
+        } => {
+            let should_ack = ack
+                || (!no_ack
+                    && !query.include_acked
+                    && caller.as_deref() == Some(agent_id.as_str()));
+            url.path_segments_mut()
+                .map_err(|_| anyhow!("failed to construct inbox path"))?
+                .push("entries");
+            if let Some(id) = &entry_id {
+                if matches!(id.as_str(), "" | "." | "..") {
+                    bail!("invalid inbox entry ID");
+                }
+                url.path_segments_mut()
+                    .map_err(|_| anyhow!("failed to construct inbox entry path"))?
+                    .push(id);
+            }
+            if should_ack {
+                let mut body = if entry_id.is_some() {
+                    json!({})
+                } else {
+                    json!(query)
+                };
+                body["ack"] = json!(true);
+                client
+                    .post_control_json(&format!("{}/read", url.path()), &body)
+                    .await?
+            } else {
+                let query = page_query(&query);
+                client
+                    .get_control_json(&format!("{}{query}", url.path()))
+                    .await?
+            }
         }
         InboxCommands::Context {
             position,
@@ -471,6 +492,9 @@ fn page_query(options: &InboxReadOptions) -> String {
     }
     if options.include_acked {
         query.append_pair("include_acked", "true");
+    }
+    if options.include_payload {
+        query.append_pair("include_payload", "true");
     }
     if let Some(limit) = options.limit {
         query.append_pair("limit", &limit.to_string());

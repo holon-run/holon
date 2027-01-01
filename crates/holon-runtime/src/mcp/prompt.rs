@@ -104,7 +104,7 @@ pub(super) fn render(
         return None;
     }
     Some(format!(
-        "## Bound Connectors\n\nConnector access lets you use a connector's declared tools and events, but does not automatically deliver events. Read the tool schema before first use and call tools with `holon connector call <connector_id> <tool_name> --args-stdin` passing a JSON object on stdin (pass `--timeout <DURATION>` only to cap client wait time for one call; otherwise it waits for the connector's `request_timeout_ms`). If a call fails with `connector_call_result_unknown`, the request was already sent and the outcome is unknown—do not retry automatically without checking upstream state. When you need to track a repository or PR, create, inspect, update, or remove your own subscriptions with `holon inbox sub` or `holon inbox follow-pr`.\n{content}"
+        "## Bound Connectors\n\nConnector access lets you use a connector's declared tools and events, but does not automatically deliver events. Read the tool schema before first use and call tools with `holon connector call <connector_id> <tool_name> --args-stdin` passing a JSON object on stdin (pass `--timeout <DURATION>` only to cap client wait time for one call; otherwise it waits for the connector's `request_timeout_ms`). If a call fails with `connector_call_result_unknown`, the request was already sent and the outcome is unknown—do not retry automatically without checking upstream state. When you need to track a repository or PR, create, inspect, update, or remove your own subscriptions with `holon inbox sub` or `holon inbox follow-pr`. Use `holon inbox read --include-payload` to read and acknowledge your own events, or add `--no-ack` to peek.\n{content}"
     ))
 }
 

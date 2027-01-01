@@ -42,7 +42,21 @@ pub struct InboxReadQuery {
     group_key: Option<String>,
     group_by_key: bool,
     include_acked: bool,
+    include_payload: bool,
     limit: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct InboxReadRequest {
+    ack: bool,
+    #[serde(flatten)]
+    query: InboxReadQuery,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InboxDetailRequest {
+    ack: bool,
 }
 
 impl InboxReadQuery {
@@ -53,6 +67,8 @@ impl InboxReadQuery {
             group_key: self.group_key.as_deref(),
             group_by_key: self.group_by_key,
             include_acked: self.include_acked,
+            include_payload: self.include_payload,
+            ack: false,
             limit: self.limit,
             ack_through,
         }
@@ -97,6 +113,7 @@ pub struct InboxAckResponse {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct InboxEntryDetail {
+    acked_count: usize,
     metadata: InboxEntry,
     payload: Option<InboxDetailPayload>,
 }
@@ -121,16 +138,7 @@ enum InboxPayloadData {
 impl From<EntryDetail> for InboxEntryDetail {
     fn from(entry: EntryDetail) -> Self {
         let payload = entry.payload.map(|payload| {
-            let media_type = payload
-                .content_type
-                .split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            let json = (media_type == "application/json" || media_type.ends_with("+json"))
-                .then(|| serde_json::from_slice(&payload.bytes).ok())
-                .flatten();
+            let json = holon_inbox::InboxPayload::parse_json(&payload.content_type, &payload.bytes);
             let data = match json {
                 Some(value) => InboxPayloadData::PayloadJson(value),
                 None => match String::from_utf8(payload.bytes) {
@@ -148,6 +156,7 @@ impl From<EntryDetail> for InboxEntryDetail {
             }
         });
         Self {
+            acked_count: entry.acked_count,
             metadata: entry.metadata,
             payload,
         }
@@ -233,16 +242,44 @@ pub(super) async fn entries(
     Path(agent_id): Path<String>,
     headers: HeaderMap,
     query: Result<Query<InboxReadQuery>, QueryRejection>,
-) -> HttpResult<Json<InboxReadPage>> {
+) -> HttpResult<NoStore<InboxReadPage>> {
     authorize(&headers, &state, &agent_id)?;
     let Query(query) = query.map_err(|_| bad_request("invalid inbox read query"))?;
+    read_page(&state, agent_id, query, false).await
+}
+
+type NoStore<T> = ([(header::HeaderName, &'static str); 1], Json<T>);
+
+pub(super) async fn read_entries(
+    State(state): State<Arc<AppState>>,
+    Path(agent_id): Path<String>,
+    request: Request<Body>,
+) -> JsonBodyResult<NoStore<InboxReadPage>> {
+    authorize(request.headers(), &state, &agent_id)?;
+    let ApiJson(body) = ApiJson::<InboxReadRequest>::from_request(request, &state).await?;
+    Ok(read_page(&state, agent_id, body.query, body.ack).await?)
+}
+
+async fn read_page(
+    state: &AppState,
+    agent_id: String,
+    query: InboxReadQuery,
+    ack: bool,
+) -> HttpResult<NoStore<InboxReadPage>> {
     state
         .host
         .with_inbox(move |store| {
-            store.read_entries(&agent_id, query.ledger_query(None), Utc::now())
+            store.read_entries(
+                &agent_id,
+                ReadQuery {
+                    ack,
+                    ..query.ledger_query(None)
+                },
+                Utc::now(),
+            )
         })
         .await
-        .map(Json)
+        .map(|page| ([(header::CACHE_CONTROL, "no-store")], Json(page)))
         .map_err(ledger_error)
 }
 
@@ -313,14 +350,36 @@ pub(super) async fn entry_detail(
     State(state): State<Arc<AppState>>,
     Path((agent_id, entry_id)): Path<(String, String)>,
     headers: HeaderMap,
-) -> HttpResult<(
-    [(header::HeaderName, &'static str); 1],
-    Json<InboxEntryDetail>,
-)> {
+) -> HttpResult<NoStore<InboxEntryDetail>> {
     authorize(&headers, &state, &agent_id)?;
+    read_detail(&state, agent_id, entry_id, false).await
+}
+
+pub(super) async fn read_entry(
+    State(state): State<Arc<AppState>>,
+    Path((agent_id, entry_id)): Path<(String, String)>,
+    request: Request<Body>,
+) -> JsonBodyResult<NoStore<InboxEntryDetail>> {
+    authorize(request.headers(), &state, &agent_id)?;
+    let ApiJson(body) = ApiJson::<InboxDetailRequest>::from_request(request, &state).await?;
+    Ok(read_detail(&state, agent_id, entry_id, body.ack).await?)
+}
+
+async fn read_detail(
+    state: &AppState,
+    agent_id: String,
+    entry_id: String,
+    ack: bool,
+) -> HttpResult<NoStore<InboxEntryDetail>> {
     let detail = state
         .host
-        .with_inbox(move |store| store.read_entry_detail(&agent_id, &entry_id))
+        .with_inbox(move |store| {
+            if ack {
+                store.read_and_ack_entry(&agent_id, &entry_id, Utc::now())
+            } else {
+                store.read_entry_detail(&agent_id, &entry_id)
+            }
+        })
         .await
         .map_err(ledger_error)?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(detail.into())))

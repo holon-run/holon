@@ -1677,6 +1677,11 @@
         "required": false
       },
       {
+        "name": "include_payload",
+        "location": "query",
+        "required": false
+      },
+      {
         "name": "limit",
         "location": "query",
         "required": false
@@ -3689,6 +3694,60 @@
     ],
     "request_schema": "InboxAckRequest",
     "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/inbox/entries/read",
+    "handler": "read_entries",
+    "operation_id": "readInboxEntries",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "InboxReadRequest",
+    "request_strict": null,
+    "response_content_types": [
+      "application/json"
+    ],
+    "security": [
+      "BearerAuth"
+    ]
+  },
+  {
+    "method": "post",
+    "path": "/api/control/agents/{agent_id}/inbox/entries/{entry_id}/read",
+    "handler": "read_entry",
+    "operation_id": "readInboxEntry",
+    "tag": "control",
+    "parameters": [
+      {
+        "name": "x-holon-caller-agent-id",
+        "location": "header",
+        "required": false
+      },
+      {
+        "name": "agent_id",
+        "location": "path",
+        "required": true
+      }
+    ],
+    "request_schema": "InboxDetailRequest",
+    "request_strict": true,
     "response_content_types": [
       "application/json"
     ],

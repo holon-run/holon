@@ -17,7 +17,7 @@ use crate::http::connectors::{
 };
 use crate::http::inbox::{
     InboxAckRequest, InboxAckResponse, InboxAgentStatus, InboxBusinessKeyPage, InboxContextWindow,
-    InboxEntryDetail, InboxReadPage,
+    InboxDetailRequest, InboxEntryDetail, InboxReadPage, InboxReadRequest,
 };
 use crate::http::{
     AgentCleanupPreflightResponse, AgentDeletionListResponse, AgentDeletionRecordResponse,
@@ -753,6 +753,14 @@ fn component_schemas() -> Map<String, Value> {
             component_schema::<InboxAgentStatus>(),
         ),
         ("InboxReadPage".into(), component_schema::<InboxReadPage>()),
+        (
+            "InboxReadRequest".into(),
+            component_schema::<InboxReadRequest>(),
+        ),
+        (
+            "InboxDetailRequest".into(),
+            component_schema::<InboxDetailRequest>(),
+        ),
         (
             "InboxBusinessKeyPage".into(),
             component_schema::<InboxBusinessKeyPage>(),

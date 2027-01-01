@@ -134,6 +134,39 @@ pub async fn inbox_reads_and_acks_owner_scoped_ledger() -> Result<()> {
     assert_eq!(before["bindings"][0]["kind"], "external_trigger");
     assert_eq!(before["bindings"][0]["status"], "active");
     let first = expect_json(get("entries?limit=1").send().await?, ok).await?;
+    assert_eq!(first["acked_count"], 0);
+    assert!(first["entries"][0].get("latest_payload").is_none());
+    let read = |suffix: &str, body: Value| {
+        client
+            .post(format!("{root}/entries{suffix}/read"))
+            .bearer_auth(TOKEN)
+            .json(&body)
+    };
+    let preview = expect_json(
+        get("entries?include_payload=true&limit=1")
+            .header(CALLER, "default")
+            .send()
+            .await?,
+        ok,
+    )
+    .await?;
+    assert_eq!(
+        preview["entries"][0]["latest_payload"]["payload_json"],
+        json!({"number": 42})
+    );
+    assert_eq!(preview["acked_count"], 0);
+    assert_eq!(
+        preview,
+        expect_json(
+            read("", json!({"ack":false,"limit":1,"include_payload":true}))
+                .header(CALLER, "default")
+                .send()
+                .await?,
+            ok
+        )
+        .await?
+    );
+    assert!(read("", json!({})).send().await?.status().is_client_error());
     assert_eq!(
         first,
         expect_json(get("entries?limit=1").send().await?, ok).await?
@@ -235,9 +268,24 @@ pub async fn inbox_reads_and_acks_owner_scoped_ledger() -> Result<()> {
         ("payload_text", json!("inbox text"), 10),
         ("payload_base64", json!("/wA="), 2),
     ]) {
-        let response = get(&format!("entries/{id}")).send().await?;
+        let response = get(&format!("entries/{id}"))
+            .header(CALLER, "default")
+            .send()
+            .await?;
         assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
         let detail = expect_json(response, ok).await?;
+        assert_eq!(detail["acked_count"], 0);
+        assert_eq!(
+            detail,
+            expect_json(
+                read(&format!("/{id}"), json!({"ack":false}))
+                    .header(CALLER, "default")
+                    .send()
+                    .await?,
+                ok
+            )
+            .await?
+        );
         assert_eq!(detail["payload"][name], value);
         assert_eq!(detail["payload"].as_object().unwrap().len(), 4);
         assert_eq!(
@@ -262,10 +310,21 @@ pub async fn inbox_reads_and_acks_owner_scoped_ledger() -> Result<()> {
         assert!(ack(body).send().await?.status().is_client_error());
     }
     assert_eq!(expect_json(get("status").send().await?, ok).await?, before);
+    let detail = expect_json(
+        read(&format!("/{}", ids[0]), json!({"ack":true}))
+            .header(CALLER, "other")
+            .send()
+            .await?,
+        ok,
+    )
+    .await?;
+    assert_eq!(detail["acked_count"], 1);
+    assert!(detail["metadata"]["acked_at"].is_string());
+    assert_eq!(detail["payload"]["payload_json"], json!({"number": 42}));
     let by_id = json!({"entry_ids": [ids[0], ids[0], foreign]});
     assert_eq!(
         expect_json(ack(by_id.clone()).send().await?, ok).await?,
-        json!({"ok": true, "agent_id": "default", "acked_count": 1, "page": null}),
+        json!({"ok": true, "agent_id": "default", "acked_count": 0, "page": null}),
     );
     assert_eq!(
         expect_json(ack(by_id).send().await?, ok).await?["acked_count"],
@@ -392,10 +451,19 @@ pub async fn inbox_reads_and_acks_owner_scoped_ledger() -> Result<()> {
         assert_eq!(beyond["code"], "position_beyond_head");
         assert_eq!(beyond["head_position"], 3);
     }
-    let prefix = expect_json(ack(json!({"through_position":3})).send().await?, ok).await?;
+    let page = expect_json(
+        read("", json!({"ack":true,"include_payload":true}))
+            .send()
+            .await?,
+        ok,
+    )
+    .await?;
+    assert_eq!(page["acked_count"], 1, "failed atomic ACK must not commit");
+    assert!(page["entries"][0]["latest"]["acked_at"].is_string());
+    assert_eq!(page["entries"][0]["latest_payload"]["truncated"], true);
     assert_eq!(
-        prefix["acked_count"], 1,
-        "failed atomic ACK must not commit"
+        expect_json(ack(json!({"through_position":3})).send().await?, ok).await?["acked_count"],
+        0
     );
     assert_eq!(
         expect_json(get("status").send().await?, ok).await?["unread_count"],
@@ -445,6 +513,11 @@ pub async fn inbox_requires_control_auth_and_valid_self_declarations() -> Result
         (reqwest::Method::GET, status.clone()),
         (reqwest::Method::GET, format!("{root}/entries")),
         (reqwest::Method::GET, format!("{root}/entries/missing")),
+        (reqwest::Method::POST, format!("{root}/entries/read")),
+        (
+            reqwest::Method::POST,
+            format!("{root}/entries/missing/read"),
+        ),
         (reqwest::Method::GET, lookup.clone()),
         (reqwest::Method::POST, ack.clone()),
     ] {

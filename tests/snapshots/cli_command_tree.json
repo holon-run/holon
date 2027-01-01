@@ -4120,6 +4120,16 @@
     ],
     "flags": [
       {
+        "long": "ack",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
         "long": "ack-through",
         "short": null,
         "default_value": null,
@@ -4175,10 +4185,30 @@
         "required": false
       },
       {
+        "long": "include-payload",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
+      },
+      {
         "long": "limit",
         "short": null,
         "default_value": null,
         "possible_values": null,
+        "required": false
+      },
+      {
+        "long": "no-ack",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
         "required": false
       }
     ],

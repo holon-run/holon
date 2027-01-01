@@ -472,8 +472,21 @@ pub struct InboxPayload {
     pub bytes: Vec<u8>,
 }
 
+impl InboxPayload {
+    pub fn parse_json(content_type: &str, bytes: &[u8]) -> Option<Value> {
+        let media_type = content_type.split(';').next()?.trim().to_ascii_lowercase();
+        if media_type == "application/json" || media_type.ends_with("+json") {
+            serde_json::from_slice(bytes).ok()
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntryDetail {
+    #[serde(default)]
+    pub acked_count: usize,
     pub metadata: InboxEntry,
     pub payload: Option<InboxPayload>,
 }
@@ -486,6 +499,9 @@ pub struct ReadQuery<'a> {
     pub group_key: Option<&'a str>,
     pub group_by_key: bool,
     pub include_acked: bool,
+    pub include_payload: bool,
+    /// Acknowledge the exact entries returned, not a position prefix.
+    pub ack: bool,
     pub limit: Option<u64>,
     pub ack_through: Option<u64>,
 }
@@ -498,10 +514,26 @@ pub struct EntrySummary {
     pub last_position: u64,
     pub count: u64,
     pub latest: InboxEntry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_payload: Option<InlinePayload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct InlinePayload {
+    pub content_type: String,
+    pub payload_size: u64,
+    pub payload_sha256: String,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_json: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload_text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ReadPage {
+    #[serde(default)]
+    pub acked_count: usize,
     pub entries: Vec<EntrySummary>,
     pub last_position: Option<u64>,
     pub next_after_position: u64,

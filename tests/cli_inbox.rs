@@ -186,6 +186,14 @@ impl Fixture {
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(MockState::default()));
         let app = Router::new()
+            .route(
+                "/api/auth/method",
+                axum::routing::get(|| async { Json(json!({"mode": "local"})) }),
+            )
+            .route(
+                "/api/handshake",
+                axum::routing::get(|| async { Json(json!({})) }),
+            )
             .fallback(mock_control)
             .with_state(state.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -198,6 +206,10 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        self.inbox_command(&[], args)
+    }
+
+    fn inbox_command(&self, global: &[&str], args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_holon"));
         // Never inherit ambient caller declarations, auth or config.
         command
@@ -210,6 +222,7 @@ impl Fixture {
             .env("HOLON_MODEL", "openai/gpt-5.4")
             .current_dir(self.home.path())
             .kill_on_drop(true)
+            .args(global)
             .arg("inbox")
             .args(args);
         command
@@ -289,6 +302,16 @@ fn assert_request(
 #[test]
 fn inbox_clap_rejects_conflicting_or_missing_modes() {
     for flags in [
+        &["--no-ack"][..],
+        &["--peek"],
+        &["--include-acked"],
+        &["--ack-through", "2"],
+    ] {
+        let mut args = vec!["holon", "inbox", "read", "--ack"];
+        args.extend_from_slice(flags);
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+    for flags in [
         &["--binding", "b"][..],
         &["--group", "g"],
         &["--group-by-key"],
@@ -296,6 +319,7 @@ fn inbox_clap_rejects_conflicting_or_missing_modes() {
         &["--ack-through", "0"],
         &["--limit", "1"],
         &["--include-acked"],
+        &["--include-payload"],
     ] {
         let mut args = vec!["holon", "inbox", "read", "entry"];
         args.extend_from_slice(flags);
@@ -405,13 +429,129 @@ async fn operator_status_uses_daemon_default_and_prints_aggregated_status_json()
 }
 
 #[tokio::test]
+async fn remote_inbox_self_read_and_sub_target_validation() -> anyhow::Result<()> {
+    use holon::config::{
+        credential_store_path, normalize_profile_origin, profiles_config_path,
+        write_credential_profile_at, ConnectionProfileEntry, CredentialKind, CredentialProfileFile,
+        ProfilesConfigFile, ProfilesConfigTransaction,
+    };
+    let fixture = Fixture::new().await;
+    let home = fixture.home.path();
+    write_credential_profile_at(
+        &credential_store_path(home),
+        "fixture",
+        CredentialProfileFile {
+            kind: CredentialKind::BearerToken,
+            material: "fixture-token".into(),
+            username: None,
+            password: None,
+            fields: Default::default(),
+            headers: Default::default(),
+            http_binding: None,
+            oauth: None,
+        },
+    )?;
+    let origin = normalize_profile_origin(&format!("http://{}", fixture.addr))?;
+    let mut doc = ProfilesConfigFile::default();
+    doc.profiles.insert(
+        "remote".into(),
+        ConnectionProfileEntry::new(&origin, Some("fixture".into()), false)?,
+    );
+    ProfilesConfigTransaction::begin(&profiles_config_path(home))?.save(&doc)?;
+    let remote = |args: &[&str]| {
+        let mut cmd = fixture.inbox_command(&["--profile", "remote"], args);
+        cmd.env(HOLON_CALLER_AGENT_ID_ENV, CALLER)
+            .env(HOLON_CALLER_AUTHORITY_CLASS_ENV, "runtime_instruction");
+        cmd
+    };
+    for args in [&["read"][..], &["sub", "list"]] {
+        let output = run(remote(args)).await;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--agent"));
+    }
+    assert!(fixture.requests().is_empty());
+    fixture.respond(StatusCode::OK, json!({"acked_count":1}));
+    assert_json_output(
+        run(remote(&["read", "--agent", CALLER])).await,
+        &json!({"acked_count":1}),
+    );
+    assert_request(
+        &fixture.requests()[0],
+        Method::POST,
+        &format!("{BASE}/entries/read"),
+        Some(CALLER),
+        Some(json!({"ack":true,"group_by_key":false,"include_acked":false})),
+    );
+    for args in [
+        ["sub", "--agent", CALLER, "list"],
+        ["sub", "list", "--agent", CALLER],
+    ] {
+        fixture.respond(StatusCode::OK, json!({"items":[]}));
+        assert_json_output(run(remote(&args)).await, &json!({"items":[]}));
+    }
+    let requests = fixture.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].path, requests[1].path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_target_obeys_ack_flags_regardless_of_declared_caller() {
+    let fixture = Fixture::new().await;
+    for caller in [None, Some("peer"), Some(CALLER)] {
+        for (flag, post) in [
+            (None, caller == Some(CALLER)),
+            (Some("--ack"), true),
+            (Some("--peek"), false),
+            (Some("--no-ack"), false),
+        ] {
+            for detail in [false, true] {
+                let mut args = vec!["read", "--agent", CALLER];
+                args.extend(flag);
+                args.push(if detail { "entry" } else { "--include-payload" });
+                let mut command = fixture.command(&args);
+                if let Some(agent) = caller {
+                    command
+                        .env(HOLON_CALLER_AGENT_ID_ENV, agent)
+                        .env(HOLON_CALLER_AUTHORITY_CLASS_ENV, "runtime_instruction");
+                }
+                let result = json!({"acked_count": usize::from(post)});
+                fixture.respond(StatusCode::OK, result.clone());
+                assert_json_output(run(command).await, &result);
+                let requests = fixture.requests();
+                assert_eq!(requests.len(), 1);
+                let suffix = match (detail, post) {
+                    (true, true) => "/entry/read",
+                    (true, false) => "/entry",
+                    (false, true) => "/read",
+                    (false, false) => "?include_payload=true",
+                };
+                let body = post.then(|| if detail {json!({"ack":true})} else {
+                    json!({"ack":true,"include_payload":true,"include_acked":false,"group_by_key":false})
+                });
+                assert_request(
+                    &requests[0],
+                    if post { Method::POST } else { Method::GET },
+                    &format!("{BASE}/entries{suffix}"),
+                    caller,
+                    body,
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn caller_read_get_encodes_query_and_detail_without_acknowledging() {
     let fixture = Fixture::new().await;
     let first_page = json!({
         "entries": [], "last_position": null, "next_after_position": 0, "has_more": false
     });
     fixture.respond(StatusCode::OK, first_page.clone());
-    assert_json_output(run(fixture.caller_command(&["read"])).await, &first_page);
+    assert_json_output(
+        run(fixture.caller_command(&["read", "--peek"])).await,
+        &first_page,
+    );
     let requests = fixture.requests();
     assert_eq!(requests.len(), 1);
     assert_request(
@@ -456,7 +596,7 @@ async fn caller_read_get_encodes_query_and_detail_without_acknowledging() {
         }
     });
     fixture.respond(StatusCode::OK, detail.clone());
-    let show = fixture.caller_command(&["read", "entry/a?", "--agent", CALLER]);
+    let show = fixture.caller_command(&["read", "entry/a?", "--no-ack", "--agent", CALLER]);
     assert_json_output(run(show).await, &detail);
     let requests = fixture.requests();
     assert_eq!(requests.len(), 1);
@@ -824,7 +964,7 @@ async fn inbox_sub_add_list_status_and_remove_hit_expected_routes() {
         &json!({"ok": true, "binding_id": "mcp:abc123", "status": "opening", "start_position": 0}),
     );
     assert_json_output(
-        run(fixture.caller_command(&["sub", "list"])).await,
+        run(fixture.caller_command(&["sub", "list", "--agent", CALLER])).await,
         &json!({"ok": true, "items": []}),
     );
     assert_json_output(

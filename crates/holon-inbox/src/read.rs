@@ -2,7 +2,7 @@ use crate::{
     date, opt_date, parse_column, stamp, AgentStatus, BindingHealth, BindingKind, BindingStatus,
     BindingStopReason, BusinessKey, BusinessKeyPage, ContextBoundary, ContextScope, ContextWindow,
     EntryDetail, EntryRef, EntrySummary, InboxEntry, InboxError, InboxPayload, InboxStore,
-    ReadPage, ReadQuery, Result, WakeClass, WakeRefresh, MAX_CONTEXT_LIMIT,
+    InlinePayload, ReadPage, ReadQuery, Result, WakeClass, WakeRefresh, MAX_CONTEXT_LIMIT,
     MCP_GROUP_KEY_MAX_CHARS,
 };
 use chrono::{DateTime, Utc};
@@ -170,6 +170,7 @@ impl InboxStore {
                     last_position: row.get("last_position")?,
                     count: row.get("entry_count")?,
                     latest: entry_metadata(row)?,
+                    latest_payload: None,
                 })
             })?;
             groups.collect::<rusqlite::Result<Vec<_>>>()?
@@ -177,10 +178,9 @@ impl InboxStore {
         Ok((unread_count, entries))
     }
 
-    /// Fetch one bounded metadata page. An omitted `after_position` starts at
+    /// Fetch one bounded page. An omitted `after_position` starts at
     /// the retained floor; an explicit cursor below the floor reports a gap.
-    /// A requested ACK affects the owner's unfiltered prefix, regardless of
-    /// the filters applied to the page.
+    /// Only `ack_through` affects the owner's unfiltered prefix.
     pub fn read_entries(
         &mut self,
         owner: &str,
@@ -204,7 +204,12 @@ impl InboxStore {
             return Err(InboxError::Invalid("inbox page limit out of range"));
         }
 
-        let tx = if query.ack_through.is_some() {
+        if query.ack && query.ack_through.is_some() {
+            return Err(InboxError::Invalid(
+                "cannot acknowledge both page and prefix",
+            ));
+        }
+        let tx = if query.ack || query.ack_through.is_some() {
             self.write()?
         } else {
             self.conn.transaction()?
@@ -222,7 +227,9 @@ impl InboxStore {
             None => 0,
         };
 
+        let mut unread_ids = Vec::new();
         let mut page = ReadPage {
+            acked_count: 0,
             entries: Vec::new(),
             last_position: None,
             next_after_position: after,
@@ -253,7 +260,11 @@ impl InboxStore {
                 let Some(row) = rows.next()? else {
                     break;
                 };
-                let entry = entry_metadata(row)?;
+                let mut entry = entry_metadata(row)?;
+                if query.ack && entry.acked_at.is_none() {
+                    unread_ids.push(entry.entry.entry_id.clone());
+                    entry.acked_at = Some(now);
+                }
                 let position = entry.entry.position;
                 page.last_position = Some(position);
                 page.next_after_position = position;
@@ -266,8 +277,15 @@ impl InboxStore {
                 page.entries.sort_unstable_by_key(|item| item.last_position);
             }
         }
+        if query.include_payload {
+            load_inline_payloads(&tx, &mut page.entries)?;
+        }
+        if !unread_ids.is_empty() {
+            page.acked_count =
+                ack_selected(&tx, owner, unread_ids.iter().map(String::as_str), now)?;
+        }
         tx.commit()?;
-        Ok((acked_count, page))
+        Ok((acked_count + page.acked_count, page))
     }
 
     /// Fetch matching deliveries (including acknowledged ones) in position
@@ -326,30 +344,23 @@ impl InboxStore {
 
     /// Load one owner-scoped entry and its optional payload in one snapshot.
     pub fn read_entry_detail(&self, owner: &str, entry_id: &str) -> Result<EntryDetail> {
-        self.conn
-            .query_row(
-                &format!(
-                    "SELECT {ENTRY_COLUMNS}, p.content_type, p.payload_sha256, p.payload_blob
-                     FROM inbox_entries e LEFT JOIN inbox_payloads p ON p.entry_id = e.entry_id
-                     WHERE e.owner_agent_id = ?1 AND e.entry_id = ?2"
-                ),
-                params![owner, entry_id],
-                |row| {
-                    let metadata = entry_metadata(row)?;
-                    let payload = if let Some(content_type) = row.get("content_type")? {
-                        Some(InboxPayload {
-                            content_type,
-                            payload_sha256: row.get("payload_sha256")?,
-                            bytes: row.get("payload_blob")?,
-                        })
-                    } else {
-                        None
-                    };
-                    Ok(EntryDetail { metadata, payload })
-                },
-            )
-            .optional()?
-            .ok_or(InboxError::EntryNotFound)
+        entry_detail(&self.conn, owner, entry_id)
+    }
+
+    pub fn read_and_ack_entry(
+        &mut self,
+        owner: &str,
+        entry_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<EntryDetail> {
+        let tx = self.write()?;
+        let mut detail = entry_detail(&tx, owner, entry_id)?;
+        if detail.metadata.acked_at.is_none() {
+            detail.acked_count = ack_selected(&tx, owner, [entry_id], now)?;
+            detail.metadata.acked_at = Some(now);
+        }
+        tx.commit()?;
+        Ok(detail)
     }
 
     /// ACK existing unacknowledged IDs in this owner only, returning the number changed.
@@ -359,27 +370,8 @@ impl InboxStore {
         entry_ids: &[&str],
         now: DateTime<Utc>,
     ) -> Result<usize> {
-        let now = stamp(now);
         let tx = self.write()?;
-        let mut count = 0;
-        let mut bytes = 0u64;
-        {
-            let mut stmt = tx.prepare(
-                "UPDATE inbox_entries SET acked_at = ?1
-                 WHERE owner_agent_id = ?2 AND entry_id = ?3 AND acked_at IS NULL
-                 RETURNING payload_size",
-            )?;
-            for entry_id in entry_ids {
-                if let Some(size) = stmt
-                    .query_row(params![now, owner, entry_id], |row| row.get::<_, u64>(0))
-                    .optional()?
-                {
-                    count += 1;
-                    bytes += size;
-                }
-            }
-        }
-        debit_unread(&tx, owner, count, bytes, &now)?;
+        let count = ack_selected(&tx, owner, entry_ids.iter().copied(), now)?;
         tx.commit()?;
         Ok(count)
     }
@@ -564,7 +556,102 @@ fn add_summary(
         last_position: position,
         count: 1,
         latest: entry,
+        latest_payload: None,
     });
+}
+
+fn load_inline_payloads(conn: &Connection, entries: &mut [EntrySummary]) -> Result<()> {
+    const LIMIT: usize = 16 * 1024;
+    let mut stmt = conn.prepare(
+        "SELECT content_type, payload_sha256, payload_blob FROM inbox_payloads WHERE entry_id = ?1",
+    )?;
+    for summary in entries {
+        summary.latest_payload = stmt
+            .query_row([&summary.latest.entry.entry_id], |row| {
+                let content_type: String = row.get(0)?;
+                // Validate the whole borrowed blob before exposing even a short text prefix.
+                let bytes = row.get_ref(2)?.as_blob()?;
+                let text = std::str::from_utf8(bytes).ok();
+                let truncated = bytes.len() > LIMIT || text.is_none();
+                let payload_json = if truncated {
+                    None
+                } else {
+                    InboxPayload::parse_json(&content_type, bytes)
+                };
+                let payload_text = text
+                    .filter(|_| payload_json.is_none())
+                    .map(|s| s[..s.floor_char_boundary(LIMIT)].to_owned());
+                Ok(InlinePayload {
+                    content_type,
+                    payload_size: summary.latest.payload_size,
+                    payload_sha256: row.get(1)?,
+                    truncated,
+                    payload_json,
+                    payload_text,
+                })
+            })
+            .optional()?;
+    }
+    Ok(())
+}
+
+fn entry_detail(conn: &Connection, owner: &str, entry_id: &str) -> Result<EntryDetail> {
+    conn.query_row(
+        &format!(
+            "SELECT {ENTRY_COLUMNS}, p.content_type, p.payload_sha256, p.payload_blob
+                     FROM inbox_entries e LEFT JOIN inbox_payloads p ON p.entry_id = e.entry_id
+                     WHERE e.owner_agent_id = ?1 AND e.entry_id = ?2"
+        ),
+        params![owner, entry_id],
+        |row| {
+            let metadata = entry_metadata(row)?;
+            let payload = if let Some(content_type) = row.get("content_type")? {
+                Some(InboxPayload {
+                    content_type,
+                    payload_sha256: row.get("payload_sha256")?,
+                    bytes: row.get("payload_blob")?,
+                })
+            } else {
+                None
+            };
+            Ok(EntryDetail {
+                metadata,
+                payload,
+                acked_count: 0,
+            })
+        },
+    )
+    .optional()?
+    .ok_or(InboxError::EntryNotFound)
+}
+
+fn ack_selected<'a>(
+    conn: &Connection,
+    owner: &str,
+    entry_ids: impl IntoIterator<Item = &'a str>,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let now = stamp(now);
+    let mut count = 0;
+    let mut bytes = 0u64;
+    {
+        let mut stmt = conn.prepare(
+            "UPDATE inbox_entries SET acked_at = ?1
+                 WHERE owner_agent_id = ?2 AND entry_id = ?3 AND acked_at IS NULL
+                 RETURNING payload_size",
+        )?;
+        for entry_id in entry_ids {
+            if let Some(size) = stmt
+                .query_row(params![now, owner, entry_id], |row| row.get::<_, u64>(0))
+                .optional()?
+            {
+                count += 1;
+                bytes += size;
+            }
+        }
+    }
+    debit_unread(conn, owner, count, bytes, &now)?;
+    Ok(count)
 }
 
 fn ack_prefix(
