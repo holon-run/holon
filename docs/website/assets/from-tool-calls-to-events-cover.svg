@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
+  <title id="title">From tool calls to events</title>
+  <desc id="desc">A bidirectional event-driven connection between an autonomous agent and an application, with work, wait, and wake states.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#07131f"/>
+      <stop offset=".55" stop-color="#0b1d2b"/>
+      <stop offset="1" stop-color="#101827"/>
+    </linearGradient>
+    <linearGradient id="amberCore" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffd58a"/>
+      <stop offset=".5" stop-color="#f6a84b"/>
+      <stop offset="1" stop-color="#c86e2c"/>
+    </linearGradient>
+    <linearGradient id="cyanCore" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#c2f6f0"/>
+      <stop offset=".45" stop-color="#65d8d1"/>
+      <stop offset="1" stop-color="#2a8fa6"/>
+    </linearGradient>
+    <linearGradient id="amberTrail" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f4a64d" stop-opacity=".12"/>
+      <stop offset=".55" stop-color="#f4a64d" stop-opacity=".75"/>
+      <stop offset="1" stop-color="#ffd994"/>
+    </linearGradient>
+    <linearGradient id="cyanTrail" x1="1" y1="0" x2="0" y2="0">
+      <stop offset="0" stop-color="#54d5d0" stop-opacity=".12"/>
+      <stop offset=".55" stop-color="#54d5d0" stop-opacity=".75"/>
+      <stop offset="1" stop-color="#b6f7ee"/>
+    </linearGradient>
+    <filter id="glowAmber" x="-100%" y="-100%" width="300%" height="300%">
+      <feGaussianBlur stdDeviation="10" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="glowCyan" x="-100%" y="-100%" width="300%" height="300%">
+      <feGaussianBlur stdDeviation="9" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <pattern id="grain" width="90" height="90" patternUnits="userSpaceOnUse">
+      <circle cx="7" cy="16" r=".7" fill="#d6f5f0" opacity=".12"/>
+      <circle cx="58" cy="41" r=".55" fill="#d6f5f0" opacity=".1"/>
+      <circle cx="31" cy="77" r=".5" fill="#d6f5f0" opacity=".1"/>
+    </pattern>
+    <marker id="arrowAmber" markerWidth="13" markerHeight="13" refX="10" refY="6.5" orient="auto">
+      <path d="M0 0L12 6.5L0 13Z" fill="#ffd58a"/>
+    </marker>
+    <marker id="arrowCyan" markerWidth="13" markerHeight="13" refX="10" refY="6.5" orient="auto">
+      <path d="M0 0L12 6.5L0 13Z" fill="#b6f7ee"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <rect width="1200" height="630" fill="url(#grain)" opacity=".48"/>
+  <path d="M0 110H1200M0 520H1200" stroke="#9dd8d0" stroke-opacity=".07"/>
+  <path d="M92 0V630M1108 0V630" stroke="#9dd8d0" stroke-opacity=".05"/>
+
+  <g font-family="Inter, ui-sans-serif, system-ui, sans-serif">
+    <text x="92" y="88" fill="#d8f1ed" font-size="16" letter-spacing="3.2" font-weight="600">HOLON / RUNTIME DESIGN NOTE</text>
+    <text x="92" y="132" fill="#f8fbfa" font-size="37" font-weight="650" letter-spacing="-1.2">From tool calls to events</text>
+    <text x="92" y="162" fill="#9db5b7" font-size="17" letter-spacing=".2">A kernel for agents that can wait, wake, and keep working.</text>
+
+    <!-- Agent node -->
+    <g transform="translate(130 238)">
+      <path d="M0 35L68 0L136 35L136 113L68 150L0 113Z" fill="#101f2b" stroke="#eea64f" stroke-opacity=".7" stroke-width="1.5"/>
+      <path d="M22 46L68 22L114 46L114 100L68 126L22 100Z" fill="#132b37" stroke="#f6bc66" stroke-opacity=".56"/>
+      <path d="M45 58L68 46L91 58L91 87L68 100L45 87Z" fill="url(#amberCore)" filter="url(#glowAmber)"/>
+      <circle cx="68" cy="73" r="7" fill="#fff5d8"/>
+      <path d="M68 3V-30M3 35L-25 20M133 35L161 20M3 113L-25 128M133 113L161 128M68 150V177" stroke="#eaa14d" stroke-opacity=".55" stroke-width="1"/>
+      <circle cx="68" cy="-30" r="3.5" fill="#f7c779"/>
+      <circle cx="-25" cy="20" r="3.5" fill="#f7c779"/>
+      <circle cx="161" cy="20" r="3.5" fill="#f7c779"/>
+      <circle cx="-25" cy="128" r="3.5" fill="#f7c779"/>
+      <circle cx="161" cy="128" r="3.5" fill="#f7c779"/>
+      <circle cx="68" cy="177" r="3.5" fill="#f7c779"/>
+      <text x="68" y="204" text-anchor="middle" fill="#f6c477" font-size="15" letter-spacing="2.4" font-weight="650">AGENT</text>
+      <text x="68" y="227" text-anchor="middle" fill="#91a7aa" font-size="13">durable work state</text>
+    </g>
+
+    <!-- App panel -->
+    <g transform="translate(890 218)">
+      <rect x="0" y="0" width="184" height="160" rx="12" fill="#0d2630" stroke="#6fd9d1" stroke-opacity=".72" stroke-width="1.5"/>
+      <rect x="0" y="0" width="184" height="32" rx="12" fill="#123744"/>
+      <path d="M0 32H184" stroke="#6fd9d1" stroke-opacity=".3"/>
+      <circle cx="20" cy="16" r="4" fill="#f3a850"/>
+      <circle cx="35" cy="16" r="4" fill="#68d2c9"/>
+      <circle cx="50" cy="16" r="4" fill="#9bb0b0"/>
+      <rect x="19" y="54" width="146" height="12" rx="6" fill="#5bd4ca" fill-opacity=".42"/>
+      <rect x="19" y="78" width="94" height="10" rx="5" fill="#d5f6f1" fill-opacity=".22"/>
+      <rect x="19" y="101" width="128" height="10" rx="5" fill="#d5f6f1" fill-opacity=".16"/>
+      <rect x="19" y="126" width="62" height="17" rx="8.5" fill="#e9a34c" fill-opacity=".65"/>
+      <text x="92" y="198" text-anchor="middle" fill="#83e1d8" font-size="15" letter-spacing="2.4" font-weight="650">APP</text>
+      <text x="92" y="221" text-anchor="middle" fill="#91a7aa" font-size="13">external surface</text>
+    </g>
+
+    <!-- Directional request channel -->
+    <path d="M292 300C430 300 505 270 612 270C720 270 778 300 884 300" fill="none" stroke="#f4a64d" stroke-opacity=".16" stroke-width="20" filter="url(#glowAmber)"/>
+    <path d="M292 300C430 300 505 270 612 270C720 270 778 300 884 300" fill="none" stroke="url(#amberTrail)" stroke-width="3.5" marker-end="url(#arrowAmber)"/>
+    <circle cx="430" cy="294" r="4" fill="#ffd58a" filter="url(#glowAmber)"/>
+    <circle cx="610" cy="270" r="4" fill="#ffd58a" filter="url(#glowAmber)"/>
+    <circle cx="776" cy="292" r="4" fill="#ffd58a" filter="url(#glowAmber)"/>
+    <text x="588" y="244" text-anchor="middle" fill="#f8c77d" font-size="13" letter-spacing="2.1" font-weight="650">REQUEST / TOOL CALL</text>
+
+    <!-- Directional event channel -->
+    <path d="M884 348C766 348 700 378 602 378C500 378 425 348 292 348" fill="none" stroke="#54d5d0" stroke-opacity=".15" stroke-width="20" filter="url(#glowCyan)"/>
+    <path d="M884 348C766 348 700 378 602 378C500 378 425 348 292 348" fill="none" stroke="url(#cyanTrail)" stroke-width="3.5" marker-end="url(#arrowCyan)"/>
+    <circle cx="774" cy="353" r="4" fill="#b6f7ee" filter="url(#glowCyan)"/>
+    <circle cx="602" cy="378" r="4" fill="#b6f7ee" filter="url(#glowCyan)"/>
+    <circle cx="427" cy="353" r="4" fill="#b6f7ee" filter="url(#glowCyan)"/>
+    <text x="588" y="414" text-anchor="middle" fill="#91e8e0" font-size="13" letter-spacing="2.1" font-weight="650">EVENT / CALLBACK</text>
+
+    <!-- State timeline -->
+    <g transform="translate(324 488)">
+      <path d="M0 0H552" stroke="#789596" stroke-opacity=".35" stroke-width="1.5"/>
+      <circle cx="0" cy="0" r="8" fill="#f3aa50" stroke="#ffe0a4" stroke-width="2"/>
+      <circle cx="276" cy="0" r="8" fill="#203b42" stroke="#69d8d1" stroke-width="2"/>
+      <circle cx="552" cy="0" r="8" fill="#69d8d1" stroke="#c5fbf2" stroke-width="2"/>
+      <text x="0" y="34" fill="#f6c477" font-size="14" letter-spacing="1.8" font-weight="650">WORK</text>
+      <text x="276" y="34" text-anchor="middle" fill="#9ab7b8" font-size="14" letter-spacing="1.8" font-weight="650">WAIT</text>
+      <text x="552" y="34" text-anchor="end" fill="#9dece4" font-size="14" letter-spacing="1.8" font-weight="650">WAKE</text>
+      <text x="0" y="57" fill="#81999b" font-size="12">execute</text>
+      <text x="276" y="57" text-anchor="middle" fill="#81999b" font-size="12">zero-cost suspension</text>
+      <text x="552" y="57" text-anchor="end" fill="#81999b" font-size="12">resume on signal</text>
+    </g>
+
+    <text x="92" y="584" fill="#668082" font-size="12" letter-spacing="1.5">EVENT-DRIVEN KERNEL · LONG-LIVED AGENTS</text>
+    <text x="1108" y="584" text-anchor="end" fill="#668082" font-size="12" letter-spacing="1.5">HOLON</text>
+  </g>
+</svg>

@@ -1,11 +1,14 @@
 ---
 title: "The Other Half of Agent Connectivity: From Calling Tools to Receiving Events"
 summary: "A pull request gets several review comments and a dozen CI results. When should the agent wake up? We trace how UXC and AgentInbox became part of Holon and how the runtime batches events before resuming work."
+socialImage: "/assets/from-tool-calls-to-events-cover.webp"
 order: 67
 date: 2026-12-27
 ---
 
 # The Other Half of Agent Connectivity: From Calling Tools to Receiving Events
+
+<img src="/assets/from-tool-calls-to-events-cover.svg" width="1200" height="630" alt="A bidirectional connection between an agent and an app, showing tool calls, incoming events, and the work, wait, and wake loop." decoding="async" fetchpriority="high">
 
 Agents interact with external systems across two channels running in opposite directions.
 

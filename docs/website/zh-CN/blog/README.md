@@ -29,7 +29,7 @@ order: 4
 <p>深入运行时内核、交付防线与本地大模型基准测试。</p>
 </div>
 <a class="blog-story" href="/zh-CN/blog/from-tool-calls-to-events">
-<img src="/assets/event-mcp-agent-loop-zh.svg" width="1000" height="436" style="object-fit: contain" alt="" loading="lazy" decoding="async">
+<img src="/assets/from-tool-calls-to-events-cover.svg" width="1200" height="630" style="object-fit: cover" alt="" loading="lazy" decoding="async">
 <div><span class="blog-category">架构设计 · 2026-12-27</span>
 <h3>补齐 Agent 连接外部世界的另一半：从主动调工具到持续接事件</h3>
 <p>一个 PR 收到多条评审意见，十几项 CI 检查陆续跑完，什么时候该叫醒 Agent？从 UXC 和 AgentInbox 说起，看看 Holon 如何接收事件、合并唤醒，再让 Agent 接着干。</p>

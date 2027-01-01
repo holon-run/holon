@@ -29,7 +29,7 @@ order: 4
 <p>Runtime internals, verification layers, and local model evaluations.</p>
 </div>
 <a class="blog-story" href="/blog/from-tool-calls-to-events">
-<img src="/assets/event-mcp-agent-loop-en.svg" width="1000" height="436" style="object-fit: contain" alt="" loading="lazy" decoding="async">
+<img src="/assets/from-tool-calls-to-events-cover.svg" width="1200" height="630" style="object-fit: cover" alt="" loading="lazy" decoding="async">
 <div><span class="blog-category">ARCHITECTURE · 2026-12-27</span>
 <h3>The Other Half of Agent Connectivity: From Calling Tools to Receiving Events</h3>
 <p>A pull request gets several review comments and a dozen CI results. When should the agent wake up? We trace how UXC and AgentInbox became part of Holon and how the runtime batches events before resuming work.</p>

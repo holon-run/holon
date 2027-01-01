@@ -1,11 +1,14 @@
 ---
 title: "补齐 Agent 连接外部世界的另一半：从主动调工具到持续接事件"
 summary: "一个 PR 收到多条评审意见，十几项 CI 检查陆续跑完，什么时候该叫醒 Agent？从 UXC 和 AgentInbox 说起，看看 Holon 如何接收事件、合并唤醒，再让 Agent 接着干。"
+socialImage: "/assets/from-tool-calls-to-events-cover.webp"
 order: 67
 date: 2026-12-27
 ---
 
 # 补齐 Agent 连接外部世界的另一半：从主动调工具到持续接事件
+
+<img src="/assets/from-tool-calls-to-events-cover.svg" width="1200" height="630" alt="Agent 与应用之间的双向连接，展示工具调用、外部事件以及工作、等待、唤醒循环。" decoding="async" fetchpriority="high">
 
 Agent 与外部系统打交道，有两条方向相反的通道。
 
