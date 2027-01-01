@@ -384,8 +384,9 @@ fn added() {
             self.assertEqual(json.loads(plan["runtime_changed_tests"]), {"e": ["added", "edited"]})
 
     def test_function_gate_routes_an_edited_test_and_schedules_its_group(self):
-        # A test gated `c` inside a `d` file runs in group c, and the job owning c
-        # must be scheduled; otherwise the PR passes without running it (#6152).
+        # deletion.rs gates its tests with the real `#[cfg(test)]` and the path owner of
+        # deletion/tests.rs is d. A test there gated `c` runs in group c, and the job owning
+        # c must be scheduled; otherwise the PR passes without running it (#6152).
         with tempfile.TemporaryDirectory() as directory, patch.object(selection, "ROOT", Path(directory)):
             def git(*args):
                 run(["git", *args], cwd=directory, check=True, capture_output=True)
@@ -395,10 +396,8 @@ fn added() {
             file = Path(directory, path)
             file.parent.mkdir(parents=True)
             (file.parents[1] / "lib.rs").write_text("mod deletion;\n")
-            (file.parent / "mod.rs").write_text(
-                '#[cfg(all(test, holon_lib_test_shard = "d"))]\nmod tests;\n'
-            )
-            file.write_text('#[cfg(holon_lib_test_shard = "d")]\n#[test]\nfn unchanged() {}\n')
+            (file.parents[1] / "deletion.rs").write_text("#[cfg(test)]\nmod tests;\n")
+            file.write_text("#[test]\nfn unchanged() {}\n")
             def commit():
                 git("add", ".")
                 git("-c", "user.name=CI", "-c", "user.email=ci@example.test", "commit", "-qm", "test")
@@ -409,23 +408,78 @@ async fn gated_by_function() {
     check();
 }
 #[tokio::test]
-async fn gated_by_module() {
+async fn by_path_owner() {
     check();
 }
 """)
             commit()
             self.assertEqual(selection.runtime_changed_tests("HEAD^", [path]),
-                             {"c": ["gated_by_function"], "d": ["gated_by_module"]})
+                             {"c": ["gated_by_function"], "d": ["by_path_owner"]})
             output = io.StringIO()
             with patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request", CI_FORCE_FULL="false",
                             GITHUB_OUTPUT="", GITHUB_STEP_SUMMARY=""), redirect_stdout(output):
                 selection.plan("HEAD^")
             plan = dict(line.split("=", 1) for line in output.getvalue().splitlines())
-            self.assertEqual(json.loads(plan["runtime_test_groups"]), ["c", "d"])
-            self.assertEqual(json.loads(plan["rust_test_shards"]), ["lib-a", "lib-b"])
-            self.assertEqual(json.loads(plan["runtime_core_groups"]), ["c", "d"])
+            # deletion.rs carries no shard gate of its own, so the plan keeps the whole Rust
+            # scope; each edited test is still selected into the group that compiles it.
             self.assertEqual(json.loads(plan["runtime_changed_tests"]),
-                             {"c": ["gated_by_function"], "d": ["gated_by_module"]})
+                             {"c": ["gated_by_function"], "d": ["by_path_owner"]})
+            for group, shard in (("c", "lib-a"), ("d", "lib-b")):
+                self.assertIn(group, json.loads(plan["runtime_test_groups"]))
+                self.assertIn(shard, json.loads(plan["rust_test_shards"]))
+
+    def test_module_and_function_gates_intersect_before_a_test_is_selected(self):
+        # Rust applies the module gate and the test's own gate together. With a module that
+        # only shard d compiles, a test allowing c or d runs in d alone: selecting c would
+        # fail the inventory check there. A test allowing only c compiles in no shard.
+        with tempfile.TemporaryDirectory() as directory, patch.object(selection, "ROOT", Path(directory)):
+            def git(*args):
+                run(["git", *args], cwd=directory, check=True, capture_output=True)
+            git("init", "-q")
+            git("config", "commit.gpgsign", "false")
+            path = "crates/holon-runtime/src/deletion/tests.rs"
+            file = Path(directory, path)
+            file.parent.mkdir(parents=True)
+            (file.parents[1] / "lib.rs").write_text("mod deletion;\n")
+            (file.parents[1] / "deletion.rs").write_text(
+                '#[cfg(all(test, holon_lib_test_shard = "d"))]\nmod tests;\n'
+            )
+            file.write_text("#[test]\nfn unchanged() {}\n")
+            def commit():
+                git("add", ".")
+                git("-c", "user.name=CI", "-c", "user.email=ci@example.test", "commit", "-qm", "test")
+            commit()
+            file.write_text(file.read_text() + """#[cfg(any(holon_lib_test_shard = "c", holon_lib_test_shard = "d"))]
+#[tokio::test]
+async fn partial_overlap() {
+    check();
+}
+#[cfg(holon_lib_test_shard = "c")]
+#[tokio::test]
+async fn disjoint() {
+    check();
+}
+#[tokio::test]
+async fn by_module() {
+    check();
+}
+""")
+            commit()
+            self.assertEqual(selection.changed_runtime_tests("HEAD^", [path]),
+                             ({"d": ["by_module", "partial_overlap"]}, ["disjoint"]))
+            output = io.StringIO()
+            with patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request", CI_FORCE_FULL="false",
+                            GITHUB_OUTPUT="", GITHUB_STEP_SUMMARY=""), redirect_stdout(output):
+                selection.plan("HEAD^")
+            lines = output.getvalue().splitlines()
+            self.assertIn("::notice::Edited tests that no Linux lib shard compiles by cfg (feature, "
+                          "platform or unknown gate) are not selected: disjoint", lines)
+            plan = dict(line.split("=", 1) for line in lines if not line.startswith("::"))
+            self.assertEqual(json.loads(plan["runtime_changed_tests"]),
+                             {"d": ["by_module", "partial_overlap"]})
+            self.assertEqual(json.loads(plan["runtime_test_groups"]), ["d"])
+            self.assertEqual(json.loads(plan["rust_test_shards"]), ["lib-b"])
+            self.assertEqual(json.loads(plan["runtime_core_groups"]), ["d"])
 
     def test_edited_tests_outside_the_shard_matrix_are_reported_not_selected(self):
         # A feature-gated module and a function no Linux lib shard compiles would fail every

@@ -430,17 +430,19 @@ def changed_runtime_tests(base, paths, owners_by_path=None):
         )
         if parents is None:
             parents = ci_rust_layout.module_parents((ROOT / "crates/holon-runtime/src").resolve())
-        # A gate on the module chain that no lib shard satisfies compiles the file's tests nowhere.
-        nowhere = any(not gate for gate in chain_gates(file.resolve(), parents))
+        # Rust applies every cfg on the module chain and on the test itself: the test compiles
+        # exactly where all of them hold, so their groups intersect. None marks a gate no lib
+        # shard is known to satisfy.
+        chain = chain_gates(file.resolve(), parents)
         for name, gates in changed_test_functions(source, diff):
-            if nowhere or (gates and None in gates):
+            if None in chain or None in gates:
                 outside.add(name)
                 continue
-            # A function gate overrides the file's path owner: it decides where the test compiles.
-            own = frozenset.intersection(*gates) if gates else ALL_GROUPS
+            own = frozenset.intersection(*chain, *gates) if chain or gates else ALL_GROUPS
             if not own:
                 outside.add(name)
                 continue
+            # Gates that hold in every group keep the path owner; a narrower set decides alone.
             for target in own if own < ALL_GROUPS else {group}:
                 changed[target].add(name)
     return {group: sorted(names) for group, names in changed.items()}, sorted(outside)
