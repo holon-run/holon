@@ -620,9 +620,11 @@ impl Drop for ContextPreparationGuard {
 /// Content-free per-request stage timings and row counts for isolated
 /// `/api/agents/{agent_id}/work-items` attribution runs (#6160).
 ///
-/// Active only when an `IoProbe` is running and the caller explicitly scopes a
-/// request with [`with_work_items_request_trace`]. Never retains agent IDs,
-/// work item IDs, paths, or payload content.
+/// Active only when an `IoProbe` is running, the caller explicitly scopes a
+/// request with [`with_work_items_request_trace`], and [`activate_work_items_http_route`]
+/// has entered `http::tasks::work_items`. Non-HTTP tool calls and normal
+/// runtime traffic perform no timer syscalls or counter updates. Never retains
+/// agent IDs, work item IDs, paths, or payload content.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkItemsRequestTrace {
     pub handler_total_ns: u64,
@@ -636,9 +638,14 @@ pub struct WorkItemsRequestTrace {
     pub reader_checkout_wait_ns: u64,
     pub db_read_ns: u64,
     pub project_assemble_ns: u64,
+    /// Handler-level post-`read_block` slice truncation on `default_array`
+    /// (sibling of `read_block_await_ns`, never nested inside `read_block`).
+    pub array_truncate_ns: u64,
     pub runtime_acquire_ns: u64,
     /// Parent wrapper around `capture_work_query_snapshot` on `format=result`.
-    /// Nests `mutation_owner_wait_ns` and `snapshot_read_prepare_ns`.
+    /// Nests `mutation_owner_wait_ns` (pure reservation acquisition) and
+    /// `snapshot_read_prepare_ns` (post-reservation reconciliation, identity
+    /// check, and Work/Scheduling snapshot preparation).
     pub snapshot_capture_ns: u64,
     pub mutation_owner_wait_ns: u64,
     pub snapshot_read_prepare_ns: u64,
@@ -649,13 +656,19 @@ pub struct WorkItemsRequestTrace {
     pub db_work_item_rows_read: u64,
     pub db_auxiliary_rows_read: u64,
     pub db_brief_rows_read: u64,
+    pub db_transcript_rows_read: u64,
+    pub db_message_rows_read: u64,
+    pub db_delivery_summary_headers_scanned: u64,
     pub db_delivery_summary_rows_read: u64,
     pub returned_items: u64,
     pub json_bytes: u64,
 }
 
 #[derive(Clone)]
-pub struct WorkItemsTraceHandle(std::sync::Arc<Mutex<WorkItemsRequestTrace>>);
+pub struct WorkItemsTraceHandle {
+    http_route_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    inner: std::sync::Arc<Mutex<WorkItemsRequestTrace>>,
+}
 
 tokio::task_local! {
     static WORK_ITEMS_TRACE: WorkItemsTraceHandle;
@@ -680,12 +693,26 @@ impl Drop for BlockingWorkItemsTraceGuard {
 pub async fn with_work_items_request_trace<T>(
     future: impl Future<Output = T>,
 ) -> (T, WorkItemsRequestTrace) {
-    let handle = WorkItemsTraceHandle(std::sync::Arc::new(Mutex::new(
-        WorkItemsRequestTrace::default(),
-    )));
+    let handle = WorkItemsTraceHandle {
+        http_route_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        inner: std::sync::Arc::new(Mutex::new(WorkItemsRequestTrace::default())),
+    };
     let output = WORK_ITEMS_TRACE.scope(handle.clone(), future).await;
-    let snapshot = handle.0.lock().expect("work_items trace poisoned").clone();
+    let snapshot = handle
+        .inner
+        .lock()
+        .expect("work_items trace poisoned")
+        .clone();
     (output, snapshot)
+}
+
+pub fn activate_work_items_http_route() {
+    if !enabled() {
+        return;
+    }
+    if let Ok(handle) = WORK_ITEMS_TRACE.try_with(Clone::clone) {
+        handle.http_route_active.store(true, Ordering::Release);
+    }
 }
 
 pub fn current_work_items_trace() -> Option<WorkItemsTraceHandle> {
@@ -693,28 +720,53 @@ pub fn current_work_items_trace() -> Option<WorkItemsTraceHandle> {
         return None;
     }
     if let Ok(handle) = WORK_ITEMS_TRACE.try_with(Clone::clone) {
-        return Some(handle);
+        return handle
+            .http_route_active
+            .load(Ordering::Acquire)
+            .then_some(handle);
     }
-    BLOCKING_WORK_ITEMS_TRACE.with(|slot| slot.borrow().clone())
+    BLOCKING_WORK_ITEMS_TRACE.with(|slot| {
+        slot.borrow().as_ref().and_then(|handle| {
+            handle
+                .http_route_active
+                .load(Ordering::Acquire)
+                .then(|| handle.clone())
+        })
+    })
+}
+
+pub fn work_items_trace_timer() -> Option<Instant> {
+    current_work_items_trace().map(|_| Instant::now())
 }
 
 pub fn enter_blocking_work_items_trace(
     handle: Option<WorkItemsTraceHandle>,
 ) -> Option<BlockingWorkItemsTraceGuard> {
     let handle = handle?;
+    if !handle.http_route_active.load(Ordering::Acquire) {
+        return None;
+    }
     let previous = BLOCKING_WORK_ITEMS_TRACE.with(|slot| slot.borrow_mut().replace(handle));
     Some(BlockingWorkItemsTraceGuard { previous })
 }
 
 pub fn update_work_items_trace(f: impl FnOnce(&mut WorkItemsRequestTrace)) {
-    if !enabled() {
-        return;
-    }
     if let Some(handle) = current_work_items_trace() {
-        if let Ok(mut guard) = handle.0.lock() {
+        if let Ok(mut guard) = handle.inner.lock() {
             f(&mut guard);
         }
     }
+}
+
+pub fn record_work_items_trace(
+    started: Option<Instant>,
+    f: impl FnOnce(&mut WorkItemsRequestTrace, u64),
+) {
+    let Some(started) = started else {
+        return;
+    };
+    let elapsed_ns = duration_ns(started.elapsed());
+    update_work_items_trace(|trace| f(trace, elapsed_ns));
 }
 
 pub fn duration_ns(elapsed: Duration) -> u64 {

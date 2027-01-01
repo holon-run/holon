@@ -35,47 +35,6 @@ fn workspace_state_stages_are_fixed_and_unique() {
 }
 
 #[test]
-fn work_items_http_stages_are_fixed_and_unique() {
-    let stages = snapshot()
-        .into_iter()
-        .filter(|stage| stage.name.starts_with("http.work_items."))
-        .map(|stage| stage.name)
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(
-        stages,
-        [
-            "http.work_items.array.total",
-            "http.work_items.array.host_preflight",
-            "http.work_items.array.read_block_await",
-            "http.work_items.array.blocking_pool_queue",
-            "http.work_items.array.reader_checkout_wait",
-            "http.work_items.array.db_read",
-            "http.work_items.array.project_assemble",
-            "http.work_items.array.json_encode",
-            "http.work_items.result.total",
-            "http.work_items.result.runtime_acquire",
-            "http.work_items.result.snapshot_capture",
-            "http.work_items.result.mutation_owner_wait",
-            "http.work_items.result.snapshot_read_prepare",
-            "http.work_items.result.filter_select",
-            "http.work_items.result.delivery_summaries",
-            "http.work_items.result.view_assemble",
-            "http.work_items.result.json_encode",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
-    );
-    assert_eq!(
-        snapshot()
-            .iter()
-            .filter(|stage| stage.name.starts_with("http.work_items."))
-            .count(),
-        stages.len()
-    );
-}
-
-#[test]
 fn input_prepare_attribution_stages_are_fixed_and_unique() {
     let stages = snapshot()
         .into_iter()

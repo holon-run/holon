@@ -75,7 +75,7 @@ pub(crate) async fn view_for_record_with_evidence(
     context: &WorkItemQueryContext,
     record: WorkItemRecord,
     include_todo_list: bool,
-    preloaded_briefs: Option<&BTreeMap<String, crate::types::BriefRecord>>,
+    preloaded_evidence: Option<&holon_storage::evidence::SelectedWorkCompletionEvidence>,
     delivery_summaries: Option<&WorkItemDeliverySummaryMap>,
     projection: Option<WorkItemSchedulingProjection>,
 ) -> Result<WorkItemView> {
@@ -128,7 +128,7 @@ pub(crate) async fn view_for_record_with_evidence(
     };
     let state = lifecycle_view(&record.state);
     let completion_report =
-        completion_report_for_record(runtime, &record, preloaded_briefs, delivery_summaries)?;
+        completion_report_for_record(runtime, &record, preloaded_evidence, delivery_summaries)?;
     let mut diagnostics = projection.diagnostics;
     if let Some(diagnostic) = plan_diagnostic {
         diagnostics.push(diagnostic);
@@ -165,7 +165,7 @@ pub(crate) async fn view_for_record_with_evidence(
 fn completion_report_for_record(
     runtime: &RuntimeHandle,
     record: &WorkItemRecord,
-    preloaded_briefs: Option<&BTreeMap<String, crate::types::BriefRecord>>,
+    preloaded_evidence: Option<&holon_storage::evidence::SelectedWorkCompletionEvidence>,
     delivery_summaries: Option<&WorkItemDeliverySummaryMap>,
 ) -> Result<Option<WorkItemCompletionReportView>> {
     if record.state != WorkItemState::Completed {
@@ -176,8 +176,8 @@ fn completion_report_for_record(
         .as_ref()
         .filter(|brief_id| !brief_id.trim().is_empty())
     {
-        let brief = match preloaded_briefs {
-            Some(briefs) => briefs.get(brief_id).cloned(),
+        let brief = match preloaded_evidence {
+            Some(evidence) => evidence.briefs_by_id.get(brief_id).cloned(),
             None => {
                 let loaded = runtime.storage().read_brief_by_id(brief_id)?;
                 if loaded.is_some() {
@@ -190,20 +190,46 @@ fn completion_report_for_record(
         };
         if let Some(brief) = brief {
             if !brief.text.trim().is_empty() {
-                let text = RuntimeObjectResolver::with_cache(
-                    runtime.storage(),
-                    runtime.object_query_cache(),
-                )
-                .resolve_brief_content(&brief)
-                .unwrap_or_else(|_| brief.text.clone());
+                let text = match preloaded_evidence {
+                    Some(evidence) => {
+                        let transcript_entry = match &brief.content_source {
+                            crate::types::BriefContentSource::Inline => None,
+                            crate::types::BriefContentSource::TranscriptEntry {
+                                entry_id, ..
+                            } => evidence.transcript_entries_by_id.get(entry_id),
+                        };
+                        let incoming_message = transcript_entry
+                            .filter(|entry| {
+                                entry.kind == crate::types::TranscriptEntryKind::IncomingMessage
+                            })
+                            .and_then(|entry| entry.related_message_id.as_deref())
+                            .and_then(|message_id| evidence.messages_by_id.get(message_id));
+                        crate::object_resolver::resolve_brief_content_from_preloaded(
+                            &brief,
+                            transcript_entry,
+                            incoming_message,
+                        )
+                    }
+                    None => RuntimeObjectResolver::with_cache(
+                        runtime.storage(),
+                        runtime.object_query_cache(),
+                    )
+                    .resolve_brief_content(&brief)
+                    .unwrap_or_else(|_| brief.text.clone()),
+                };
                 return Ok(Some(completion_report_view_from_brief(brief, text)));
             }
         }
     }
-    let cached_delivery_summary = delivery_summaries
+    let effective_summaries = delivery_summaries
+        .or_else(|| preloaded_evidence.map(|e| &e.delivery_summaries_by_work_item));
+    let cached_delivery_summary = effective_summaries
         .and_then(|summaries| summaries.get(&record.id))
         .cloned();
-    let latest_delivery_summary = match (delivery_summaries.is_some(), cached_delivery_summary) {
+    let latest_delivery_summary = match (
+        effective_summaries.is_some() || preloaded_evidence.is_some(),
+        cached_delivery_summary,
+    ) {
         (_, Some(summary)) => Some(summary),
         (true, None) => None,
         (false, None) => runtime.storage().latest_delivery_summary(&record.id)?,

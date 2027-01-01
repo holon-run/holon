@@ -40,9 +40,10 @@ use holon::{
     },
     storage::AppStorage,
     types::{
-        AgentState, AgentStatus, BriefKind, BriefRecord, ControlAction, DeliverySummaryRecord,
-        TodoItem, TodoItemState, WaitConditionKind, WaitConditionRecord, WaitConditionStatus,
-        WakeSource, WorkItemPlanStatus, WorkItemRecord, WorkItemState,
+        AgentState, AgentStatus, BriefContentSource, BriefContentSourceRelation, BriefKind,
+        BriefRecord, ControlAction, DeliverySummaryRecord, TodoItem, TodoItemState,
+        TranscriptEntry, TranscriptEntryKind, WaitConditionKind, WaitConditionRecord,
+        WaitConditionStatus, WakeSource, WorkItemPlanStatus, WorkItemRecord, WorkItemState,
     },
 };
 use serde::Serialize;
@@ -56,6 +57,7 @@ const OTHER_AGENT_ID: &str = "work-items-other";
 const DEFAULT_SMALL_COMPLETED: usize = 64;
 const DEFAULT_LARGE_COMPLETED: usize = 2_000;
 const DEFAULT_OTHER_WAITS: usize = 100;
+const DEFAULT_MANY_ITEM_SUMMARIES: usize = 250;
 const DEFAULT_WARMUP: usize = 4;
 const DEFAULT_REQUESTS: usize = 48;
 const DEFAULT_CONCURRENCY: usize = 4;
@@ -157,6 +159,7 @@ enum FixtureKind {
     Large,
     SmallWithOtherAgentLoad,
     SmallStopped,
+    SmallManyItemSummaries,
 }
 
 #[derive(Clone, Debug)]
@@ -194,13 +197,98 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn load_isolated_config(home: &Path) -> Result<AppConfig> {
+/// Isolates `HOME` and host configuration variables before any Tokio worker
+/// threads start and before the first `AppConfig::load_with_home` call, then
+/// self-verifies that `.claude/settings.json` outside the isolated temporary
+/// `HOME` is never consulted.
+fn isolate_process_home_and_verify() -> Result<TempDir> {
+    const CANARY_ENV_KEY: &str = "OPENROUTER_API_KEY";
+    const CANARY_VALUE: &str = "SYNTHETIC_BENCH_CANARY_MUST_NOT_BE_READ";
+
+    for key in [
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "HOLON_HOME",
+        "HOLON_AGENT_ID",
+        "HOLON_HTTP_ADDR",
+        "HOLON_CONTROL_TOKEN",
+        "HOLON_CONTROL_AUTH_MODE",
+        "HOLON_WORKSPACE_DIR",
+        "HOLON_SOCKET_PATH",
+        "HOLON_MODEL",
+        CANARY_ENV_KEY,
+    ] {
+        std::env::remove_var(key);
+    }
+
+    // Plant a canary `.claude/settings.json` in a decoy directory, switch HOME
+    // to a clean isolated temporary directory, and verify AppConfig never sees
+    // the decoy settings and resolves `user_home_dir` strictly to the isolated
+    // temporary HOME.
+    let decoy_home = tempfile::tempdir().context("creating decoy HOME for isolation check")?;
+    fs::create_dir_all(decoy_home.path().join(".claude"))?;
+    fs::write(
+        decoy_home.path().join(".claude/settings.json"),
+        format!(r#"{{"env":{{"{CANARY_ENV_KEY}":"{CANARY_VALUE}"}}}}"#),
+    )?;
+    std::env::set_var("HOME", decoy_home.path());
+
+    let probe_holon_home = tempfile::tempdir().context("creating probe HOLON_HOME")?;
+    fs::write(
+        probe_holon_home.path().join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+    )?;
+    let decoy_cfg = AppConfig::load_with_home(Some(probe_holon_home.path().to_path_buf()))?;
+    ensure!(
+        decoy_cfg
+            .providers
+            .values()
+            .any(|provider| provider.credential.as_deref() == Some(CANARY_VALUE)),
+        "isolation self-check expected decoy HOME .claude/settings.json canary to be observable"
+    );
+
+    let isolated_user_home =
+        tempfile::tempdir().context("creating isolated temporary HOME for benchmark")?;
+    std::env::set_var("HOME", isolated_user_home.path());
+    std::env::set_var("XDG_CONFIG_HOME", isolated_user_home.path().join(".config"));
+
+    let probe_cfg = AppConfig::load_with_home(Some(probe_holon_home.path().to_path_buf()))?;
+    ensure!(
+        probe_cfg.user_home_dir.as_deref() == Some(isolated_user_home.path()),
+        "AppConfig resolved unexpected user_home_dir outside isolated temporary HOME"
+    );
+    ensure!(
+        !probe_cfg
+            .providers
+            .values()
+            .any(|provider| provider.credential.as_deref() == Some(CANARY_VALUE))
+            && probe_cfg
+                .providers
+                .values()
+                .filter_map(|provider| provider.codex_home.as_deref())
+                .all(|codex_home| codex_home.starts_with(isolated_user_home.path()))
+            && std::env::var(CANARY_ENV_KEY).is_err(),
+        "AppConfig leaked settings from outside isolated temporary HOME"
+    );
+    drop(probe_holon_home);
+    drop(decoy_home);
+    Ok(isolated_user_home)
+}
+
+fn load_isolated_config(home: &Path, expected_user_home: &Path) -> Result<AppConfig> {
     fs::write(
         home.join("config.json"),
         r#"{"model":{"default":"openai/gpt-5.4"}}"#,
     )?;
     let mut config = AppConfig::load_with_home(Some(home.to_path_buf()))?;
+    ensure!(
+        config.user_home_dir.as_deref() == Some(expected_user_home),
+        "load_isolated_config observed non-isolated user_home_dir"
+    );
     config.user_home_dir = None;
+    config.default_agent_id = "main".into();
+    config.default_agent_explicitly_configured = false;
     config.workspace_dir = home.join("workspace");
     fs::create_dir_all(&config.workspace_dir)?;
     Ok(config)
@@ -225,13 +313,15 @@ fn fixed_summary_text(rank: usize) -> String {
 }
 
 async fn seed_template(
+    expected_user_home: &Path,
     own_completed: usize,
     other_completed: usize,
     other_waits: usize,
     leave_stopped: bool,
+    extra_item3_summaries: usize,
 ) -> Result<SeededTemplate> {
     let dir = tempfile::tempdir().context("creating template tempdir")?;
-    let config = load_isolated_config(dir.path())?;
+    let config = load_isolated_config(dir.path(), expected_user_home)?;
     let db_path = config.runtime_db_path();
     let lock_path = config.runtime_db_lock_path();
 
@@ -261,6 +351,11 @@ async fn seed_template(
     // Insert completed history chronologically from oldest (own_completed - 1)
     // to newest (0) so rowids increase with updated_at while rank 0..64 stays
     // byte-identical across small and large history sizes.
+    // - rank % 4 == 0: transcript-backed BriefRecord (BriefContentSource::TranscriptEntry)
+    // - rank % 4 == 2: inline BriefRecord (BriefContentSource::Inline)
+    // - rank % 4 == 1: WorkItem.result_summary + matching DeliverySummaryRecord
+    // - rank % 4 == 3: DeliverySummaryRecord fallback only (with optional large
+    //   per-item summary history on rank 3 when `extra_item3_summaries > 0`)
     for rank in (0..own_completed).rev() {
         let timestamp = base_time - ChronoDuration::seconds((rank as i64) + 10);
         let work_id = format!("work_completed_{rank:06}");
@@ -278,18 +373,42 @@ async fn seed_template(
         item.created_at = timestamp - ChronoDuration::seconds(5);
         item.updated_at = timestamp;
 
+        let mut transcript_to_insert = None;
         let brief_to_insert = if rank % 2 == 0 {
+            let turn_idx = (own_completed - rank) as u64;
             let mut brief = BriefRecord::new(
                 AGENT_ID,
                 BriefKind::Result,
-                summary_text.clone(),
+                if rank % 4 == 0 {
+                    format!("Synthetic brief preview for work_completed_{rank:06}")
+                } else {
+                    summary_text.clone()
+                },
                 None,
                 None,
             );
             brief.id = format!("brief_completed_{rank:06}");
             brief.work_item_id = Some(work_id.clone());
-            brief.turn_index = Some((own_completed - rank) as u64);
+            brief.turn_index = Some(turn_idx);
             brief.created_at = timestamp;
+            if rank % 4 == 0 {
+                let mut transcript = TranscriptEntry::new(
+                    AGENT_ID,
+                    TranscriptEntryKind::AssistantRound,
+                    Some(own_completed - rank),
+                    None,
+                    json!({
+                        "blocks": [{"type": "text", "text": summary_text.clone()}]
+                    }),
+                );
+                transcript.id = format!("transcript_completed_{rank:06}");
+                transcript.created_at = timestamp;
+                brief.content_source = BriefContentSource::TranscriptEntry {
+                    entry_id: transcript.id.clone(),
+                    relation: BriefContentSourceRelation::Finalizes,
+                };
+                transcript_to_insert = Some(transcript);
+            }
             item.result_brief_id = Some(brief.id.clone());
             item.result_summary = Some(summary_text.clone());
             Some(brief)
@@ -301,19 +420,63 @@ async fn seed_template(
         };
 
         writer.insert_work(&item)?;
+        if let Some(transcript) = &transcript_to_insert {
+            writer.insert(ColdFixtureEvidence::Transcript(transcript))?;
+        }
         if let Some(brief) = &brief_to_insert {
             writer.insert(ColdFixtureEvidence::Brief(brief))?;
         }
-        let mut delivery = DeliverySummaryRecord::new(
-            AGENT_ID,
-            &work_id,
-            summary_text,
-            Some((own_completed - rank) as u64),
-            None,
-        );
-        delivery.id = format!("delivery_completed_{rank:06}");
-        delivery.created_at = timestamp;
-        storage.append_delivery_summary(&delivery)?;
+        if rank == 3 && extra_item3_summaries > 0 {
+            let older_count = extra_item3_summaries.saturating_sub(2);
+            for hist_idx in 0..older_count {
+                let mut old_delivery = DeliverySummaryRecord::new(
+                    AGENT_ID,
+                    &work_id,
+                    format!(
+                        "Historical superseded delivery summary #{hist_idx:04} for {work_id} with synthetic padding payload ({:06})",
+                        hist_idx
+                    ),
+                    Some(1),
+                    None,
+                );
+                old_delivery.id = format!("delivery_hist_{rank:06}_{hist_idx:04}");
+                old_delivery.created_at =
+                    timestamp - ChronoDuration::milliseconds((older_count - hist_idx) as i64 + 10);
+                storage.append_delivery_summary(&old_delivery)?;
+            }
+            let mut winner = DeliverySummaryRecord::new(
+                AGENT_ID,
+                &work_id,
+                summary_text,
+                Some((own_completed - rank) as u64),
+                None,
+            );
+            winner.id = format!("delivery_completed_{rank:06}");
+            winner.created_at = timestamp;
+            storage.append_delivery_summary(&winner)?;
+
+            let mut newest_empty = DeliverySummaryRecord::new(
+                AGENT_ID,
+                &work_id,
+                "",
+                Some((own_completed - rank) as u64),
+                None,
+            );
+            newest_empty.id = format!("delivery_empty_newest_{rank:06}");
+            newest_empty.created_at = timestamp + ChronoDuration::milliseconds(1);
+            storage.append_delivery_summary(&newest_empty)?;
+        } else {
+            let mut delivery = DeliverySummaryRecord::new(
+                AGENT_ID,
+                &work_id,
+                summary_text,
+                Some((own_completed - rank) as u64),
+                None,
+            );
+            delivery.id = format!("delivery_completed_{rank:06}");
+            delivery.created_at = timestamp;
+            storage.append_delivery_summary(&delivery)?;
+        }
     }
 
     // Fixed active set (4 non-completed Open items that keep an Asleep agent
@@ -450,7 +613,7 @@ async fn seed_template(
     drop(db);
 
     if !leave_stopped {
-        let resume_cfg = load_isolated_config(dir.path())?;
+        let resume_cfg = load_isolated_config(dir.path(), expected_user_home)?;
         let resume_host =
             RuntimeHost::new_with_provider(resume_cfg, Arc::new(StubProvider::new("done")))?;
         resume_host
@@ -538,6 +701,8 @@ fn inspect_template_db(db: &RuntimeDb, expected_own_completed: usize) -> Result<
         "SELECT COUNT(*) FROM work_items WHERE agent_id = 'work-items-bench' AND state = 'completing'",
     )?;
     let own_briefs = count("SELECT COUNT(*) FROM briefs WHERE agent_id = 'work-items-bench'")?;
+    let own_transcripts =
+        count("SELECT COUNT(*) FROM transcript_entries WHERE agent_id = 'work-items-bench'")?;
     let own_deliveries =
         count("SELECT COUNT(*) FROM delivery_summaries WHERE agent_id = 'work-items-bench'")?;
     let total_work_items = count("SELECT COUNT(*) FROM work_items")?;
@@ -611,8 +776,20 @@ fn inspect_template_db(db: &RuntimeDb, expected_own_completed: usize) -> Result<
         )?,
         explain_and_count(
             &conn,
-            "format_result.batched_delivery_summaries_by_work_item_idx",
-            "SELECT created_at, evidence_id, payload_json FROM delivery_summaries
+            "format_result.batched_transcripts_by_id_pk",
+            "SELECT payload_json FROM transcript_entries
+             WHERE +agent_id = ?1 AND evidence_id IN (
+               'transcript_completed_000000','transcript_completed_000004','transcript_completed_000008',
+               'transcript_completed_000012','transcript_completed_000016','transcript_completed_000020',
+               'transcript_completed_000024','transcript_completed_000028','transcript_completed_000032',
+               'transcript_completed_000036','transcript_completed_000040','transcript_completed_000044'
+             )",
+            &[&agent],
+        )?,
+        explain_and_count(
+            &conn,
+            "format_result.delivery_summary_headers_by_work_item_idx",
+            "SELECT work_item_id, created_at, evidence_id FROM delivery_summaries
              WHERE +agent_id = ?1 AND work_item_id IN (
                'work_completed_000001','work_completed_000003','work_completed_000005',
                'work_completed_000007','work_completed_000009','work_completed_000011',
@@ -622,6 +799,16 @@ fn inspect_template_db(db: &RuntimeDb, expected_own_completed: usize) -> Result<
                'work_completed_000031','work_completed_000033','work_completed_000035',
                'work_completed_000037','work_completed_000039','work_completed_000041',
                'work_completed_000043','work_completed_000045'
+             )",
+            &[&agent],
+        )?,
+        explain_and_count(
+            &conn,
+            "format_result.delivery_summary_winner_by_id_pk",
+            "SELECT evidence_id, payload_json FROM delivery_summaries
+             WHERE +agent_id = ?1 AND evidence_id IN (
+               'delivery_completed_000001','delivery_completed_000003','delivery_completed_000005',
+               'delivery_completed_000007','delivery_completed_000009','delivery_completed_000011'
              )",
             &[&agent],
         )?,
@@ -643,6 +830,7 @@ fn inspect_template_db(db: &RuntimeDb, expected_own_completed: usize) -> Result<
             "own_open": own_open,
             "own_completing": own_completing,
             "own_briefs": own_briefs,
+            "own_transcript_entries": own_transcripts,
             "own_delivery_summaries": own_deliveries,
             "total_work_items_all_agents": total_work_items,
             "active_wait_conditions_all_agents": active_waits,
@@ -664,11 +852,13 @@ struct RequestStageBreakdown {
     db_read_ms: f64,
     project_assemble_ms: f64,
     read_block_wakeup_residual_ms: f64,
+    array_truncate_ms: f64,
     // format=result stages
     runtime_acquire_ms: f64,
     snapshot_capture_parent_ms: f64,
     mutation_owner_wait_ms: f64,
     snapshot_read_prepare_ms: f64,
+    snapshot_capture_residual_ms: f64,
     filter_select_ms: f64,
     delivery_summaries_ms: f64,
     view_assemble_ms: f64,
@@ -679,6 +869,9 @@ struct RequestStageBreakdown {
     db_work_item_rows_read: u64,
     db_auxiliary_rows_read: u64,
     db_brief_rows_read: u64,
+    db_transcript_rows_read: u64,
+    db_message_rows_read: u64,
+    db_delivery_summary_headers_scanned: u64,
     db_delivery_summary_rows_read: u64,
 }
 
@@ -699,10 +892,16 @@ impl RequestStageBreakdown {
         let read_block_wakeup_residual_ns = trace
             .read_block_await_ns
             .saturating_sub(read_block_children_ns);
+        let snapshot_capture_residual_ns = trace.snapshot_capture_ns.saturating_sub(
+            trace
+                .mutation_owner_wait_ns
+                .saturating_add(trace.snapshot_read_prepare_ns),
+        );
         let handler_accounted_ns = match branch {
             BranchKind::DefaultArray => trace
                 .host_preflight_ns
                 .saturating_add(trace.read_block_await_ns)
+                .saturating_add(trace.array_truncate_ns)
                 .saturating_add(trace.json_encode_ns),
             BranchKind::FormatResult => trace
                 .runtime_acquire_ns
@@ -724,10 +923,12 @@ impl RequestStageBreakdown {
             db_read_ms: ns_to_ms(trace.db_read_ns),
             project_assemble_ms: ns_to_ms(trace.project_assemble_ns),
             read_block_wakeup_residual_ms: ns_to_ms(read_block_wakeup_residual_ns),
+            array_truncate_ms: ns_to_ms(trace.array_truncate_ns),
             runtime_acquire_ms: ns_to_ms(trace.runtime_acquire_ns),
             snapshot_capture_parent_ms: ns_to_ms(trace.snapshot_capture_ns),
             mutation_owner_wait_ms: ns_to_ms(trace.mutation_owner_wait_ns),
             snapshot_read_prepare_ms: ns_to_ms(trace.snapshot_read_prepare_ns),
+            snapshot_capture_residual_ms: ns_to_ms(snapshot_capture_residual_ns),
             filter_select_ms: ns_to_ms(trace.filter_select_ns),
             delivery_summaries_ms: ns_to_ms(trace.delivery_summaries_ns),
             view_assemble_ms: ns_to_ms(trace.view_assemble_ns),
@@ -736,6 +937,9 @@ impl RequestStageBreakdown {
             db_work_item_rows_read: trace.db_work_item_rows_read,
             db_auxiliary_rows_read: trace.db_auxiliary_rows_read,
             db_brief_rows_read: trace.db_brief_rows_read,
+            db_transcript_rows_read: trace.db_transcript_rows_read,
+            db_message_rows_read: trace.db_message_rows_read,
+            db_delivery_summary_headers_scanned: trace.db_delivery_summary_headers_scanned,
             db_delivery_summary_rows_read: trace.db_delivery_summary_rows_read,
         }
     }
@@ -764,7 +968,10 @@ struct StageDelta {
     total_ns: u64,
     total_ms: f64,
     mean_per_request_ms: f64,
-    max_observed_ns: u64,
+    /// Process-lifetime atomic maximum from `holon_observability::attribution::Stage`
+    /// (not reset across cold requests, warmups, or prior benchmark groups).
+    /// Use `per_request_stage_attribution[*].max_ms` for measured-interval maxima.
+    process_lifetime_max_ns: u64,
 }
 
 fn diff_stages(
@@ -789,7 +996,7 @@ fn diff_stages(
                 total_ns,
                 total_ms: ns_to_ms(total_ns),
                 mean_per_request_ms: ns_to_ms(total_ns) / denom,
-                max_observed_ns: cur.max_ns,
+                process_lifetime_max_ns: cur.max_ns,
             })
         })
         .collect()
@@ -964,6 +1171,7 @@ fn summarize_metric_ns(
         (vals.iter().map(|&v| v as f64).sum::<f64>()) / (vals.len() as f64)
     };
     json!({
+        "min_ms": vals.first().copied().map(ns_to_ms),
         "mean_ms": mean_ns / 1_000_000.0,
         "p50_ms": nearest_rank_percentile(&vals, 50).map(ns_to_ms),
         "p95_ms": nearest_rank_percentile(&vals, 95).map(ns_to_ms),
@@ -978,7 +1186,7 @@ fn summarize_per_request_stages(branch: BranchKind, samples: &[RequestSample]) -
         .collect();
     match branch {
         BranchKind::DefaultArray => json!({
-            "hierarchy": "request_to_body_ready = router_and_body_residual + handler_total; handler_total = host_preflight + read_block_await_parent + json_encode + handler_unattributed_residual; read_block_await_parent = blocking_pool_queue + reader_checkout_wait + db_read + project_assemble + read_block_wakeup_residual. Do NOT sum stage p95 values.",
+            "hierarchy": "request_to_body_ready = router_and_body_residual + handler_total; handler_total = host_preflight + read_block_await_parent + array_truncate + json_encode + handler_unattributed_residual; read_block_await_parent = blocking_pool_queue + reader_checkout_wait + db_read + project_assemble + read_block_wakeup_residual. Do NOT sum stage p95 values.",
             "request_to_body_ready": summarize_metric_ns(&ok, |s| s.latency_ns),
             "router_and_body_residual": summarize_metric_ns(&ok, |s| s.latency_ns.saturating_sub(s.raw_trace.handler_total_ns)),
             "handler_total": summarize_metric_ns(&ok, |s| s.raw_trace.handler_total_ns),
@@ -996,14 +1204,23 @@ fn summarize_per_request_stages(branch: BranchKind, samples: &[RequestSample]) -
                         .saturating_add(s.raw_trace.project_assemble_ns),
                 )
             }),
+            "array_truncate": summarize_metric_ns(&ok, |s| s.raw_trace.array_truncate_ns),
             "json_encode": summarize_metric_ns(&ok, |s| s.raw_trace.json_encode_ns),
+            "handler_unattributed_residual": summarize_metric_ns(&ok, |s| {
+                s.raw_trace.handler_total_ns.saturating_sub(
+                    s.raw_trace.host_preflight_ns
+                        .saturating_add(s.raw_trace.read_block_await_ns)
+                        .saturating_add(s.raw_trace.array_truncate_ns)
+                        .saturating_add(s.raw_trace.json_encode_ns),
+                )
+            }),
             "rows_per_request": {
                 "db_work_item_rows_read": ok.first().map(|s| s.raw_trace.db_work_item_rows_read),
                 "db_auxiliary_rows_read": ok.first().map(|s| s.raw_trace.db_auxiliary_rows_read),
             }
         }),
         BranchKind::FormatResult => json!({
-            "hierarchy": "request_to_body_ready = router_and_body_residual + handler_total; handler_total = runtime_acquire + snapshot_capture_parent + filter_select + delivery_summaries + view_assemble + json_encode + handler_unattributed_residual; snapshot_capture_parent = mutation_owner_wait + snapshot_read_prepare. Do NOT sum stage p95 values.",
+            "hierarchy": "request_to_body_ready = router_and_body_residual + handler_total; handler_total = runtime_acquire + snapshot_capture_parent + filter_select + delivery_summaries + view_assemble + json_encode + handler_unattributed_residual; snapshot_capture_parent = mutation_owner_wait (reservation acquisition only) + snapshot_read_prepare (reconciliation, identity lookup, live/work/scheduling preparation) + snapshot_capture_residual; delivery_summaries wraps read_block_await_parent = blocking_pool_queue + reader_checkout_wait + db_read + read_block_wakeup_residual. Do NOT sum stage p95 values.",
             "request_to_body_ready": summarize_metric_ns(&ok, |s| s.latency_ns),
             "router_and_body_residual": summarize_metric_ns(&ok, |s| s.latency_ns.saturating_sub(s.raw_trace.handler_total_ns)),
             "handler_total": summarize_metric_ns(&ok, |s| s.raw_trace.handler_total_ns),
@@ -1011,6 +1228,12 @@ fn summarize_per_request_stages(branch: BranchKind, samples: &[RequestSample]) -
             "snapshot_capture_parent": summarize_metric_ns(&ok, |s| s.raw_trace.snapshot_capture_ns),
             "mutation_owner_wait": summarize_metric_ns(&ok, |s| s.raw_trace.mutation_owner_wait_ns),
             "snapshot_read_prepare": summarize_metric_ns(&ok, |s| s.raw_trace.snapshot_read_prepare_ns),
+            "snapshot_capture_residual": summarize_metric_ns(&ok, |s| {
+                s.raw_trace.snapshot_capture_ns.saturating_sub(
+                    s.raw_trace.mutation_owner_wait_ns
+                        .saturating_add(s.raw_trace.snapshot_read_prepare_ns),
+                )
+            }),
             "filter_select": summarize_metric_ns(&ok, |s| s.raw_trace.filter_select_ns),
             "delivery_summaries": summarize_metric_ns(&ok, |s| s.raw_trace.delivery_summaries_ns),
             "blocking_pool_queue": summarize_metric_ns(&ok, |s| s.raw_trace.blocking_pool_queue_ns),
@@ -1018,9 +1241,22 @@ fn summarize_per_request_stages(branch: BranchKind, samples: &[RequestSample]) -
             "db_read": summarize_metric_ns(&ok, |s| s.raw_trace.db_read_ns),
             "view_assemble": summarize_metric_ns(&ok, |s| s.raw_trace.view_assemble_ns),
             "json_encode": summarize_metric_ns(&ok, |s| s.raw_trace.json_encode_ns),
+            "handler_unattributed_residual": summarize_metric_ns(&ok, |s| {
+                s.raw_trace.handler_total_ns.saturating_sub(
+                    s.raw_trace.runtime_acquire_ns
+                        .saturating_add(s.raw_trace.snapshot_capture_ns)
+                        .saturating_add(s.raw_trace.filter_select_ns)
+                        .saturating_add(s.raw_trace.delivery_summaries_ns)
+                        .saturating_add(s.raw_trace.view_assemble_ns)
+                        .saturating_add(s.raw_trace.json_encode_ns),
+                )
+            }),
             "rows_per_request": {
                 "snapshot_work_items": ok.first().map(|s| s.raw_trace.db_work_item_rows_read),
                 "db_brief_rows_read": ok.first().map(|s| s.raw_trace.db_brief_rows_read),
+                "db_transcript_rows_read": ok.first().map(|s| s.raw_trace.db_transcript_rows_read),
+                "db_message_rows_read": ok.first().map(|s| s.raw_trace.db_message_rows_read),
+                "db_delivery_summary_headers_scanned": ok.first().map(|s| s.raw_trace.db_delivery_summary_headers_scanned),
                 "db_delivery_summary_rows_read": ok.first().map(|s| s.raw_trace.db_delivery_summary_rows_read),
             }
         }),
@@ -1047,11 +1283,12 @@ async fn run_case(
     spec: &CaseSpec,
     template: &SeededTemplate,
     settings: &BenchSettings,
+    expected_user_home: &Path,
 ) -> Result<Value> {
     let case_home = tempfile::tempdir().context("creating per-case isolated home")?;
     copy_dir_recursive(&template.path, case_home.path())?;
     let mut io_probe = IoProbe::start();
-    let config = load_isolated_config(case_home.path())?;
+    let config = load_isolated_config(case_home.path(), expected_user_home)?;
     let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done")))?;
     let app = router(AppState::for_unix(host.clone()));
     let uri = build_uri(spec);
@@ -1454,10 +1691,36 @@ fn build_case_matrix(concurrency: usize) -> Vec<CaseSpec> {
             filter_param: None,
             expected_returned: 50,
         },
+        // Single-factor controls: single legacy WorkItem with 250 historical
+        // delivery summaries + newest empty summary fallback
+        CaseSpec {
+            id: "format_result.many_item_summaries.c1.completed4",
+            is_main_group: false,
+            is_collection_subset: false,
+            branch: BranchKind::FormatResult,
+            fixture: FixtureKind::SmallManyItemSummaries,
+            concurrency: 1,
+            limit: 4,
+            filter_param: Some("completed"),
+            expected_returned: 4,
+        },
+        CaseSpec {
+            id: "format_result.many_item_summaries.c1.limit50",
+            is_main_group: false,
+            is_collection_subset: false,
+            branch: BranchKind::FormatResult,
+            fixture: FixtureKind::SmallManyItemSummaries,
+            concurrency: 1,
+            limit: 50,
+            filter_param: None,
+            expected_returned: 50,
+        },
     ]
 }
 
 fn main() -> Result<()> {
+    let isolated_user_home = isolate_process_home_and_verify()?;
+    let expected_user_home = isolated_user_home.path().to_path_buf();
     let settings = BenchSettings::load()?;
     let started_at = Utc::now().to_rfc3339();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1481,37 +1744,75 @@ fn main() -> Result<()> {
         .iter()
         .any(|c| c.fixture == FixtureKind::SmallWithOtherAgentLoad);
     let needs_stopped = cases.iter().any(|c| c.fixture == FixtureKind::SmallStopped);
+    let needs_many_summaries = cases
+        .iter()
+        .any(|c| c.fixture == FixtureKind::SmallManyItemSummaries);
 
     let setup_started = Instant::now();
     let small_tpl = if needs_small {
-        Some(runtime.block_on(seed_template(settings.small_completed, 0, 0, false))?)
+        Some(runtime.block_on(seed_template(
+            &expected_user_home,
+            settings.small_completed,
+            0,
+            0,
+            false,
+            0,
+        ))?)
     } else {
         None
     };
     let large_tpl = if needs_large {
-        Some(runtime.block_on(seed_template(settings.large_completed, 0, 0, false))?)
+        Some(runtime.block_on(seed_template(
+            &expected_user_home,
+            settings.large_completed,
+            0,
+            0,
+            false,
+            0,
+        ))?)
     } else {
         None
     };
     let other_tpl = if needs_other {
         Some(runtime.block_on(seed_template(
+            &expected_user_home,
             settings.small_completed,
             settings.large_completed,
             settings.other_waits,
             false,
+            0,
         ))?)
     } else {
         None
     };
     let stopped_tpl = if needs_stopped {
-        Some(runtime.block_on(seed_template(settings.small_completed, 0, 0, true))?)
+        Some(runtime.block_on(seed_template(
+            &expected_user_home,
+            settings.small_completed,
+            0,
+            0,
+            true,
+            0,
+        ))?)
+    } else {
+        None
+    };
+    let many_summaries_tpl = if needs_many_summaries {
+        Some(runtime.block_on(seed_template(
+            &expected_user_home,
+            settings.small_completed,
+            0,
+            0,
+            false,
+            DEFAULT_MANY_ITEM_SUMMARIES,
+        ))?)
     } else {
         None
     };
     let setup_wall_ms = ns_to_ms(setup_started.elapsed().as_nanos() as u64);
 
     let probe_dir = tempfile::tempdir()?;
-    let probe_cfg = load_isolated_config(probe_dir.path())?;
+    let probe_cfg = load_isolated_config(probe_dir.path(), &expected_user_home)?;
     let probe_db = RuntimeDb::open_and_migrate(
         probe_cfg.runtime_db_path(),
         probe_cfg.runtime_db_lock_path(),
@@ -1529,8 +1830,11 @@ fn main() -> Result<()> {
                 other_tpl.as_ref().expect("other-agent template seeded")
             }
             FixtureKind::SmallStopped => stopped_tpl.as_ref().expect("stopped template seeded"),
+            FixtureKind::SmallManyItemSummaries => many_summaries_tpl
+                .as_ref()
+                .expect("many-item-summaries template seeded"),
         };
-        results.push(runtime.block_on(run_case(spec, template, &settings))?);
+        results.push(runtime.block_on(run_case(spec, template, &settings, &expected_user_home))?);
     }
 
     let artifact = json!({
@@ -1540,6 +1844,7 @@ fn main() -> Result<()> {
         "environment": {
             "git_revision": command_output("git", &["rev-parse", "HEAD"]),
             "git_dirty": command_output("git", &["status", "--porcelain"]).map(|s| !s.is_empty()),
+            "home_isolation_verified": true,
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "logical_cpus": std::thread::available_parallelism().ok().map(usize::from),
@@ -1563,6 +1868,7 @@ fn main() -> Result<()> {
             "small_completed": settings.small_completed,
             "large_completed": settings.large_completed,
             "other_agent_waits": settings.other_waits,
+            "many_item_summaries_per_selected_item": DEFAULT_MANY_ITEM_SUMMARIES,
             "warmup_requests": settings.warmup_requests,
             "measured_requests": settings.measured_requests,
             "concurrency": settings.concurrency,
@@ -1582,8 +1888,12 @@ fn main() -> Result<()> {
                 "rows": t.row_verification,
                 "sql_diagnostics": t.sql_plan_diagnostics,
             })),
+            "small_many_item_summaries": many_summaries_tpl.as_ref().map(|t| json!({
+                "rows": t.row_verification,
+                "sql_diagnostics": t.sql_plan_diagnostics,
+            })),
         },
-        "stage_hierarchy_note": "attribution stages overlap where nested (e.g., db.reader.lease_held wraps db.reader.operation, which wraps projection.work_queue on default_array); stage timings are group-level means/totals and must never be summed via stage p95s.",
+        "stage_hierarchy_note": "per_request_stage_attribution reports exact measured-interval min/mean/p50/p95/max with explicit parent-child nesting (never sum stage p95s). steady_state_workload.stage_attribution reports global holon_observability deltas where process_lifetime_max_ns is an unreset process-lifetime atomic maximum.",
         "results": results,
     });
 

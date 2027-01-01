@@ -708,7 +708,9 @@ async fn work_items_result_format_preserves_contracts_and_scopes_completion_evid
     }
     use crate::runtime_db::cold_fixture::{ColdFixtureEvidence, ColdFixtureWriter};
     use crate::types::{
-        AgentStatus, BriefKind, BriefRecord, ControlAction, DeliverySummaryRecord,
+        AgentStatus, AuthorityClass, BriefContentSource, BriefContentSourceRelation, BriefKind,
+        BriefRecord, ControlAction, DeliverySummaryRecord, MessageBody, MessageEnvelope,
+        MessageKind, MessageOrigin, Priority, TranscriptEntry, TranscriptEntryKind,
         WorkItemPlanStatus,
     };
 
@@ -741,9 +743,15 @@ async fn work_items_result_format_preserves_contracts_and_scopes_completion_evid
     let storage =
         crate::storage::AppStorage::new_for_agent(home.path(), "result-agent", db.clone()).unwrap();
 
-    // Seed 135 completed items (> 128 ordinary terminal window), exercising all
-    // three completion report sources in the newest items while placing an
-    // unselected historical delivery summary row outside the requested limit.
+    // Seed 135 completed items (> 128 ordinary terminal window), exercising:
+    // - AssistantRound transcript-backed Brief (rank 0)
+    // - IncomingMessage transcript+message-backed Brief (rank 3)
+    // - Missing/pruned transcript fallback Brief (rank 4)
+    // - Inline Briefs (ranks 5..30)
+    // - WorkItem.result_summary matched against DeliverySummary (rank 1)
+    // - Legacy item with 150 older summaries (including an older malformed
+    //   payload), same-timestamp tie-break, and newest empty summary fallback (rank 2)
+    // - Unselected historical delivery summaries outside the requested limit (ranks 30..135)
     for rank in (0..135usize).rev() {
         let ts = base - chrono::Duration::seconds(rank as i64 + 10);
         let id = format!("work-res-{rank:04}");
@@ -757,7 +765,124 @@ async fn work_items_result_format_preserves_contracts_and_scopes_completion_evid
         item.created_at = ts;
         item.updated_at = ts;
 
-        if rank == 0 || (3..30).contains(&rank) {
+        if rank == 0 {
+            let mut transcript = TranscriptEntry::new(
+                "result-agent",
+                TranscriptEntryKind::AssistantRound,
+                Some(100),
+                None,
+                serde_json::json!({
+                    "blocks": [{"type": "text", "text": "resolved transcript report 0000"}]
+                }),
+            );
+            transcript.id = "transcript-res-0000".into();
+            transcript.created_at = ts;
+
+            let mut brief = BriefRecord::new(
+                "result-agent",
+                BriefKind::Result,
+                "brief preview 0000",
+                None,
+                None,
+            );
+            brief.id = "brief-res-0000".into();
+            brief.work_item_id = Some(id.clone());
+            brief.turn_index = Some(100);
+            brief.created_at = ts;
+            brief.content_source = BriefContentSource::TranscriptEntry {
+                entry_id: transcript.id.clone(),
+                relation: BriefContentSourceRelation::Finalizes,
+            };
+            item.result_brief_id = Some(brief.id.clone());
+            item.result_summary = Some("fallback summary 0000".into());
+            writer.insert_work(&item).unwrap();
+            writer
+                .insert(ColdFixtureEvidence::Transcript(&transcript))
+                .unwrap();
+            writer.insert(ColdFixtureEvidence::Brief(&brief)).unwrap();
+        } else if rank == 3 {
+            let mut msg = MessageEnvelope::new(
+                "result-agent",
+                MessageKind::OperatorPrompt,
+                MessageOrigin::Operator {
+                    actor_id: None,
+                    actor_display_name: None,
+                },
+                AuthorityClass::OperatorInstruction,
+                Priority::Normal,
+                MessageBody::Text {
+                    text: "resolved incoming message report 0003".into(),
+                },
+            );
+            msg.id = "msg-res-0003".into();
+            msg.message_seq = Some(1);
+            msg.created_at = ts;
+
+            let mut transcript = TranscriptEntry::new(
+                "result-agent",
+                TranscriptEntryKind::IncomingMessage,
+                Some(103),
+                Some(msg.id.clone()),
+                serde_json::json!({"text": "stale transcript projection"}),
+            );
+            transcript.id = "transcript-res-0003".into();
+            transcript.created_at = ts;
+
+            let mut brief = BriefRecord::new(
+                "result-agent",
+                BriefKind::Result,
+                "brief preview 0003",
+                None,
+                None,
+            );
+            brief.id = "brief-res-0003".into();
+            brief.work_item_id = Some(id.clone());
+            brief.turn_index = Some(103);
+            brief.created_at = ts;
+            brief.content_source = BriefContentSource::TranscriptEntry {
+                entry_id: transcript.id.clone(),
+                relation: BriefContentSourceRelation::DerivedFrom,
+            };
+            item.result_brief_id = Some(brief.id.clone());
+            writer.insert_work(&item).unwrap();
+            writer.insert(ColdFixtureEvidence::Message(&msg)).unwrap();
+            writer
+                .insert(ColdFixtureEvidence::Transcript(&transcript))
+                .unwrap();
+            writer.insert(ColdFixtureEvidence::Brief(&brief)).unwrap();
+        } else if rank == 4 {
+            let mut transcript = TranscriptEntry::new(
+                "result-agent",
+                TranscriptEntryKind::AssistantRound,
+                Some(104),
+                None,
+                serde_json::json!({"blocks": []}),
+            );
+            transcript.id = "transcript-empty-0004".into();
+            transcript.created_at = ts;
+
+            let mut brief = BriefRecord::new(
+                "result-agent",
+                BriefKind::Result,
+                "brief fallback 0004",
+                None,
+                None,
+            );
+            brief.id = "brief-res-0004".into();
+            brief.work_item_id = Some(id.clone());
+            brief.turn_index = Some(104);
+            brief.created_at = ts;
+            brief.content_source = BriefContentSource::TranscriptEntry {
+                entry_id: transcript.id.clone(),
+                relation: BriefContentSourceRelation::Finalizes,
+            };
+            item.result_brief_id = Some(brief.id.clone());
+            writer.insert_work(&item).unwrap();
+            writer
+                .insert(ColdFixtureEvidence::Transcript(&transcript))
+                .unwrap();
+            writer.insert(ColdFixtureEvidence::Brief(&brief)).unwrap();
+        } else if (5..30).contains(&rank) {
             let mut brief = BriefRecord::new(
                 "result-agent",
                 BriefKind::Result,
@@ -788,6 +913,18 @@ async fn work_items_result_format_preserves_contracts_and_scopes_completion_evid
             storage.append_delivery_summary(&matching).unwrap();
         } else if rank == 2 {
             writer.insert_work(&item).unwrap();
+            for hist_idx in 0..150usize {
+                let mut old = DeliverySummaryRecord::new(
+                    "result-agent",
+                    &id,
+                    format!("legacy summary {hist_idx:04}"),
+                    Some(10),
+                    None,
+                );
+                old.id = format!("delivery-old-{hist_idx:04}");
+                old.created_at = ts - chrono::Duration::seconds((200 - hist_idx) as i64);
+                storage.append_delivery_summary(&old).unwrap();
+            }
             for (del_id, text, offset) in [
                 ("delivery-tie-a", "older tie loser", 0),
                 ("delivery-tie-z", "canonical tie winner", 0),
@@ -827,8 +964,11 @@ async fn work_items_result_format_preserves_contracts_and_scopes_completion_evid
     agent_state.current_work_item_id = Some(current.id.clone());
     writer.finish_state(&agent_state).unwrap();
 
-    // Corrupt an unselected historical delivery summary row (rank 120) and an
-    // unused delivery summary row on rank 0 (which resolves via its Brief).
+    // Corrupt an unselected historical delivery summary row (rank 120), an
+    // unused delivery summary row on rank 0 (which resolves via its Brief),
+    // AND an older summary (`delivery-old-0050`) behind `delivery-tie-z` on
+    // selected item `work-res-0002` to prove older bodies on selected items
+    // are never decoded once a newer non-empty summary wins.
     let mut extra_for_brief_item =
         DeliverySummaryRecord::new("result-agent", "work-res-0000", "unused", Some(1), None);
     extra_for_brief_item.id = "delivery-unused-on-brief-item".into();
@@ -839,7 +979,11 @@ async fn work_items_result_format_preserves_contracts_and_scopes_completion_evid
     db.transaction(|tx| {
         tx.execute(
             "UPDATE delivery_summaries SET payload_json = '{unselected-malformed'
-             WHERE evidence_id IN ('delivery-hist-0120', 'delivery-unused-on-brief-item')",
+             WHERE evidence_id IN (
+               'delivery-hist-0120',
+               'delivery-unused-on-brief-item',
+               'delivery-old-0050'
+             )",
             [],
         )?;
         Ok(())
@@ -905,21 +1049,24 @@ async fn work_items_result_format_preserves_contracts_and_scopes_completion_evid
     assert_eq!(clamped_high["returned"], 100);
     assert_eq!(clamped_high["total_matching"], 129);
 
-    let (status, _, top4) = request(
+    let (status, _, top6) = request(
         &state,
-        "/api/agents/result-agent/work-items?format=result&limit=4",
+        "/api/agents/result-agent/work-items?format=result&limit=6",
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{top4}");
-    let items = top4["work_items"].as_array().unwrap();
-    assert_eq!(items.len(), 4);
+    assert_eq!(status, StatusCode::OK, "{top6}");
+    let items = top6["work_items"].as_array().unwrap();
+    assert_eq!(items.len(), 6);
     assert_eq!(items[0]["id"], "work-res-open-current");
     assert!(items[0]["completion_report"].is_null());
     assert_eq!(items[1]["id"], "work-res-0000");
     assert_eq!(items[1]["completion_report"]["source"], "result_brief");
     assert_eq!(items[1]["completion_report"]["brief_id"], "brief-res-0000");
-    assert_eq!(items[1]["completion_report"]["text"], "brief report 0000");
+    assert_eq!(
+        items[1]["completion_report"]["text"],
+        "resolved transcript report 0000"
+    );
     assert_eq!(items[2]["id"], "work-res-0001");
     assert_eq!(
         items[2]["completion_report"]["source"],
@@ -944,9 +1091,59 @@ async fn work_items_result_format_preserves_contracts_and_scopes_completion_evid
         items[3]["completion_report"]["delivery_summary_id"],
         "delivery-tie-z"
     );
+    assert_eq!(items[4]["id"], "work-res-0003");
+    assert_eq!(items[4]["completion_report"]["source"], "result_brief");
+    assert_eq!(
+        items[4]["completion_report"]["text"],
+        "resolved incoming message report 0003"
+    );
+    assert_eq!(items[5]["id"], "work-res-0004");
+    assert_eq!(items[5]["completion_report"]["source"], "result_brief");
+    assert_eq!(items[5]["completion_report"]["text"], "brief fallback 0004");
 
-    // 3. Batched brief lookup regression: reading 25 brief-backed completed items
-    // must batch `briefs` and skip `delivery_summaries` entirely when briefs resolve.
+    // 3. Non-HTTP tool calls must not activate or mutate HTTP route trace state.
+    let (direct_value, non_http_trace) =
+        crate::diagnostics::io_probe::with_work_items_request_trace(
+            crate::tool::list_work_items_json(&rt, Some("completed"), 5),
+        )
+        .await;
+    assert_eq!(direct_value.unwrap()["returned"], 5);
+    assert_eq!(non_http_trace.handler_total_ns, 0);
+    assert_eq!(non_http_trace.snapshot_capture_ns, 0);
+    assert_eq!(non_http_trace.db_brief_rows_read, 0);
+
+    // 4. Default array stage nesting: post-await truncation stays at handler level.
+    let ((arr_status, _, arr_body), array_trace) =
+        crate::diagnostics::io_probe::with_work_items_request_trace(request(
+            &state,
+            "/api/agents/result-agent/work-items?limit=4",
+            None,
+        ))
+        .await;
+    assert_eq!(arr_status, StatusCode::OK, "{arr_body}");
+    assert!(
+        array_trace.read_block_await_ns
+            >= array_trace
+                .blocking_pool_queue_ns
+                .saturating_add(array_trace.reader_checkout_wait_ns)
+                .saturating_add(array_trace.db_read_ns)
+                .saturating_add(array_trace.project_assemble_ns),
+        "read_block_await_ns must strictly enclose its blocking children: {array_trace:?}"
+    );
+    assert!(
+        array_trace.handler_total_ns
+            >= array_trace
+                .host_preflight_ns
+                .saturating_add(array_trace.read_block_await_ns)
+                .saturating_add(array_trace.array_truncate_ns)
+                .saturating_add(array_trace.json_encode_ns),
+        "handler_total_ns must enclose handler-level stages including array_truncate_ns: {array_trace:?}"
+    );
+
+    // 5. Batched brief/transcript/message lookup & two-phase delivery summary regression:
+    // reading 25 completed items must batch briefs + transcripts + messages, skip
+    // delivery_summaries for brief-resolved items, and decode only 3 summary bodies
+    // (1 on rank 1 + newest empty & winner on rank 2, skipping 151 older summaries).
     probe.reset();
     let ((status, _, completed25), trace) =
         crate::diagnostics::io_probe::with_work_items_request_trace(request(
@@ -960,10 +1157,20 @@ async fn work_items_result_format_preserves_contracts_and_scopes_completion_evid
     assert_eq!(completed25["returned"], 25);
     assert_eq!(completed25["total_matching"], 128);
     assert_eq!(trace.db_brief_rows_read, 23);
-    assert_eq!(trace.db_delivery_summary_rows_read, 4);
+    assert_eq!(trace.db_transcript_rows_read, 3);
+    assert_eq!(trace.db_message_rows_read, 1);
+    assert_eq!(trace.db_delivery_summary_headers_scanned, 154);
+    assert_eq!(trace.db_delivery_summary_rows_read, 3);
     assert!(
-        counters.sql_read_statements <= 12,
-        "expected batched SQL reads (not N+1 per item), got {}",
+        trace.snapshot_capture_ns
+            >= trace
+                .mutation_owner_wait_ns
+                .saturating_add(trace.snapshot_read_prepare_ns),
+        "snapshot_capture_ns must enclose owner reservation wait + preparation: {trace:?}"
+    );
+    assert!(
+        counters.sql_read_statements <= 14,
+        "expected batched SQL reads (not N+1 per item or per historical summary), got {}",
         counters.sql_read_statements
     );
 
