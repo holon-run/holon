@@ -1,8 +1,7 @@
 use super::serialize_success;
-use super::work_item_query::latest_delivery_summaries_by_work_item;
 use super::work_item_query::lifecycle_view;
 use super::work_item_query::query_context_from_work_items;
-use super::work_item_query::view_for_record;
+use super::work_item_query::view_for_record_with_evidence;
 use super::work_item_query::WorkItemLifecycleView;
 use crate::runtime::RuntimeHandle;
 use crate::tool::helpers::parse_tool_args;
@@ -39,7 +38,17 @@ pub(crate) async fn query(
     limit: usize,
     include_todo_list: bool,
 ) -> Result<ListWorkItemsResult> {
+    use crate::diagnostics::io_probe;
+
+    let snapshot_started = io_probe::work_items_trace_timer();
     let mut snapshot = runtime.capture_work_query_snapshot().await?;
+    let snapshot_rows = snapshot.items.len();
+    io_probe::record_work_items_trace(snapshot_started, |trace, elapsed_ns| {
+        trace.snapshot_capture_ns = elapsed_ns;
+        trace.db_work_item_rows_read = snapshot_rows as u64;
+    });
+
+    let filter_started = io_probe::work_items_trace_timer();
     let context = query_context_from_work_items(&snapshot.state, &snapshot.items);
     let matching = std::mem::take(&mut snapshot.items)
         .into_iter()
@@ -47,29 +56,67 @@ pub(crate) async fn query(
         .collect::<Vec<_>>();
     let total_matching = matching.len();
     let selected = matching.into_iter().take(limit).collect::<Vec<_>>();
-    let delivery_summaries = if selected
+    io_probe::record_work_items_trace(filter_started, |trace, elapsed_ns| {
+        trace.filter_select_ns = elapsed_ns;
+    });
+
+    let summaries_started = io_probe::work_items_trace_timer();
+    let completed_items: Vec<(String, Option<String>)> = selected
         .iter()
-        .any(|projection| projection.work_item.state == WorkItemState::Completed)
-    {
-        Some(latest_delivery_summaries_by_work_item(runtime)?)
+        .filter(|projection| projection.work_item.state == WorkItemState::Completed)
+        .map(|projection| {
+            (
+                projection.work_item.id.clone(),
+                projection.work_item.result_brief_id.clone(),
+            )
+        })
+        .collect();
+    let completion_evidence = if !completed_items.is_empty() {
+        let submitted = io_probe::work_items_trace_timer();
+        let trace_handle = io_probe::current_work_items_trace();
+        let evidence = runtime
+            .storage()
+            .read_block("tool.list_work_items.completion_evidence", move |storage| {
+                let _trace_guard = io_probe::enter_blocking_work_items_trace(trace_handle);
+                io_probe::record_work_items_trace(submitted, |trace, elapsed_ns| {
+                    trace.blocking_pool_queue_ns =
+                        trace.blocking_pool_queue_ns.saturating_add(elapsed_ns);
+                });
+                storage.read_work_items_completion_evidence(&completed_items)
+            })
+            .await?;
+        io_probe::record_work_items_trace(submitted, |trace, elapsed_ns| {
+            trace.read_block_await_ns = trace.read_block_await_ns.saturating_add(elapsed_ns);
+        });
+        Some(evidence)
     } else {
         None
     };
+    io_probe::record_work_items_trace(summaries_started, |trace, elapsed_ns| {
+        trace.delivery_summaries_ns = elapsed_ns;
+    });
+
+    let views_started = io_probe::work_items_trace_timer();
     let mut work_items = Vec::with_capacity(selected.len());
     for projection in selected {
         let record = projection.work_item.clone();
         work_items.push(
-            view_for_record(
+            view_for_record_with_evidence(
                 runtime,
                 &context,
                 record,
                 include_todo_list,
-                delivery_summaries.as_ref(),
+                completion_evidence.as_ref(),
+                None,
                 Some(projection),
             )
             .await?,
         );
     }
+    io_probe::record_work_items_trace(views_started, |trace, elapsed_ns| {
+        trace.view_assemble_ns = elapsed_ns;
+    });
+
     Ok(ListWorkItemsResult {
         context,
         filter,

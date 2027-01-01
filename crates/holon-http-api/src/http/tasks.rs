@@ -725,27 +725,74 @@ pub async fn complete_work_item(
     Ok(Json(record))
 }
 
+fn encode_json_bytes_response<T: serde::Serialize>(payload: &T) -> axum::response::Response {
+    use crate::diagnostics::io_probe;
+
+    let started = io_probe::work_items_trace_timer();
+    match serde_json::to_vec(payload) {
+        Ok(bytes) => {
+            let len = bytes.len();
+            io_probe::record_work_items_trace(started, |trace, elapsed_ns| {
+                trace.json_encode_ns = trace.json_encode_ns.saturating_add(elapsed_ns);
+                trace.json_bytes = len as u64;
+            });
+            (
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/json"),
+                )],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
+            )],
+            error.to_string(),
+        )
+            .into_response(),
+    }
+}
+
 pub async fn work_items(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(query): Query<ActiveHistoryQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    use crate::diagnostics::io_probe;
+
+    io_probe::activate_work_items_http_route();
+    let handler_started = io_probe::work_items_trace_timer();
     authorize_remote_access(&headers, &state).map_err(authentication_error_response)?;
     if query.format.as_deref() == Some("result") {
         let limit = query.limit.unwrap_or(50);
+        let runtime_started = io_probe::work_items_trace_timer();
         let runtime = state
             .host
             .get_operator_agent(&agent_id)
             .await
             .map_err(agent_access_error)?;
+        io_probe::record_work_items_trace(runtime_started, |trace, elapsed_ns| {
+            trace.runtime_acquire_ns = elapsed_ns;
+        });
         let value = crate::tool::list_work_items_json(&runtime, query.filter.as_deref(), limit)
             .await
             .map_err(error_response)?;
-        return Ok(Json(value).into_response());
+        let returned = value["returned"].as_u64().unwrap_or(0);
+        let response = encode_json_bytes_response(&value);
+        io_probe::record_work_items_trace(handler_started, |trace, elapsed_ns| {
+            trace.returned_items = returned;
+            trace.handler_total_ns = elapsed_ns;
+        });
+        return Ok(response);
     }
 
     // Keep the legacy array response as the default for existing HTTP callers.
+    let preflight_started = io_probe::work_items_trace_timer();
     let expected_incarnation = conversation::request_incarnation(&headers)?;
     let storage = state
         .host
@@ -765,8 +812,18 @@ pub async fn work_items(
         ) => crate::types::RecordListStatus::Active,
         _ => query.status,
     };
+    io_probe::record_work_items_trace(preflight_started, |trace, elapsed_ns| {
+        trace.host_preflight_ns = elapsed_ns;
+    });
+
+    let read_block_submitted = io_probe::work_items_trace_timer();
+    let trace_handle = io_probe::current_work_items_trace();
     let (identity, work_queue) = storage
         .read_block("http.tasks.work_items", move |storage| {
+            let _trace_guard = io_probe::enter_blocking_work_items_trace(trace_handle);
+            io_probe::record_work_items_trace(read_block_submitted, |trace, elapsed_ns| {
+                trace.blocking_pool_queue_ns = elapsed_ns;
+            });
             storage.read_models().work_queue_snapshot_filtered(
                 expected_incarnation,
                 storage_status,
@@ -776,12 +833,24 @@ pub async fn work_items(
         .await
         .map_err(conversation::conversation_error)?
         .ok_or_else(|| agent_access_error(PublicAgentError::NotFound { agent_id }))?;
+    io_probe::record_work_items_trace(read_block_submitted, |trace, elapsed_ns| {
+        trace.read_block_await_ns = elapsed_ns;
+    });
+
+    let truncate_started = io_probe::work_items_trace_timer();
     let work_items = work_queue.items.into_iter().take(limit).collect::<Vec<_>>();
-    Ok(conversation::bind_response(
-        &headers,
-        &identity,
-        Json(work_items).into_response(),
-    ))
+    io_probe::record_work_items_trace(truncate_started, |trace, elapsed_ns| {
+        trace.array_truncate_ns = elapsed_ns;
+    });
+    let returned = work_items.len() as u64;
+
+    let response =
+        conversation::bind_response(&headers, &identity, encode_json_bytes_response(&work_items));
+    io_probe::record_work_items_trace(handler_started, |trace, elapsed_ns| {
+        trace.returned_items = returned;
+        trace.handler_total_ns = elapsed_ns;
+    });
+    Ok(response)
 }
 
 pub async fn work_item(

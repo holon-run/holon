@@ -84,15 +84,40 @@ impl RuntimeDb {
         status: crate::types::RecordListStatus,
         limit: usize,
     ) -> Result<Option<(ConversationIdentity, AgentListPostureRow)>> {
+        use crate::diagnostics::io_probe;
+
+        let checkout_started = io_probe::work_items_trace_timer();
         self.with_read(|connection| {
-            list::read_work_queue_snapshot_filtered(
+            io_probe::record_work_items_trace(checkout_started, |trace, elapsed_ns| {
+                trace.reader_checkout_wait_ns = elapsed_ns;
+            });
+
+            let read_started = io_probe::work_items_trace_timer();
+            let outcome = list::read_work_queue_snapshot_filtered(
                 connection,
                 agent_id,
                 expected_incarnation,
                 || {},
                 status,
                 limit,
-            )
+            )?;
+            io_probe::record_work_items_trace(read_started, |trace, elapsed_ns| {
+                let (work_rows, aux_rows) = outcome
+                    .as_ref()
+                    .and_then(|(_, row)| row.facts.as_ref().ok())
+                    .map_or((0, 0), |facts| {
+                        (
+                            facts.open_work_items.len() + facts.non_open_work_items.len(),
+                            facts.external_triggers.len()
+                                + facts.active_wait_conditions.len()
+                                + facts.active_continuations.len(),
+                        )
+                    });
+                trace.db_read_ns = elapsed_ns;
+                trace.db_work_item_rows_read = work_rows as u64;
+                trace.db_auxiliary_rows_read = aux_rows as u64;
+            });
+            Ok(outcome)
         })
     }
 
