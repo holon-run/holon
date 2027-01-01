@@ -1,6 +1,6 @@
 use super::*;
 
-#[cfg(holon_lib_test_shard = "c")]
+#[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
 async fn deletion_response_resource_counts_lock_window_preserves_context_and_recreation() {
     use crate::runtime_error::describe_runtime_error;
