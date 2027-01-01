@@ -591,7 +591,9 @@ impl RuntimeHost {
         &self.inner.runtime_db
     }
 
-    #[cfg(any(all(test, holon_lib_test_shard = "c"), feature = "http-test-support"))]
+    // The only in-crate caller is the deletion lock-window regression, which compiles in
+    // shard `d` with the rest of `deletion/tests.rs`.
+    #[cfg(any(all(test, holon_lib_test_shard = "d"), feature = "http-test-support"))]
     pub fn configure_reader_pool_for_tests(
         &mut self,
         capacity: u32,

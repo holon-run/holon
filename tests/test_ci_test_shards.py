@@ -303,7 +303,8 @@ class CiTestShardsTests(unittest.TestCase):
                              CI_RUNTIME_CHANGED_TESTS='{"d":["retry"]}'):
             self.assertEqual(ci_test_shards.pr_selection("d", names), names[1:3])
             with mock.patch.dict(ci_test_shards.os.environ, CI_RUNTIME_CHANGED_TESTS='{"d":["absent"]}'):
-                self.assertEqual(ci_test_shards.pr_selection("d", names), names[:1])
+                with self.assertRaisesRegex(ValueError, "group d: .*absent"):
+                    ci_test_shards.pr_selection("d", names)
             with mock.patch.dict(ci_test_shards.os.environ, CI_RUNTIME_CHANGED_TESTS='{"d":["--ignored"]}'):
                 with self.assertRaises(ValueError):
                     ci_test_shards.pr_selection("d", names)

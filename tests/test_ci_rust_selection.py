@@ -383,6 +383,100 @@ fn added() {
             self.assertEqual(json.loads(plan["rust_test_shards"]), ["lib-a"])
             self.assertEqual(json.loads(plan["runtime_changed_tests"]), {"e": ["added", "edited"]})
 
+    def test_function_gate_routes_an_edited_test_and_schedules_its_group(self):
+        # A test gated `c` inside a `d` file runs in group c, and the job owning c
+        # must be scheduled; otherwise the PR passes without running it (#6152).
+        with tempfile.TemporaryDirectory() as directory, patch.object(selection, "ROOT", Path(directory)):
+            def git(*args):
+                run(["git", *args], cwd=directory, check=True, capture_output=True)
+            git("init", "-q")
+            git("config", "commit.gpgsign", "false")
+            path = "crates/holon-runtime/src/deletion/tests.rs"
+            file = Path(directory, path)
+            file.parent.mkdir(parents=True)
+            (file.parents[1] / "lib.rs").write_text("mod deletion;\n")
+            (file.parent / "mod.rs").write_text(
+                '#[cfg(all(test, holon_lib_test_shard = "d"))]\nmod tests;\n'
+            )
+            file.write_text('#[cfg(holon_lib_test_shard = "d")]\n#[test]\nfn unchanged() {}\n')
+            def commit():
+                git("add", ".")
+                git("-c", "user.name=CI", "-c", "user.email=ci@example.test", "commit", "-qm", "test")
+            commit()
+            file.write_text(file.read_text() + """#[cfg(holon_lib_test_shard = "c")]
+#[tokio::test]
+async fn gated_by_function() {
+    check();
+}
+#[tokio::test]
+async fn gated_by_module() {
+    check();
+}
+""")
+            commit()
+            self.assertEqual(selection.runtime_changed_tests("HEAD^", [path]),
+                             {"c": ["gated_by_function"], "d": ["gated_by_module"]})
+            output = io.StringIO()
+            with patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request", CI_FORCE_FULL="false",
+                            GITHUB_OUTPUT="", GITHUB_STEP_SUMMARY=""), redirect_stdout(output):
+                selection.plan("HEAD^")
+            plan = dict(line.split("=", 1) for line in output.getvalue().splitlines())
+            self.assertEqual(json.loads(plan["runtime_test_groups"]), ["c", "d"])
+            self.assertEqual(json.loads(plan["rust_test_shards"]), ["lib-a", "lib-b"])
+            self.assertEqual(json.loads(plan["runtime_core_groups"]), ["c", "d"])
+            self.assertEqual(json.loads(plan["runtime_changed_tests"]),
+                             {"c": ["gated_by_function"], "d": ["gated_by_module"]})
+
+    def test_edited_tests_outside_the_shard_matrix_are_reported_not_selected(self):
+        # A feature-gated module and a function no Linux lib shard compiles would fail every
+        # PR that edits them; Linux gates and a file without a module chain keep the path owner.
+        paths = [f"crates/holon-runtime/src/{path}" for path in
+                 ("gated/tests.rs", "plain/tests.rs", "orphan_tests.rs")]
+        with tempfile.TemporaryDirectory() as directory, patch.object(selection, "ROOT", Path(directory)):
+            def git(*args):
+                run(["git", *args], cwd=directory, check=True, capture_output=True)
+            git("init", "-q")
+            git("config", "commit.gpgsign", "false")
+            src = Path(directory, "crates/holon-runtime/src")
+
+            def write(relative, text):
+                target = src / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text)
+            write("lib.rs", '#[cfg(feature = "recovery-acceptance")]\nmod gated;\nmod plain;\n')
+            write("gated.rs", "#[cfg(test)]\nmod tests;\n")
+            write("gated/tests.rs", "#[test]\nfn feature_gated() {\n    step(1);\n}\n")
+            write("plain.rs", "#[cfg(test)]\nmod tests;\n")
+            write("plain/tests.rs", '#[cfg(windows)]\n#[test]\nfn windows_only() {\n    step(1);\n}\n'
+                                   '#[cfg(all(test, unix))]\n#[test]\nfn unix_only() {\n    step(1);\n}\n'
+                                   "#[test]\nfn plain() {\n    step(1);\n}\n")
+            write("orphan_tests.rs", "#[test]\nfn orphan() {\n    step(1);\n}\n")
+
+            def commit():
+                git("add", ".")
+                git("-c", "user.name=CI", "-c", "user.email=ci@example.test", "commit", "-qm", "test")
+            commit()
+            for path in paths:
+                file = Path(directory, path)
+                file.write_text(file.read_text().replace("step(1)", "step(2)"))
+            commit()
+            changed, outside = selection.changed_runtime_tests("HEAD^", paths)
+            selected = sorted(name for names in changed.values() for name in names)
+            self.assertEqual(selected, ["orphan", "plain", "unix_only"])
+            self.assertEqual(outside, ["feature_gated", "windows_only"])
+            self.assertEqual(selection.runtime_changed_tests("HEAD^", paths), changed)
+            output = io.StringIO()
+            with patch.dict(os.environ, GITHUB_EVENT_NAME="pull_request", CI_FORCE_FULL="false",
+                            GITHUB_OUTPUT="", GITHUB_STEP_SUMMARY=""), redirect_stdout(output):
+                selection.plan("HEAD^")
+            lines = output.getvalue().splitlines()
+            self.assertIn("::notice::Edited tests that no Linux lib shard compiles by cfg (feature, "
+                          "platform or unknown gate) are not selected: feature_gated, windows_only",
+                          lines)
+            plan = dict(line.split("=", 1) for line in lines if not line.startswith("::"))
+            self.assertEqual({name for names in json.loads(plan["runtime_changed_tests"]).values()
+                              for name in names}, {"orphan", "plain", "unix_only"})
+
     def test_scheduled_coverage_requires_all_rust_jobs_on_same_sha(self):
         runs = {"workflow_runs": [{"id": 3, "head_sha": "other"},
                                   {"id": 2, "head_sha": "head"}, {"id": 1, "head_sha": "head"}]}
@@ -430,7 +524,57 @@ async fn second() {
 """
         diff = "@@ -1 +1 @@\n@@ -4 +4 @@"
         self.assertEqual(list(selection.changed_test_functions(source, diff)), [])
-        self.assertEqual(list(selection.changed_test_functions(source, "@@ -7 +7 @@")), ["second"])
+        self.assertEqual(list(selection.changed_test_functions(source, "@@ -7 +7 @@")),
+                         [("second", [])])
+
+    def test_function_gates_name_the_groups_an_edited_test_compiles_into(self):
+        source = """#[cfg(holon_lib_test_shard = "d")]
+/// A doc comment may sit between the gate and the test attribute.
+#[tokio::test]
+async fn before() {}
+#[test]
+#[cfg(all(test, holon_lib_test_shard = "e", unix))]
+fn after() {}
+// A gate may follow an ordinary comment.
+#[cfg(any(holon_lib_test_shard = "a", holon_lib_test_shard = "core-a"))]
+#[test]
+fn compact_same_letter() {}
+#[cfg(any(holon_lib_test_shard = "d", holon_lib_test_shard = "core-b"))]
+#[test]
+fn compact_other_letter() {}
+#[cfg(not(holon_lib_test_shard = "d"))]
+#[test]
+fn elsewhere() {}
+#[cfg(holon_lib_test_shard = "x")]
+#[test]
+fn unknown_group() {}
+#[test]
+fn ungated() {}
+#[cfg(unix)]
+#[test]
+fn unix_only() {}
+#[allow(unused)]
+fn helper() {}
+#[cfg(all(holon_lib_test_shard = "d", feature = "recovery-acceptance"))]
+#[test]
+fn feature_gated() {}
+#[cfg(windows)]
+#[test]
+fn windows_only() {}
+"""
+        rest, every = selection.ALL_GROUPS - {"d"}, selection.ALL_GROUPS
+        self.assertEqual(list(selection.changed_test_functions(source, "@@ -1,33 +1,33 @@")), [
+            ("before", [{"d"}]), ("after", [{"e"}]),
+            ("compact_same_letter", [{"a"}]), ("compact_other_letter", [{"d"}]), ("elsewhere", [rest]),
+            ("unknown_group", [set()]), ("ungated", []), ("unix_only", [every]),
+            ("feature_gated", [set()]), ("windows_only", [None]),
+        ])
+        for cfg, groups in (("all(test, holon_lib_test_shard = \"e\", unix)", {"e"}),
+                            ("any(holon_lib_test_shard = \"a\", feature = \"x\")", {"a"}),
+                            ("holon_lib_test_shard = \"core-b\"", set()),
+                            ("all(unix, miri)", None), ("all(test,)", None), ("test)", None)):
+            with self.subTest(cfg=cfg):
+                self.assertEqual(selection.cfg_groups(cfg), groups)
 
     def test_feature_check_scope(self):
         for paths in ([], ["Cargo.lock"], ["crates/holon-runtime/Cargo.toml"],

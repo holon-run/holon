@@ -536,10 +536,12 @@ def pr_selection(group: str, names: list[str]) -> list[str]:
     edited = set(changed_tests().get(group, ()))
     # Resolve Rust function names to actual libtest paths. Retain all collisions.
     matches = [name for name in names if name.split("::")[-1] in edited]
-    missing = edited - {name.split("::")[-1] for name in matches}
+    missing = sorted(edited - {name.split("::")[-1] for name in matches})
     if missing:
-        print(f"::warning::No Linux test in {group} for {sorted(missing)}", file=sys.stderr)
-    if matches and not missing and os.environ.get("CI_RUNTIME_TESTS_ONLY") == "true":
+        # A selected test that is not compiled here would otherwise be skipped silently.
+        raise ValueError(f"group {group}: changed tests missing from the compiled inventory: "
+                         f"{', '.join(missing)}")
+    if matches and os.environ.get("CI_RUNTIME_TESTS_ONLY") == "true":
         return sorted(matches)
     return sorted(set(core).union(matches))
 

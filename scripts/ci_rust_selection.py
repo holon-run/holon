@@ -293,13 +293,92 @@ def runtime_tiers(paths, outputs):
 
 # Only ordinary rustfmt-formatted tests can be identified without macro expansion.
 # Match against the compiled inventory before passing any names to libtest.
+# Attributes and comments may sit before or after the test attribute.
 TEST_FN = re.compile(
-    r'^(?P<indent>[ \t]*)#\[(?:tokio::)?test(?:\([^\n]*\))?\]\s*'
-    r'(?:#\[[^\n]+\]\s*)*(?:async\s+)?fn\s+(?P<name>\w+)\s*\(', re.M
+    r'^(?P<indent>[ \t]*)(?P<attrs>(?:(?:#\[[^\n]+\]|//[^\n]*)\s*)*)'
+    r'(?:async\s+)?fn\s+(?P<name>\w+)\s*\(', re.M
 )
+TEST_ATTR = re.compile(r'#\[(?:tokio::)?test(?:\(|\])')
+CFG_ATTR = re.compile(r'#\[cfg\(([^\]]*)\)\]')
+CFG_TOKEN = re.compile(r'\s*(?:(?P<name>[\w-]+)(?:\s*=\s*"(?P<value>[^"]*)")?|(?P<punct>[(),]))')
+ALL_GROUPS = frozenset(LIB_GROUPS)
+
+
+def cfg_groups(cfg):
+    """Lib compile groups whose Linux test build satisfies a cfg; None when unreadable.
+
+    A full group build runs on Linux, enables no feature of holon-runtime and sets only
+    `holon_lib_test_shard = "<group>"`, so a feature or `core-X` (the compact build of
+    job lib-X) holds nowhere. The whole set is a cfg that always holds; an empty set is
+    one that no lib shard satisfies.
+    """
+    tokens, pos = [], 0
+    while pos < len(cfg):
+        token = CFG_TOKEN.match(cfg, pos)
+        if not token:
+            return None
+        tokens.append((token["name"], token["value"], token["punct"]))
+        pos = token.end()
+    index = 0
+
+    def take():
+        nonlocal index
+        token = tokens[index] if index < len(tokens) else (None, None, "")
+        index += 1
+        return token
+
+    def groups():
+        name, value, punct = take()
+        if punct:
+            return None
+        if value is None and name in ("not", "all", "any"):
+            if take()[2] != "(":
+                return None
+            args, delimiter = [], None
+            while True:
+                args.append(groups())
+                delimiter = take()[2]
+                if delimiter != ",":
+                    break
+            if delimiter != ")":
+                return None
+            if name == "not":
+                return ALL_GROUPS - args[0] if len(args) == 1 and args[0] is not None else None
+            known = [arg for arg in args if arg is not None]
+            if name == "all":
+                if frozenset() in known:
+                    return frozenset()
+                return frozenset.intersection(*known) if len(known) == len(args) else None
+            if ALL_GROUPS in known:
+                return ALL_GROUPS
+            return frozenset.union(*known) if known and len(known) == len(args) else None
+        if name == "holon_lib_test_shard" and value:
+            return ALL_GROUPS & {value}
+        if name == "feature" and value:
+            return frozenset()
+        if (name, value) in (("test", None), ("unix", None), ("target_os", "linux")):
+            return ALL_GROUPS
+        return None
+
+    result = groups()
+    return result if index == len(tokens) else None
+
+
+def chain_gates(path, parents):
+    """Groups each cfg gate on the single module chain from `path` towards lib.rs admits."""
+    gates, seen = [], set()
+    while path not in seen:
+        seen.add(path)
+        edges = parents.get(path, ())
+        if len(edges) != 1 or edges[0] is None:
+            break
+        path, attrs = edges[0]
+        gates += [cfg_groups(gate) for gate in CFG_ATTR.findall(attrs)]
+    return gates
 
 
 def changed_test_functions(source, diff):
+    """(name, groups per own cfg gate) of edited tests; an edited test has one entry per gate."""
     spans = []
     for line in diff.splitlines():
         hunk = re.match(r'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@', line)
@@ -307,6 +386,9 @@ def changed_test_functions(source, diff):
             start = int(hunk[1])
             spans.append((start, start + int(hunk[2] or 1) - 1))
     for match in TEST_FN.finditer(source):
+        attrs = re.sub(r"//[^\n]*", "", match["attrs"])
+        if not TEST_ATTR.search(attrs):
+            continue
         start = source.count("\n", 0, match.start()) + 1
         signature = source[match.end():].split("\n", 1)[0]
         if signature.rstrip().endswith("}"):
@@ -317,15 +399,18 @@ def changed_test_functions(source, diff):
                 continue
             last = source.count("\n", 0, end) + 2
         if any(lo <= last and hi >= start for lo, hi in spans):
-            yield match["name"]
+            yield match["name"], [cfg_groups(gate) for gate in CFG_ATTR.findall(attrs)]
 
 
-def runtime_changed_tests(base, paths, owners_by_path=None):
+def changed_runtime_tests(base, paths, owners_by_path=None):
+    """Edited lib tests per compile group, and those no lib shard compiles by cfg."""
     changed = defaultdict(set)
+    outside = set()
     if owners_by_path is None:
         owners_by_path = runtime_test_groups(paths)
     if SESSION_EVENTS in paths:
         changed["c"].add("web_gui_supports_current_runtime_event_contract")
+    parents = None
     for path in paths:
         if not path.startswith("crates/holon-runtime/src/") or not path.endswith(".rs"):
             continue
@@ -333,7 +418,7 @@ def runtime_changed_tests(base, paths, owners_by_path=None):
         if not file.is_file():
             continue
         source = file.read_text(encoding="utf-8")
-        if not TEST_FN.search(source):
+        if not TEST_ATTR.search(source):
             continue
         diff = subprocess.check_output(
             ["git", "diff", "--no-renames", "-U0", base, "HEAD", "--", path],
@@ -343,9 +428,27 @@ def runtime_changed_tests(base, paths, owners_by_path=None):
         group = owners_by_path.get(PurePosixPath(path)) or test_shards.lib_compile_group(
             "::".join((*relative.parts, "test"))
         )
-        for name in changed_test_functions(source, diff):
-            changed[group].add(name)
-    return {group: sorted(names) for group, names in changed.items()}
+        if parents is None:
+            parents = ci_rust_layout.module_parents((ROOT / "crates/holon-runtime/src").resolve())
+        # A gate on the module chain that no lib shard satisfies compiles the file's tests nowhere.
+        nowhere = any(not gate for gate in chain_gates(file.resolve(), parents))
+        for name, gates in changed_test_functions(source, diff):
+            if nowhere or (gates and None in gates):
+                outside.add(name)
+                continue
+            # A function gate overrides the file's path owner: it decides where the test compiles.
+            own = frozenset.intersection(*gates) if gates else ALL_GROUPS
+            if not own:
+                outside.add(name)
+                continue
+            for target in own if own < ALL_GROUPS else {group}:
+                changed[target].add(name)
+    return {group: sorted(names) for group, names in changed.items()}, sorted(outside)
+
+
+def runtime_changed_tests(base, paths, owners_by_path=None):
+    """Edited lib tests per compile group."""
+    return changed_runtime_tests(base, paths, owners_by_path)[0]
 
 
 def scheduled_coverage():
@@ -424,11 +527,29 @@ def plan(base):
         ]
         if outputs["runtime_core_groups"]:
             try:
-                outputs["runtime_changed_tests"] = runtime_changed_tests(base, paths, owners_by_path)
+                changed, outside = changed_runtime_tests(base, paths, owners_by_path)
             except (OSError, UnicodeError, subprocess.SubprocessError) as error:
                 print(f"::warning::Cannot identify edited tests ({type(error).__name__}), running Full")
                 tiers = runtime_tiers([], outputs)
                 outputs["runtime_core_groups"] = []
+            else:
+                if outside:
+                    print("::notice::Edited tests that no Linux lib shard compiles by cfg (feature, "
+                          "platform or unknown gate) are not selected: "
+                          f"{', '.join(outside)}")
+                outputs["runtime_changed_tests"] = changed
+                # A function gate can compile an edited test into a group its file's path owner
+                # did not select. Schedule that group, or the test never runs.
+                extra = set(changed) - set(outputs["runtime_test_groups"])
+                if extra:
+                    shards = {g: job for job, groups in LIB_COMPILE_GROUPS.items() for g in groups}
+                    outputs["runtime_test_groups"] = sorted(set(outputs["runtime_test_groups"]) | extra)
+                    outputs["rust_test_shards"] = sorted(
+                        set(outputs["rust_test_shards"]) | {shards[group] for group in extra})
+                    tiers = runtime_tiers(paths, outputs)
+                    outputs["runtime_core_groups"] = [
+                        group for group, (tier, _) in tiers.items() if tier == "core"
+                    ]
         summary = tier_summary(tiers)
         print(summary, file=sys.stderr)
         if dest := os.environ.get("GITHUB_STEP_SUMMARY"):
