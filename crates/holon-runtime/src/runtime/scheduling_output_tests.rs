@@ -1,5 +1,7 @@
 use super::*;
 use crate::runtime::tests::support::{context_config, tempdir, StubProvider};
+use crate::runtime_db::repositories::timestamp;
+use chrono::{NaiveDate, TimeZone};
 fn runtime(home: &std::path::Path) -> Result<RuntimeHandle> {
     RuntimeHandle::new(
         "scheduling-wire",
@@ -295,4 +297,89 @@ async fn loaded_host_state_query_observes_last_cut_without_recovering_original_t
     drop(run_loop);
     host.shutdown().await?;
     Ok(())
+}
+
+fn calendar_edges() -> Vec<DateTime<Utc>> {
+    let mut values = vec![DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC];
+    for year in [
+        -262143, -100000, -99999, -10000, -9999, -1000, -999, -1, 0, 1, 999, 1000, 9999, 10000,
+        99999, 100000, 262142,
+    ] {
+        for (month, day) in [(1, 1), (12, 31)] {
+            values.push(
+                NaiveDate::from_ymd_opt(year, month, day)
+                    .unwrap()
+                    .and_hms_nano_opt(23, 59, 59, 999_999_999)
+                    .unwrap()
+                    .and_utc(),
+            );
+        }
+    }
+    for seconds in [-1, 0, 1, 1_483_228_799] {
+        for nanos in [0, 1, 999_999, 1_000_000, 123_456_789, 999_999_999] {
+            values.push(DateTime::from_timestamp(seconds, nanos).unwrap());
+        }
+    }
+    for nanos in [1_000_000_000, 1_000_999_999, 1_999_999_999] {
+        values.push(DateTime::from_timestamp(1_483_228_799, nanos).unwrap());
+    }
+    values
+}
+
+#[test]
+fn stack_timestamp_matches_original_bytes_at_calendar_and_precision_edges() {
+    let mut values = calendar_edges();
+    // Deterministic dates between the extremes, not just four-digit years.
+    for index in 0..1024 {
+        let seconds = -8_000_000_000_000 + index * 15_625_000_000;
+        let nanos = (index as u32).wrapping_mul(982_451_653) % 1_000_000_000;
+        values.push(DateTime::from_timestamp(seconds, nanos).unwrap());
+    }
+    for value in values {
+        let key = ColdTimestamp::new(value);
+        assert_eq!(key.as_bytes(), timestamp(value).as_bytes(), "{value:?}");
+        assert!(key.len <= 27);
+    }
+    for value in [DateTime::<Utc>::MIN_UTC, DateTime::<Utc>::MAX_UTC] {
+        assert_eq!(ColdTimestamp::new(value).len, 27);
+    }
+    // The fixed writer rejects overflow without modifying its existing bytes.
+    let mut key = ColdTimestamp::new(DateTime::<Utc>::MAX_UTC);
+    let before = key.bytes;
+    assert!(std::fmt::Write::write_str(&mut key, "x").is_err());
+    assert_eq!(key.bytes, before);
+    assert_eq!(key.len, 27);
+}
+
+#[test]
+fn stack_comparison_preserves_text_order_millisecond_ties_and_leap_seconds() {
+    let values = calendar_edges();
+    for a in &values {
+        for b in &values {
+            assert_eq!(
+                compare_cold_timestamps(*a, *b),
+                timestamp(*a).cmp(&timestamp(*b)),
+                "{a:?} / {b:?}"
+            );
+        }
+    }
+    let early = DateTime::from_timestamp(-1, 1).unwrap();
+    let late = DateTime::from_timestamp(-1, 999_999).unwrap();
+    assert!(early < late);
+    assert_eq!(
+        compare_cold_timestamps(early, late),
+        std::cmp::Ordering::Equal
+    );
+    let four_digit = Utc.with_ymd_and_hms(9999, 12, 31, 23, 59, 59).unwrap();
+    let expanded = Utc.with_ymd_and_hms(10000, 1, 1, 0, 0, 0).unwrap();
+    assert!(four_digit < expanded);
+    assert_eq!(
+        compare_cold_timestamps(four_digit, expanded),
+        std::cmp::Ordering::Greater
+    );
+    let leap = DateTime::from_timestamp(1_483_228_799, 1_123_456_789).unwrap();
+    assert_eq!(
+        ColdTimestamp::new(leap).as_bytes(),
+        b"2016-12-31T23:59:60.123Z"
+    );
 }
