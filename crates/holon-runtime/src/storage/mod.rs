@@ -748,6 +748,41 @@ impl AppStorage {
             .recent_delivery_summaries(&self.storage_agent_id()?, limit);
     }
 
+    pub fn read_work_items_completion_evidence(
+        &self,
+        completed_items: &[(String, Option<String>)],
+    ) -> Result<holon_storage::evidence::SelectedWorkCompletionEvidence> {
+        let agent_id = self.storage_agent_id()?;
+        let checkout_started = std::time::Instant::now();
+        self.runtime_db.with_read(|connection| {
+            let checkout_elapsed = checkout_started.elapsed();
+            crate::diagnostics::io_probe::update_work_items_trace(|trace| {
+                trace.reader_checkout_wait_ns = trace
+                    .reader_checkout_wait_ns
+                    .saturating_add(crate::diagnostics::io_probe::duration_ns(checkout_elapsed));
+            });
+            let read_started = std::time::Instant::now();
+            let evidence = holon_storage::evidence::completion_evidence_for_work_items_on(
+                connection,
+                &agent_id,
+                completed_items,
+            )?;
+            let read_elapsed = read_started.elapsed();
+            crate::diagnostics::io_probe::update_work_items_trace(|trace| {
+                trace.db_read_ns = trace
+                    .db_read_ns
+                    .saturating_add(crate::diagnostics::io_probe::duration_ns(read_elapsed));
+                trace.db_brief_rows_read = trace
+                    .db_brief_rows_read
+                    .saturating_add(evidence.brief_rows_read as u64);
+                trace.db_delivery_summary_rows_read = trace
+                    .db_delivery_summary_rows_read
+                    .saturating_add(evidence.delivery_summary_rows_read as u64);
+            });
+            Ok(evidence)
+        })
+    }
+
     pub fn read_recent_work_item_delegations(
         &self,
         limit: usize,

@@ -58,6 +58,27 @@ pub(crate) async fn view_for_record(
     delivery_summaries: Option<&WorkItemDeliverySummaryMap>,
     projection: Option<WorkItemSchedulingProjection>,
 ) -> Result<WorkItemView> {
+    view_for_record_with_evidence(
+        runtime,
+        context,
+        record,
+        include_todo_list,
+        None,
+        delivery_summaries,
+        projection,
+    )
+    .await
+}
+
+pub(crate) async fn view_for_record_with_evidence(
+    runtime: &RuntimeHandle,
+    context: &WorkItemQueryContext,
+    record: WorkItemRecord,
+    include_todo_list: bool,
+    preloaded_briefs: Option<&BTreeMap<String, crate::types::BriefRecord>>,
+    delivery_summaries: Option<&WorkItemDeliverySummaryMap>,
+    projection: Option<WorkItemSchedulingProjection>,
+) -> Result<WorkItemView> {
     // Mutation result views use the same ordinary resident policy. Get supplies
     // its captured projection, including the explicit by-ID historical fallback.
     let snapshot = if projection.is_none() {
@@ -106,7 +127,8 @@ pub(crate) async fn view_for_record(
         Vec::new()
     };
     let state = lifecycle_view(&record.state);
-    let completion_report = completion_report_for_record(runtime, &record, delivery_summaries)?;
+    let completion_report =
+        completion_report_for_record(runtime, &record, preloaded_briefs, delivery_summaries)?;
     let mut diagnostics = projection.diagnostics;
     if let Some(diagnostic) = plan_diagnostic {
         diagnostics.push(diagnostic);
@@ -140,27 +162,10 @@ pub(crate) async fn view_for_record(
     })
 }
 
-pub(crate) fn latest_delivery_summaries_by_work_item(
-    runtime: &RuntimeHandle,
-) -> Result<WorkItemDeliverySummaryMap> {
-    let mut summaries = BTreeMap::new();
-    for summary in runtime
-        .storage()
-        .read_recent_delivery_summaries(usize::MAX)?
-        .into_iter()
-        .rev()
-        .filter(|summary| !summary.text.is_empty())
-    {
-        summaries
-            .entry(summary.work_item_id.clone())
-            .or_insert(summary);
-    }
-    Ok(summaries)
-}
-
 fn completion_report_for_record(
     runtime: &RuntimeHandle,
     record: &WorkItemRecord,
+    preloaded_briefs: Option<&BTreeMap<String, crate::types::BriefRecord>>,
     delivery_summaries: Option<&WorkItemDeliverySummaryMap>,
 ) -> Result<Option<WorkItemCompletionReportView>> {
     if record.state != WorkItemState::Completed {
@@ -171,7 +176,19 @@ fn completion_report_for_record(
         .as_ref()
         .filter(|brief_id| !brief_id.trim().is_empty())
     {
-        if let Some(brief) = runtime.storage().read_brief_by_id(brief_id)? {
+        let brief = match preloaded_briefs {
+            Some(briefs) => briefs.get(brief_id).cloned(),
+            None => {
+                let loaded = runtime.storage().read_brief_by_id(brief_id)?;
+                if loaded.is_some() {
+                    crate::diagnostics::io_probe::update_work_items_trace(|trace| {
+                        trace.db_brief_rows_read = trace.db_brief_rows_read.saturating_add(1);
+                    });
+                }
+                loaded
+            }
+        };
+        if let Some(brief) = brief {
             if !brief.text.trim().is_empty() {
                 let text = RuntimeObjectResolver::with_cache(
                     runtime.storage(),

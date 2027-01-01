@@ -1,8 +1,7 @@
 use super::serialize_success;
-use super::work_item_query::latest_delivery_summaries_by_work_item;
 use super::work_item_query::lifecycle_view;
 use super::work_item_query::query_context_from_work_items;
-use super::work_item_query::view_for_record;
+use super::work_item_query::view_for_record_with_evidence;
 use super::work_item_query::WorkItemLifecycleView;
 use crate::runtime::RuntimeHandle;
 use crate::tool::helpers::parse_tool_args;
@@ -39,7 +38,21 @@ pub(crate) async fn query(
     limit: usize,
     include_todo_list: bool,
 ) -> Result<ListWorkItemsResult> {
+    use crate::diagnostics::{attribution, io_probe};
+
+    let snapshot_started = std::time::Instant::now();
+    let mut snapshot_timer = attribution::HTTP_WORK_ITEMS_RESULT_SNAPSHOT.start();
     let mut snapshot = runtime.capture_work_query_snapshot().await?;
+    let snapshot_rows = snapshot.items.len();
+    snapshot_timer.rows(snapshot_rows);
+    drop(snapshot_timer);
+    io_probe::update_work_items_trace(|trace| {
+        trace.snapshot_capture_ns = io_probe::duration_ns(snapshot_started.elapsed());
+        trace.db_work_item_rows_read = snapshot_rows as u64;
+    });
+
+    let filter_started = std::time::Instant::now();
+    let mut filter_timer = attribution::HTTP_WORK_ITEMS_RESULT_FILTER.start();
     let context = query_context_from_work_items(&snapshot.state, &snapshot.items);
     let matching = std::mem::take(&mut snapshot.items)
         .into_iter()
@@ -47,29 +60,83 @@ pub(crate) async fn query(
         .collect::<Vec<_>>();
     let total_matching = matching.len();
     let selected = matching.into_iter().take(limit).collect::<Vec<_>>();
-    let delivery_summaries = if selected
+    filter_timer.rows(selected.len());
+    drop(filter_timer);
+    io_probe::update_work_items_trace(|trace| {
+        trace.filter_select_ns = io_probe::duration_ns(filter_started.elapsed());
+    });
+
+    let summaries_started = std::time::Instant::now();
+    let mut summaries_timer = attribution::HTTP_WORK_ITEMS_RESULT_SUMMARIES.start();
+    let completed_items: Vec<(String, Option<String>)> = selected
         .iter()
-        .any(|projection| projection.work_item.state == WorkItemState::Completed)
-    {
-        Some(latest_delivery_summaries_by_work_item(runtime)?)
+        .filter(|projection| projection.work_item.state == WorkItemState::Completed)
+        .map(|projection| {
+            (
+                projection.work_item.id.clone(),
+                projection.work_item.result_brief_id.clone(),
+            )
+        })
+        .collect();
+    let completion_evidence = if !completed_items.is_empty() {
+        let submitted = std::time::Instant::now();
+        let trace_handle = io_probe::current_work_items_trace();
+        let evidence = runtime
+            .storage()
+            .read_block("tool.list_work_items.completion_evidence", move |storage| {
+                let _trace_guard = io_probe::enter_blocking_work_items_trace(trace_handle);
+                let queue_elapsed = submitted.elapsed();
+                io_probe::update_work_items_trace(|trace| {
+                    trace.blocking_pool_queue_ns = trace
+                        .blocking_pool_queue_ns
+                        .saturating_add(io_probe::duration_ns(queue_elapsed));
+                });
+                storage.read_work_items_completion_evidence(&completed_items)
+            })
+            .await?;
+        io_probe::update_work_items_trace(|trace| {
+            trace.read_block_await_ns = trace
+                .read_block_await_ns
+                .saturating_add(io_probe::duration_ns(submitted.elapsed()));
+        });
+        summaries_timer.rows(evidence.delivery_summary_rows_read);
+        Some(evidence)
     } else {
         None
     };
+    drop(summaries_timer);
+    io_probe::update_work_items_trace(|trace| {
+        trace.delivery_summaries_ns = io_probe::duration_ns(summaries_started.elapsed());
+    });
+
+    let views_started = std::time::Instant::now();
+    let mut views_timer = attribution::HTTP_WORK_ITEMS_RESULT_VIEWS.start();
+    let preloaded_briefs = completion_evidence.as_ref().map(|e| &e.briefs_by_id);
+    let delivery_summaries = completion_evidence
+        .as_ref()
+        .map(|e| &e.delivery_summaries_by_work_item);
     let mut work_items = Vec::with_capacity(selected.len());
     for projection in selected {
         let record = projection.work_item.clone();
         work_items.push(
-            view_for_record(
+            view_for_record_with_evidence(
                 runtime,
                 &context,
                 record,
                 include_todo_list,
-                delivery_summaries.as_ref(),
+                preloaded_briefs,
+                delivery_summaries,
                 Some(projection),
             )
             .await?,
         );
     }
+    views_timer.rows(work_items.len());
+    drop(views_timer);
+    io_probe::update_work_items_trace(|trace| {
+        trace.view_assemble_ns = io_probe::duration_ns(views_started.elapsed());
+    });
+
     Ok(ListWorkItemsResult {
         context,
         filter,

@@ -37,7 +37,17 @@ pub async fn list_work_items_json(
         .transpose()?
         .unwrap_or(holon_tools::builtins::list_work_items::ListWorkItemsFilter::All);
     let result = tools::list_work_items::query(runtime, filter, limit.clamp(1, 100), false).await?;
-    Ok(serde_json::to_value(result)?)
+    let encode_started = std::time::Instant::now();
+    let value = serde_json::to_value(result)?;
+    crate::diagnostics::io_probe::update_work_items_trace(|trace| {
+        trace.json_encode_ns =
+            trace
+                .json_encode_ns
+                .saturating_add(crate::diagnostics::io_probe::duration_ns(
+                    encode_started.elapsed(),
+                ));
+    });
+    Ok(value)
 }
 
 #[cfg(feature = "http-test-support")]

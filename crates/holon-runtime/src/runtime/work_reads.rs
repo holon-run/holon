@@ -279,7 +279,18 @@ impl WorkReadSnapshot {
 }
 impl RuntimeHandle {
     pub(crate) async fn capture_work_query_snapshot(&self) -> Result<WorkQuerySnapshot> {
+        use crate::diagnostics::{attribution, io_probe};
+
+        let owner_started = std::time::Instant::now();
+        let _owner_timer = attribution::HTTP_WORK_ITEMS_RESULT_OWNER_WAIT.start();
         let mut mutation = self.begin_mutation().await?;
+        drop(_owner_timer);
+        io_probe::update_work_items_trace(|trace| {
+            trace.mutation_owner_wait_ns = io_probe::duration_ns(owner_started.elapsed());
+        });
+
+        let prepare_started = std::time::Instant::now();
+        let mut prepare_timer = attribution::HTTP_WORK_ITEMS_RESULT_SNAPSHOT_PREPARE.start();
         // Accepted list/result query: metadata can invalidate Scheduling while
         // retaining Work. Restore its original current proof before capture.
         if mutation.capture_published_root()?.scheduling.is_none() {
@@ -328,6 +339,11 @@ impl RuntimeHandle {
         let work_queue = captured
             .work
             .work_queue(&captured.state, triggers.records)?;
+        prepare_timer.rows(work_queue.items.len());
+        drop(prepare_timer);
+        io_probe::update_work_items_trace(|trace| {
+            trace.snapshot_read_prepare_ns = io_probe::duration_ns(prepare_started.elapsed());
+        });
         Ok(captured.into_query_snapshot(work_queue.items))
     }
 }

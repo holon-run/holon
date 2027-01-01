@@ -214,6 +214,23 @@ stages! {
     WORKSPACE_STATE_OCCUPANCIES => "workspace.state.occupancies",
     WORKSPACE_STATE_SERIALIZE => "workspace.state.serialize",
     WORKSPACE_STATE_RENDER => "workspace.state.render",
+    HTTP_WORK_ITEMS_ARRAY_TOTAL => "http.work_items.array.total",
+    HTTP_WORK_ITEMS_ARRAY_PREFLIGHT => "http.work_items.array.host_preflight",
+    HTTP_WORK_ITEMS_ARRAY_READ_BLOCK => "http.work_items.array.read_block_await",
+    HTTP_WORK_ITEMS_ARRAY_BLOCKING_QUEUE => "http.work_items.array.blocking_pool_queue",
+    HTTP_WORK_ITEMS_ARRAY_READER_CHECKOUT => "http.work_items.array.reader_checkout_wait",
+    HTTP_WORK_ITEMS_ARRAY_DB_READ => "http.work_items.array.db_read",
+    HTTP_WORK_ITEMS_ARRAY_PROJECT => "http.work_items.array.project_assemble",
+    HTTP_WORK_ITEMS_ARRAY_JSON => "http.work_items.array.json_encode",
+    HTTP_WORK_ITEMS_RESULT_TOTAL => "http.work_items.result.total",
+    HTTP_WORK_ITEMS_RESULT_RUNTIME => "http.work_items.result.runtime_acquire",
+    HTTP_WORK_ITEMS_RESULT_SNAPSHOT => "http.work_items.result.snapshot_capture",
+    HTTP_WORK_ITEMS_RESULT_OWNER_WAIT => "http.work_items.result.mutation_owner_wait",
+    HTTP_WORK_ITEMS_RESULT_SNAPSHOT_PREPARE => "http.work_items.result.snapshot_read_prepare",
+    HTTP_WORK_ITEMS_RESULT_FILTER => "http.work_items.result.filter_select",
+    HTTP_WORK_ITEMS_RESULT_SUMMARIES => "http.work_items.result.delivery_summaries",
+    HTTP_WORK_ITEMS_RESULT_VIEWS => "http.work_items.result.view_assemble",
+    HTTP_WORK_ITEMS_RESULT_JSON => "http.work_items.result.json_encode",
 }
 
 #[cfg(test)]

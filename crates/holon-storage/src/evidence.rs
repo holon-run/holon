@@ -2236,3 +2236,133 @@ pub fn context_recent_evidence_on(
     records.reverse();
     Ok(records)
 }
+
+#[derive(Debug, Default)]
+pub struct SelectedWorkCompletionEvidence {
+    pub briefs_by_id: std::collections::BTreeMap<String, BriefRecord>,
+    pub delivery_summaries_by_work_item: std::collections::BTreeMap<String, DeliverySummaryRecord>,
+    pub brief_rows_read: usize,
+    pub delivery_summary_rows_read: usize,
+}
+
+/// Loads completion Briefs and fallback DeliverySummaries for a bounded slice
+/// of completed WorkItems inside one deferred read transaction.
+///
+/// Unary `+agent_id` preserves agent-scope filtering while ensuring SQLite uses
+/// the primary-key index on `briefs(evidence_id)` and
+/// `idx_delivery_summaries_work_item` on `delivery_summaries(work_item_id)`
+/// rather than scanning the agent's full historical evidence tables.
+pub fn completion_evidence_for_work_items_on(
+    connection: &mut Connection,
+    agent_id: &str,
+    completed_items: &[(String, Option<String>)],
+) -> Result<SelectedWorkCompletionEvidence> {
+    const CHUNK_SIZE: usize = 128;
+
+    if completed_items.is_empty() {
+        return Ok(SelectedWorkCompletionEvidence::default());
+    }
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let mut unique_brief_ids = std::collections::BTreeSet::<&str>::new();
+    for (_, brief_id) in completed_items {
+        if let Some(id) = brief_id.as_deref().filter(|id| !id.trim().is_empty()) {
+            unique_brief_ids.insert(id);
+        }
+    }
+    let brief_ids: Vec<&str> = unique_brief_ids.into_iter().collect();
+
+    let mut briefs_by_id = std::collections::BTreeMap::new();
+    let mut brief_rows_read = 0usize;
+    for chunk in brief_ids.chunks(CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT payload_json
+             FROM briefs
+             WHERE +agent_id = ? AND evidence_id IN ({placeholders})"
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params_from_iter(std::iter::once(agent_id).chain(chunk.iter().copied())),
+            |row| row.get::<_, String>(0),
+        )?;
+        for row in rows {
+            let payload = row?;
+            brief_rows_read += 1;
+            let brief: BriefRecord = serde_json::from_str(&payload)?;
+            briefs_by_id.insert(brief.id.clone(), brief);
+        }
+    }
+
+    let mut needed_work_ids = std::collections::BTreeSet::<&str>::new();
+    for (work_item_id, brief_id) in completed_items {
+        let resolved_by_brief = brief_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .and_then(|id| briefs_by_id.get(id))
+            .is_some_and(|brief| !brief.text.trim().is_empty());
+        if !resolved_by_brief {
+            needed_work_ids.insert(work_item_id.as_str());
+        }
+    }
+    let summary_work_ids: Vec<&str> = needed_work_ids.into_iter().collect();
+
+    let mut best_summaries =
+        std::collections::BTreeMap::<String, ((String, String), DeliverySummaryRecord)>::new();
+    let mut delivery_summary_rows_read = 0usize;
+    for chunk in summary_work_ids.chunks(CHUNK_SIZE) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT created_at, evidence_id, payload_json
+             FROM delivery_summaries
+             WHERE +agent_id = ? AND work_item_id IN ({placeholders})"
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params_from_iter(std::iter::once(agent_id).chain(chunk.iter().copied())),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (created_at, evidence_id, payload) = row?;
+            delivery_summary_rows_read += 1;
+            let summary: DeliverySummaryRecord = serde_json::from_str(&payload)?;
+            if summary.text.is_empty() {
+                continue;
+            }
+            let order_key = (created_at, evidence_id);
+            match best_summaries.get_mut(&summary.work_item_id) {
+                Some((existing_key, existing_summary)) => {
+                    if order_key > *existing_key {
+                        *existing_key = order_key;
+                        *existing_summary = summary;
+                    }
+                }
+                None => {
+                    best_summaries.insert(summary.work_item_id.clone(), (order_key, summary));
+                }
+            }
+        }
+    }
+    tx.commit()?;
+
+    let delivery_summaries_by_work_item = best_summaries
+        .into_iter()
+        .map(|(work_item_id, (_, summary))| (work_item_id, summary))
+        .collect();
+
+    Ok(SelectedWorkCompletionEvidence {
+        briefs_by_id,
+        delivery_summaries_by_work_item,
+        brief_rows_read,
+        delivery_summary_rows_read,
+    })
+}

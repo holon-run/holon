@@ -110,6 +110,37 @@ fn append_non_open_work_items(
     non_open_work_items: &mut HashMap<String, Vec<WorkItemRecord>>,
     fact_errors: &mut HashMap<String, String>,
 ) -> Result<()> {
+    let window = i64::try_from(window).unwrap_or(i64::MAX);
+    if let [agent_id] = chunk {
+        // Single-agent snapshot reads stream directly from
+        // `idx_work_items_agent_updated` with `LIMIT` instead of stepping a
+        // `ROW_NUMBER()` window coroutine across the agent's full history.
+        let sql = format!(
+            "SELECT payload_json
+             FROM work_items
+             WHERE agent_id = ?1 AND {predicate}
+             ORDER BY updated_at DESC, created_at DESC, work_item_id ASC
+             LIMIT ?2"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(params![agent_id, window], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let payload = row?;
+            match decode_work_item_payload(&payload) {
+                Ok(record) => non_open_work_items
+                    .entry(agent_id.clone())
+                    .or_default()
+                    .push(record),
+                Err(error) => {
+                    fact_errors
+                        .entry(agent_id.clone())
+                        .or_insert_with(|| error.to_string());
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let (placeholders, ids) = chunk_params(chunk);
     // Per-agent terminal window equal to
     // WorkItemRepository::latest_non_open_for_agent.
@@ -124,7 +155,6 @@ fn append_non_open_work_items(
            WHERE agent_id IN ({placeholders}) AND {predicate}
          ) WHERE rn <= ?"
     );
-    let window = i64::try_from(window).unwrap_or(i64::MAX);
     let mut statement = connection.prepare(&sql)?;
     let mut params: Vec<&dyn rusqlite::ToSql> = ids;
     params.push(&window);

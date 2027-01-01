@@ -84,15 +84,45 @@ impl RuntimeDb {
         status: crate::types::RecordListStatus,
         limit: usize,
     ) -> Result<Option<(ConversationIdentity, AgentListPostureRow)>> {
+        use crate::diagnostics::{attribution, io_probe};
+
+        let checkout_started = std::time::Instant::now();
         self.with_read(|connection| {
-            list::read_work_queue_snapshot_filtered(
+            let checkout_elapsed = checkout_started.elapsed();
+            attribution::HTTP_WORK_ITEMS_ARRAY_READER_CHECKOUT.record(checkout_elapsed, 0);
+            io_probe::update_work_items_trace(|trace| {
+                trace.reader_checkout_wait_ns = io_probe::duration_ns(checkout_elapsed);
+            });
+
+            let read_started = std::time::Instant::now();
+            let mut db_read_timer = attribution::HTTP_WORK_ITEMS_ARRAY_DB_READ.start();
+            let outcome = list::read_work_queue_snapshot_filtered(
                 connection,
                 agent_id,
                 expected_incarnation,
                 || {},
                 status,
                 limit,
-            )
+            )?;
+            let (work_rows, aux_rows) = outcome
+                .as_ref()
+                .and_then(|(_, row)| row.facts.as_ref().ok())
+                .map_or((0, 0), |facts| {
+                    (
+                        facts.open_work_items.len() + facts.non_open_work_items.len(),
+                        facts.external_triggers.len()
+                            + facts.active_wait_conditions.len()
+                            + facts.active_continuations.len(),
+                    )
+                });
+            db_read_timer.rows(work_rows);
+            drop(db_read_timer);
+            io_probe::update_work_items_trace(|trace| {
+                trace.db_read_ns = io_probe::duration_ns(read_started.elapsed());
+                trace.db_work_item_rows_read = work_rows as u64;
+                trace.db_auxiliary_rows_read = aux_rows as u64;
+            });
+            Ok(outcome)
         })
     }
 

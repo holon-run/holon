@@ -419,7 +419,16 @@ impl RuntimeReadModelView<'_> {
         else {
             return Ok(None);
         };
-        Ok(Some((identity, Self::project_work_queue_snapshot(row)?)))
+        let project_started = std::time::Instant::now();
+        let mut project_timer = attribution::HTTP_WORK_ITEMS_ARRAY_PROJECT.start();
+        let projected = Self::project_work_queue_snapshot(row)?;
+        project_timer.rows(projected.items.len());
+        drop(project_timer);
+        crate::diagnostics::io_probe::update_work_items_trace(|trace| {
+            trace.project_assemble_ns =
+                crate::diagnostics::io_probe::duration_ns(project_started.elapsed());
+        });
+        Ok(Some((identity, projected)))
     }
 
     fn project_work_queue_snapshot(

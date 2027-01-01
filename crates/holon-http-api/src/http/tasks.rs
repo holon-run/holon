@@ -725,27 +725,89 @@ pub async fn complete_work_item(
     Ok(Json(record))
 }
 
+fn encode_json_bytes_response<T: serde::Serialize>(
+    payload: &T,
+    stage: &'static crate::diagnostics::attribution::Stage,
+) -> axum::response::Response {
+    let mut timer = stage.start();
+    let started = std::time::Instant::now();
+    match serde_json::to_vec(payload) {
+        Ok(bytes) => {
+            let len = bytes.len();
+            timer.rows(len);
+            drop(timer);
+            let elapsed_ns = crate::diagnostics::io_probe::duration_ns(started.elapsed());
+            crate::diagnostics::io_probe::update_work_items_trace(|trace| {
+                trace.json_encode_ns = trace.json_encode_ns.saturating_add(elapsed_ns);
+                trace.json_bytes = len as u64;
+            });
+            (
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/json"),
+                )],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(error) => {
+            drop(timer);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("text/plain; charset=utf-8"),
+                )],
+                error.to_string(),
+            )
+                .into_response()
+        }
+    }
+}
+
 pub async fn work_items(
     Path(agent_id): Path<String>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(query): Query<ActiveHistoryQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    use crate::diagnostics::{attribution, io_probe};
+
+    let handler_started = std::time::Instant::now();
     authorize_remote_access(&headers, &state).map_err(authentication_error_response)?;
     if query.format.as_deref() == Some("result") {
+        let mut total_timer = attribution::HTTP_WORK_ITEMS_RESULT_TOTAL.start();
         let limit = query.limit.unwrap_or(50);
+        let runtime_started = std::time::Instant::now();
+        let _runtime_timer = attribution::HTTP_WORK_ITEMS_RESULT_RUNTIME.start();
         let runtime = state
             .host
             .get_operator_agent(&agent_id)
             .await
             .map_err(agent_access_error)?;
+        drop(_runtime_timer);
+        io_probe::update_work_items_trace(|trace| {
+            trace.runtime_acquire_ns = io_probe::duration_ns(runtime_started.elapsed());
+        });
         let value = crate::tool::list_work_items_json(&runtime, query.filter.as_deref(), limit)
             .await
             .map_err(error_response)?;
-        return Ok(Json(value).into_response());
+        let returned = value["returned"].as_u64().unwrap_or(0) as usize;
+        total_timer.rows(returned);
+        let response =
+            encode_json_bytes_response(&value, &attribution::HTTP_WORK_ITEMS_RESULT_JSON);
+        drop(total_timer);
+        io_probe::update_work_items_trace(|trace| {
+            trace.returned_items = returned as u64;
+            trace.handler_total_ns = io_probe::duration_ns(handler_started.elapsed());
+        });
+        return Ok(response);
     }
 
     // Keep the legacy array response as the default for existing HTTP callers.
+    let mut total_timer = attribution::HTTP_WORK_ITEMS_ARRAY_TOTAL.start();
+    let preflight_started = std::time::Instant::now();
+    let _preflight_timer = attribution::HTTP_WORK_ITEMS_ARRAY_PREFLIGHT.start();
     let expected_incarnation = conversation::request_incarnation(&headers)?;
     let storage = state
         .host
@@ -765,8 +827,22 @@ pub async fn work_items(
         ) => crate::types::RecordListStatus::Active,
         _ => query.status,
     };
+    drop(_preflight_timer);
+    io_probe::update_work_items_trace(|trace| {
+        trace.host_preflight_ns = io_probe::duration_ns(preflight_started.elapsed());
+    });
+
+    let read_block_submitted = std::time::Instant::now();
+    let _read_block_timer = attribution::HTTP_WORK_ITEMS_ARRAY_READ_BLOCK.start();
+    let trace_handle = io_probe::current_work_items_trace();
     let (identity, work_queue) = storage
         .read_block("http.tasks.work_items", move |storage| {
+            let _trace_guard = io_probe::enter_blocking_work_items_trace(trace_handle);
+            let queue_elapsed = read_block_submitted.elapsed();
+            attribution::HTTP_WORK_ITEMS_ARRAY_BLOCKING_QUEUE.record(queue_elapsed, 0);
+            io_probe::update_work_items_trace(|trace| {
+                trace.blocking_pool_queue_ns = io_probe::duration_ns(queue_elapsed);
+            });
             storage.read_models().work_queue_snapshot_filtered(
                 expected_incarnation,
                 storage_status,
@@ -776,12 +852,28 @@ pub async fn work_items(
         .await
         .map_err(conversation::conversation_error)?
         .ok_or_else(|| agent_access_error(PublicAgentError::NotFound { agent_id }))?;
+    drop(_read_block_timer);
+    let read_block_await_ns = io_probe::duration_ns(read_block_submitted.elapsed());
+
+    let truncate_started = std::time::Instant::now();
     let work_items = work_queue.items.into_iter().take(limit).collect::<Vec<_>>();
-    Ok(conversation::bind_response(
+    let truncate_ns = io_probe::duration_ns(truncate_started.elapsed());
+    let returned = work_items.len();
+    total_timer.rows(returned);
+
+    let response = conversation::bind_response(
         &headers,
         &identity,
-        Json(work_items).into_response(),
-    ))
+        encode_json_bytes_response(&work_items, &attribution::HTTP_WORK_ITEMS_ARRAY_JSON),
+    );
+    drop(total_timer);
+    io_probe::update_work_items_trace(|trace| {
+        trace.read_block_await_ns = read_block_await_ns;
+        trace.project_assemble_ns = trace.project_assemble_ns.saturating_add(truncate_ns);
+        trace.returned_items = returned as u64;
+        trace.handler_total_ns = io_probe::duration_ns(handler_started.elapsed());
+    });
+    Ok(response)
 }
 
 pub async fn work_item(

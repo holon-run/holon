@@ -697,3 +697,276 @@ async fn task_detail_http_incarnation_binding_fences_status_output_and_tool_exec
     assert_eq!(headers["x-holon-agent-incarnation"], "2");
     assert!(host.try_get_loaded_runtime("detail-agent").await.is_none());
 }
+
+#[tokio::test]
+async fn work_items_result_format_preserves_contracts_and_scopes_completion_evidence_reads() {
+    if crate::diagnostics::io_probe::run_isolated_test(
+        module_path!(),
+        "work_items_result_format_preserves_contracts_and_scopes_completion_evidence_reads",
+    ) {
+        return;
+    }
+    use crate::runtime_db::cold_fixture::{ColdFixtureEvidence, ColdFixtureWriter};
+    use crate::types::{
+        AgentStatus, BriefKind, BriefRecord, ControlAction, DeliverySummaryRecord,
+        WorkItemPlanStatus,
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+    )
+    .unwrap();
+    let config = holon_runtime::test_env::load_fixture_config(home.path()).unwrap();
+    let setup_host =
+        RuntimeHost::new_with_provider(config.clone(), Arc::new(StubProvider::new("done")))
+            .unwrap();
+    setup_host
+        .create_named_agent("result-agent", None)
+        .await
+        .unwrap();
+    let setup_rt = setup_host
+        .get_or_create_agent("result-agent")
+        .await
+        .unwrap();
+    setup_rt.control(ControlAction::Stop).await.unwrap();
+    let db = setup_host.runtime_db().clone();
+    drop(setup_rt);
+    setup_host.shutdown().await.unwrap();
+    drop(setup_host);
+
+    let base: chrono::DateTime<chrono::Utc> = "2026-06-15T12:00:00Z".parse().unwrap();
+    let writer = ColdFixtureWriter::new(&db, "result-agent").unwrap();
+    let storage =
+        crate::storage::AppStorage::new_for_agent(home.path(), "result-agent", db.clone()).unwrap();
+
+    // Seed 135 completed items (> 128 ordinary terminal window), exercising all
+    // three completion report sources in the newest items while placing an
+    // unselected historical delivery summary row outside the requested limit.
+    for rank in (0..135usize).rev() {
+        let ts = base - chrono::Duration::seconds(rank as i64 + 10);
+        let id = format!("work-res-{rank:04}");
+        let mut item = WorkItemRecord::new(
+            "result-agent",
+            format!("completed objective {rank:04}"),
+            WorkItemState::Completed,
+        );
+        item.id = id.clone();
+        item.plan_status = WorkItemPlanStatus::Ready;
+        item.created_at = ts;
+        item.updated_at = ts;
+
+        if rank == 0 || (3..30).contains(&rank) {
+            let mut brief = BriefRecord::new(
+                "result-agent",
+                BriefKind::Result,
+                format!("brief report {rank:04}"),
+                None,
+                None,
+            );
+            brief.id = format!("brief-res-{rank:04}");
+            brief.work_item_id = Some(id.clone());
+            brief.turn_index = Some(100 + rank as u64);
+            brief.created_at = ts;
+            item.result_brief_id = Some(brief.id.clone());
+            item.result_summary = Some(format!("fallback summary {rank:04}"));
+            writer.insert_work(&item).unwrap();
+            writer.insert(ColdFixtureEvidence::Brief(&brief)).unwrap();
+        } else if rank == 1 {
+            item.result_summary = Some("work-item-inline-summary".into());
+            writer.insert_work(&item).unwrap();
+            let mut matching = DeliverySummaryRecord::new(
+                "result-agent",
+                &id,
+                "work-item-inline-summary",
+                Some(77),
+                None,
+            );
+            matching.id = "delivery-inline-match".into();
+            matching.created_at = ts;
+            storage.append_delivery_summary(&matching).unwrap();
+        } else if rank == 2 {
+            writer.insert_work(&item).unwrap();
+            for (del_id, text, offset) in [
+                ("delivery-tie-a", "older tie loser", 0),
+                ("delivery-tie-z", "canonical tie winner", 0),
+                ("delivery-newest-empty", "", 5),
+            ] {
+                let mut summary =
+                    DeliverySummaryRecord::new("result-agent", &id, text, Some(88), None);
+                summary.id = del_id.into();
+                summary.created_at = ts + chrono::Duration::seconds(offset);
+                storage.append_delivery_summary(&summary).unwrap();
+            }
+        } else {
+            writer.insert_work(&item).unwrap();
+            let mut summary = DeliverySummaryRecord::new(
+                "result-agent",
+                &id,
+                format!("historical delivery {rank:04}"),
+                Some(1),
+                None,
+            );
+            summary.id = format!("delivery-hist-{rank:04}");
+            summary.created_at = ts;
+            storage.append_delivery_summary(&summary).unwrap();
+        }
+    }
+
+    let mut current = WorkItemRecord::new("result-agent", "current open", WorkItemState::Open);
+    current.id = "work-res-open-current".into();
+    current.plan_status = WorkItemPlanStatus::NeedsInput;
+    current.created_at = base;
+    current.updated_at = base;
+    writer.insert_work(&current).unwrap();
+
+    let mut agent_state = storage.read_agent().unwrap().unwrap();
+    agent_state.status = AgentStatus::Stopped;
+    agent_state.current_run_id = None;
+    agent_state.current_work_item_id = Some(current.id.clone());
+    writer.finish_state(&agent_state).unwrap();
+
+    // Corrupt an unselected historical delivery summary row (rank 120) and an
+    // unused delivery summary row on rank 0 (which resolves via its Brief).
+    let mut extra_for_brief_item =
+        DeliverySummaryRecord::new("result-agent", "work-res-0000", "unused", Some(1), None);
+    extra_for_brief_item.id = "delivery-unused-on-brief-item".into();
+    extra_for_brief_item.created_at = base;
+    storage
+        .append_delivery_summary(&extra_for_brief_item)
+        .unwrap();
+    db.transaction(|tx| {
+        tx.execute(
+            "UPDATE delivery_summaries SET payload_json = '{unselected-malformed'
+             WHERE evidence_id IN ('delivery-hist-0120', 'delivery-unused-on-brief-item')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    drop(storage);
+    drop(writer);
+    drop(db);
+
+    let mut probe = crate::diagnostics::io_probe::IoProbe::start();
+    let host = RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("done"))).unwrap();
+    host.control_public_agent("result-agent", ControlAction::Start)
+        .await
+        .unwrap();
+    let rt = host.get_or_create_agent("result-agent").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while rt.storage().read_agent().unwrap().unwrap().status != AgentStatus::Asleep {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut state = AppState::for_tcp(host.clone());
+    state.require_control_token = false;
+
+    // 1. Auth precedence must reject unauthenticated format=result requests first.
+    let mut authenticated = state.clone();
+    authenticated.require_control_token = true;
+    assert_eq!(
+        request(
+            &authenticated,
+            "/api/agents/result-agent/work-items?format=result&filter=bogus",
+            None,
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 2. Limit clamping (0 -> 1, 500 -> 100), `total_matching` (1 open + 128 window = 129),
+    // and completion report source semantics without scanning unselected malformed rows.
+    let (status, _, clamped_low) = request(
+        &state,
+        "/api/agents/result-agent/work-items?format=result&limit=0",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{clamped_low}");
+    assert_eq!(clamped_low["limit"], 1);
+    assert_eq!(clamped_low["returned"], 1);
+    assert_eq!(clamped_low["total_matching"], 129);
+    assert_eq!(clamped_low["context"]["current_work_item_id"], current.id);
+
+    let (status, _, clamped_high) = request(
+        &state,
+        "/api/agents/result-agent/work-items?format=result&limit=500",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{clamped_high}");
+    assert_eq!(clamped_high["limit"], 100);
+    assert_eq!(clamped_high["returned"], 100);
+    assert_eq!(clamped_high["total_matching"], 129);
+
+    let (status, _, top4) = request(
+        &state,
+        "/api/agents/result-agent/work-items?format=result&limit=4",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{top4}");
+    let items = top4["work_items"].as_array().unwrap();
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0]["id"], "work-res-open-current");
+    assert!(items[0]["completion_report"].is_null());
+    assert_eq!(items[1]["id"], "work-res-0000");
+    assert_eq!(items[1]["completion_report"]["source"], "result_brief");
+    assert_eq!(items[1]["completion_report"]["brief_id"], "brief-res-0000");
+    assert_eq!(items[1]["completion_report"]["text"], "brief report 0000");
+    assert_eq!(items[2]["id"], "work-res-0001");
+    assert_eq!(
+        items[2]["completion_report"]["source"],
+        "work_item_result_summary"
+    );
+    assert_eq!(
+        items[2]["completion_report"]["text"],
+        "work-item-inline-summary"
+    );
+    assert_eq!(items[2]["completion_report"]["source_turn_index"], 77);
+    assert_eq!(
+        items[2]["completion_report"]["delivery_summary_id"],
+        "delivery-inline-match"
+    );
+    assert_eq!(items[3]["id"], "work-res-0002");
+    assert_eq!(items[3]["completion_report"]["source"], "delivery_summary");
+    assert_eq!(
+        items[3]["completion_report"]["text"],
+        "canonical tie winner"
+    );
+    assert_eq!(
+        items[3]["completion_report"]["delivery_summary_id"],
+        "delivery-tie-z"
+    );
+
+    // 3. Batched brief lookup regression: reading 25 brief-backed completed items
+    // must batch `briefs` and skip `delivery_summaries` entirely when briefs resolve.
+    probe.reset();
+    let ((status, _, completed25), trace) =
+        crate::diagnostics::io_probe::with_work_items_request_trace(request(
+            &state,
+            "/api/agents/result-agent/work-items?format=result&filter=completed&limit=25",
+            None,
+        ))
+        .await;
+    let counters = probe.snapshot().counters;
+    assert_eq!(status, StatusCode::OK, "{completed25}");
+    assert_eq!(completed25["returned"], 25);
+    assert_eq!(completed25["total_matching"], 128);
+    assert_eq!(trace.db_brief_rows_read, 23);
+    assert_eq!(trace.db_delivery_summary_rows_read, 4);
+    assert!(
+        counters.sql_read_statements <= 12,
+        "expected batched SQL reads (not N+1 per item), got {}",
+        counters.sql_read_statements
+    );
+
+    drop(rt);
+    host.shutdown().await.unwrap();
+}
