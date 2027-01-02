@@ -207,6 +207,12 @@ const REFERENCE_SUBGROUPS = [
     zh: "CLI 与配置",
     slugs: new Set([
       "cli",
+      "cli-agents",
+      "cli-tasks",
+      "cli-workspace",
+      "cli-connectors",
+      "cli-runtime",
+      "cli-models",
       "cli-contract-inventory",
       "cli-stability-policy",
       "cli-exit-codes",
