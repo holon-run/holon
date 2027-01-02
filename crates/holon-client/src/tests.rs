@@ -1028,3 +1028,60 @@ async fn new_client_refuses_shared_write_when_capability_false_or_status_missing
     );
     server.abort();
 }
+
+#[test]
+fn local_http_error_captures_request_id_and_formats_redacted_deletion_diagnostics() {
+    let body = r#"{"ok":false,"error":"SELECT * FROM secret WHERE p='/var/secret/db' Bearer sk-123","code":"runtime_db_error","domain":"storage","retryable":false,"context":{"actor":"control_request","operation":"deletion_response.resource_counts","deletion_stage":"read_after_submit","phase":"read_after_submit","deletion_accepted":"accepted","persistence_certainty":"unknown","sqlite_code_status":"missing","error_category":"runtime_internal","sql":"SELECT secret"}}"#;
+    let raw_http = format!(
+        "HTTP/1.1 500 Internal Server Error\r\n\
+         Content-Type: application/json\r\n\
+         x-request-id: req_delete_attr_01\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {body}",
+        body.len()
+    );
+
+    let parsed =
+        crate::parse_http_response_strict(raw_http.as_bytes()).expect("parse strict HTTP/1.1");
+    assert_eq!(parsed.request_id.as_deref(), Some("req_delete_attr_01"));
+
+    let err = crate::decode_or_error_with_request_id(
+        parsed.status_code,
+        parsed.body,
+        "/api/control/agents/reborn-cli",
+        parsed.request_id,
+    )
+    .expect_err("500 must return LocalHttpError");
+    let http_err = err.downcast_ref::<LocalHttpError>().unwrap();
+    assert_eq!(http_err.request_id.as_deref(), Some("req_delete_attr_01"));
+
+    let diag = http_err.format_sanitized_deletion_diagnostics(
+        "agent_deletion.delete_request",
+        "unknown",
+        "unknown",
+    );
+    assert!(diag.contains("request_id=req_delete_attr_01"), "{diag}");
+    assert!(
+        diag.contains("operation=deletion_response.resource_counts"),
+        "{diag}"
+    );
+    assert!(diag.contains("deletion_stage=read_after_submit"), "{diag}");
+    assert!(diag.contains("deletion_accepted=accepted"), "{diag}");
+    assert!(diag.contains("persistence_certainty=unknown"), "{diag}");
+    assert!(diag.contains("sqlite_code_status=missing"), "{diag}");
+    assert!(!diag.contains("sqlite_code="), "{diag}");
+    assert!(diag.contains("error_category=runtime_internal"), "{diag}");
+
+    let sanitized_display = http_err
+        .with_sanitized_public_deletion_display()
+        .to_string();
+    for output in [&diag, &sanitized_display] {
+        for forbidden in ["SELECT", "/var/secret", "Bearer", "sk-123"] {
+            assert!(
+                !output.contains(forbidden),
+                "output leaked {forbidden:?}: {output}"
+            );
+        }
+    }
+}

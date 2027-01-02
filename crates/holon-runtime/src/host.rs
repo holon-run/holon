@@ -4,7 +4,10 @@ mod agent_creation;
 mod agent_deletion;
 mod force_delete;
 #[cfg(any(test, feature = "http-test-support"))]
-pub use agent_deletion::ParentDeletionAdmissionHook;
+pub use agent_deletion::{
+    DeletionCoordinatorPhaseHook, ParentDeletionAdmissionHook, PostCommitSyncFaultInjected,
+    PublicDeletionTestHook,
+};
 mod agent_promotion;
 pub use agent_promotion::PromoteAgentResult;
 pub use force_delete::ForceDeleteSubmitOptions;
@@ -583,6 +586,11 @@ pub(crate) struct HostInner {
     startup_cold_publication_error: AtomicBool,
     #[cfg(any(test, feature = "http-test-support"))]
     parent_deletion_admission_hook: Mutex<Option<Arc<agent_deletion::ParentDeletionAdmissionHook>>>,
+    #[cfg(any(test, feature = "http-test-support"))]
+    public_deletion_test_hook: Mutex<Option<Arc<agent_deletion::PublicDeletionTestHook>>>,
+    #[cfg(any(test, feature = "http-test-support"))]
+    deletion_coordinator_phase_hook:
+        Mutex<Option<Arc<agent_deletion::DeletionCoordinatorPhaseHook>>>,
     #[cfg(any(test, feature = "http-test-support"))]
     promote_before_commit_fault: AtomicBool,
     #[cfg(any(test, feature = "http-test-support"))]

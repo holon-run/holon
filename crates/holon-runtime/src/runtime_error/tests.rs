@@ -987,3 +987,207 @@ fn non_locked_sqlite_host_unavailable_and_task_snapshot_errors_have_stable_sanit
     assert!(!descriptor.retryable);
     assert_eq!(descriptor.safe_context["record_id"], "task-foreign");
 }
+
+#[test]
+fn public_deletion_diagnostic_context_separates_acceptance_certainty_taxonomy_and_redacts_secrets()
+{
+    use crate::runtime_db::deletion_admission::DeletionAdmissionExecutionUnsettled;
+    use crate::runtime_db::persistence::mark_persistence_failure;
+    use crate::runtime_error::{
+        attach_public_deletion_diagnostic, DeletionAcceptanceCertainty,
+        PublicAgentDeletionDiagnosticContext,
+    };
+
+    // 1. Indeterminate commit takes precedence over nested SQLITE_BUSY_SNAPSHOT;
+    //    deletion acceptance is unknown while persistence_certainty is indeterminate.
+    let busy_snapshot = || {
+        AnyhowError::new(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT),
+            Some("SELECT * FROM agent_deletion_jobs WHERE path='/secret/runtime.db'".into()),
+        ))
+    };
+    let indeterminate_tx = attach_public_deletion_diagnostic(
+        mark_persistence_failure(
+            busy_snapshot(),
+            PersistenceCertainty::Indeterminate,
+            PersistenceFailurePhase::Commit,
+            None,
+        ),
+        PublicAgentDeletionDiagnosticContext {
+            agent_id: "reborn-cli".into(),
+            identity_incarnation: Some(1),
+            deletion_stage: "job_transaction",
+            operation: "agent_deletion.job_transaction",
+            default_phase: "commit",
+            deletion_accepted: DeletionAcceptanceCertainty::Unknown,
+            deletion_id: None,
+            deletion_job_created: None,
+        },
+    );
+    let desc = describe_runtime_error(&indeterminate_tx);
+    assert_eq!(desc.code, "runtime_db_outcome_unknown");
+    assert!(!desc.retryable);
+    assert_eq!(desc.safe_context["actor"], "control_request");
+    assert_eq!(desc.safe_context["deletion_stage"], "job_transaction");
+    assert_eq!(
+        desc.safe_context["operation"],
+        "agent_deletion.job_transaction"
+    );
+    assert_eq!(desc.safe_context["phase"], "commit");
+    assert_eq!(desc.safe_context["deletion_accepted"], "unknown");
+    assert_eq!(desc.safe_context["persistence_certainty"], "indeterminate");
+    assert_eq!(desc.safe_context["sqlite_code"], "5");
+    assert_eq!(desc.safe_context["sqlite_extended_code"], "517");
+    assert_eq!(desc.safe_context["sqlite_code_status"], "present");
+    assert_eq!(desc.safe_context["error_category"], "sqlite_lock");
+
+    // 2. Confirmed rollback on SQLITE_BUSY_SNAPSHOT stays retryable runtime_db_busy,
+    //    while bare SQLITE_LOCKED without transaction marker stays non-retryable runtime_db_locked.
+    let rolled_back_busy = attach_public_deletion_diagnostic(
+        mark_persistence_failure(
+            busy_snapshot(),
+            PersistenceCertainty::DefinitelyNotCommitted,
+            PersistenceFailurePhase::Begin,
+            None,
+        ),
+        PublicAgentDeletionDiagnosticContext {
+            agent_id: "reborn-cli".into(),
+            identity_incarnation: Some(1),
+            deletion_stage: "job_transaction",
+            operation: "agent_deletion.job_transaction",
+            default_phase: "begin",
+            deletion_accepted: DeletionAcceptanceCertainty::NotAccepted,
+            deletion_id: None,
+            deletion_job_created: None,
+        },
+    );
+    let busy_desc = describe_runtime_error(&rolled_back_busy);
+    assert_eq!(busy_desc.code, "runtime_db_busy");
+    assert!(busy_desc.retryable);
+    assert_eq!(busy_desc.safe_context["deletion_accepted"], "not_accepted");
+    assert_eq!(
+        busy_desc.safe_context["persistence_certainty"],
+        "definitely_not_committed"
+    );
+
+    let bare_locked = attach_public_deletion_diagnostic(
+        AnyhowError::new(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+            Some("database table is locked".into()),
+        )),
+        PublicAgentDeletionDiagnosticContext {
+            agent_id: "reborn-cli".into(),
+            identity_incarnation: Some(1),
+            deletion_stage: "read_after_submit",
+            operation: "deletion_response.resource_counts",
+            default_phase: "read_after_submit",
+            deletion_accepted: DeletionAcceptanceCertainty::Accepted,
+            deletion_id: Some("del_123".into()),
+            deletion_job_created: Some(true),
+        },
+    );
+    let locked_desc = describe_runtime_error(&bare_locked);
+    assert_eq!(locked_desc.code, "runtime_db_locked");
+    assert!(!locked_desc.retryable);
+    assert_eq!(locked_desc.safe_context["deletion_accepted"], "accepted");
+    assert_eq!(locked_desc.safe_context["commit_state"], "committed");
+    assert_eq!(
+        locked_desc.safe_context["persistence_certainty"],
+        "indeterminate"
+    );
+    assert_eq!(
+        locked_desc.safe_context["missing_evidence"],
+        "no_transaction_marker"
+    );
+    assert_eq!(locked_desc.safe_context["sqlite_code"], "6");
+    assert_eq!(locked_desc.safe_context["sqlite_code_status"], "present");
+
+    // 3. Missing SQLite numeric code in rolled-back callback and post-accept read_after_submit,
+    //    plus strict redaction of SQL, paths, credentials, and raw chains.
+    let unsettled_callback = attach_public_deletion_diagnostic(
+        mark_persistence_failure(
+            AnyhowError::new(DeletionAdmissionExecutionUnsettled::new(
+                "no_matching_terminal_evidence",
+                "unknown_execution: SELECT token FROM /secret/dir/runtime.db Authorization: Bearer sk-secret-999"
+                    .into(),
+            )),
+            PersistenceCertainty::DefinitelyNotCommitted,
+            PersistenceFailurePhase::Callback,
+            None,
+        ),
+        PublicAgentDeletionDiagnosticContext {
+            agent_id: "reborn-cli".into(),
+            identity_incarnation: Some(1),
+            deletion_stage: "job_transaction",
+            operation: "agent_deletion.job_transaction",
+            default_phase: "callback",
+            deletion_accepted: DeletionAcceptanceCertainty::NotAccepted,
+            deletion_id: None,
+            deletion_job_created: None,
+        },
+    );
+    let unsettled_desc = describe_runtime_error(&unsettled_callback);
+    assert_eq!(unsettled_desc.code, "runtime_db_error");
+    assert!(!unsettled_desc.retryable);
+    assert_eq!(
+        unsettled_desc.safe_context["deletion_accepted"],
+        "not_accepted"
+    );
+    assert_eq!(
+        unsettled_desc.safe_context["persistence_certainty"],
+        "definitely_not_committed"
+    );
+    assert_eq!(unsettled_desc.safe_context["sqlite_code_status"], "missing");
+    assert!(!unsettled_desc.safe_context.contains_key("sqlite_code"));
+    assert!(!unsettled_desc
+        .safe_context
+        .contains_key("sqlite_extended_code"));
+    assert_eq!(
+        unsettled_desc.safe_context["error_category"],
+        "deletion_execution_unsettled"
+    );
+    assert!(unsettled_desc.source_chain.is_empty());
+
+    let post_accept_non_sqlite = attach_public_deletion_diagnostic(
+        anyhow::anyhow!(
+            "SELECT * FROM deletion_resources WHERE db='/tmp/private/runtime.db' AND auth='Bearer sk-top-secret'"
+        ),
+        PublicAgentDeletionDiagnosticContext {
+            agent_id: "reborn-cli".into(),
+            identity_incarnation: Some(1),
+            deletion_stage: "read_after_submit",
+            operation: "deletion_response.resource_counts",
+            default_phase: "read_after_submit",
+            deletion_accepted: DeletionAcceptanceCertainty::Accepted,
+            deletion_id: Some("del_accepted_1".into()),
+            deletion_job_created: Some(true),
+        },
+    );
+    let post_desc = describe_runtime_error(&post_accept_non_sqlite);
+    assert_eq!(post_desc.safe_context["deletion_accepted"], "accepted");
+    assert_eq!(post_desc.safe_context["deletion_id"], "del_accepted_1");
+    assert_eq!(post_desc.safe_context["deletion_job_created"], "true");
+    assert_eq!(post_desc.safe_context["persistence_certainty"], "unknown");
+    assert_eq!(post_desc.safe_context["commit_state"], "committed");
+    assert_eq!(post_desc.safe_context["sqlite_code_status"], "missing");
+    assert_eq!(post_desc.safe_context["error_category"], "runtime_internal");
+    assert!(post_desc.source_chain.is_empty());
+
+    for descriptor in [&desc, &unsettled_desc, &post_desc] {
+        let serialized = serde_json::to_string(descriptor).unwrap();
+        for forbidden in [
+            "SELECT",
+            "/secret",
+            "/tmp/private",
+            "runtime.db",
+            "Bearer",
+            "sk-secret",
+            "sk-top-secret",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "redaction violated for {forbidden:?}: {serialized}"
+            );
+        }
+    }
+}

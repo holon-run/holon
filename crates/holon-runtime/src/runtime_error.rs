@@ -88,6 +88,77 @@ pub(crate) use round_limit::{
     ProviderRoundLimitExceeded, ProviderRoundLimitQuota, PROVIDER_ROUND_LIMIT_EXCEEDED_CODE,
 };
 
+/// Whether the public non-force deletion fence/job itself was durably accepted,
+/// tracked independently of the failing storage or post-commit step's own
+/// [`PersistenceCertainty`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeletionAcceptanceCertainty {
+    NotAccepted,
+    Accepted,
+    Unknown,
+}
+
+impl DeletionAcceptanceCertainty {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotAccepted => "not_accepted",
+            Self::Accepted => "accepted",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Sanitized, bounded attribution marker attached to public non-force deletion
+/// request errors so `describe_runtime_error` can project request/stage/SQLite
+/// diagnostics into `safe_context` without altering taxonomy precedence or
+/// leaking raw error chains, SQL, paths, or payloads.
+#[derive(Debug, Clone)]
+pub struct PublicAgentDeletionDiagnosticContext {
+    pub agent_id: String,
+    pub identity_incarnation: Option<u64>,
+    pub deletion_stage: &'static str,
+    pub operation: &'static str,
+    pub default_phase: &'static str,
+    pub deletion_accepted: DeletionAcceptanceCertainty,
+    pub deletion_id: Option<String>,
+    pub deletion_job_created: Option<bool>,
+}
+
+impl std::fmt::Display for PublicAgentDeletionDiagnosticContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("public agent deletion diagnostic context")
+    }
+}
+
+impl std::error::Error for PublicAgentDeletionDiagnosticContext {}
+
+pub fn has_public_deletion_diagnostic(error: &AnyhowError) -> bool {
+    find_public_deletion_diagnostic(error).is_some()
+}
+
+pub fn attach_public_deletion_diagnostic(
+    error: AnyhowError,
+    context: PublicAgentDeletionDiagnosticContext,
+) -> AnyhowError {
+    if has_public_deletion_diagnostic(&error) {
+        error
+    } else {
+        error.context(context)
+    }
+}
+
+fn find_public_deletion_diagnostic(
+    error: &AnyhowError,
+) -> Option<&PublicAgentDeletionDiagnosticContext> {
+    error
+        .downcast_ref::<PublicAgentDeletionDiagnosticContext>()
+        .or_else(|| {
+            error
+                .chain()
+                .find_map(|source| source.downcast_ref::<PublicAgentDeletionDiagnosticContext>())
+        })
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeError {
     descriptor: RuntimeErrorDescriptor,
@@ -191,6 +262,12 @@ pub(crate) fn describe_message_error(error: &AnyhowError) -> RuntimeErrorDescrip
 }
 
 pub fn describe_runtime_error(error: &AnyhowError) -> RuntimeErrorDescriptor {
+    let mut descriptor = describe_runtime_error_classified(error);
+    apply_public_deletion_diagnostic_context(error, &mut descriptor);
+    descriptor
+}
+
+fn describe_runtime_error_classified(error: &AnyhowError) -> RuntimeErrorDescriptor {
     if let Some(committed) = error.chain().find_map(|source| {
         source.downcast_ref::<crate::runtime::state_mutation::committed_publication::CommittedPublicationRequiresPreparation>()
     }) {
@@ -1478,7 +1555,11 @@ pub fn collect_runtime_error_source_chain(error: &AnyhowError) -> Vec<String> {
             if let Some(tool_error) = source.downcast_ref::<ToolError>() {
                 return Some(tool_error.message.clone());
             }
-            if source.downcast_ref::<ProviderTransportError>().is_some() {
+            if source.downcast_ref::<ProviderTransportError>().is_some()
+                || source
+                    .downcast_ref::<PublicAgentDeletionDiagnosticContext>()
+                    .is_some()
+            {
                 return None;
             }
             if let Some(runtime_error) = source.downcast_ref::<RuntimeError>() {
@@ -1685,9 +1766,339 @@ fn is_safe_context_key(key: &str) -> bool {
             | "last_failed_at"
             | "sqlite_code"
             | "sqlite_extended_code"
+            | "sqlite_code_status"
             | "attempt_id"
             | "detail"
+            | "actor"
+            | "phase"
+            | "certainty"
+            | "persistence_certainty"
+            | "deletion_stage"
+            | "deletion_accepted"
+            | "deletion_id"
+            | "deletion_job_created"
+            | "error_category"
+            | "missing_evidence"
+            | "table"
+            | "attempt"
     )
+}
+
+fn sanitize_deletion_diagnostic_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn error_has_execution_unsettled_marker(error: &AnyhowError) -> Option<&'static str> {
+    use crate::runtime_db::deletion_admission::DeletionAdmissionExecutionUnsettled;
+    error
+        .downcast_ref::<DeletionAdmissionExecutionUnsettled>()
+        .map(DeletionAdmissionExecutionUnsettled::reason)
+        .or_else(|| {
+            error.chain().find_map(|source| {
+                source
+                    .downcast_ref::<DeletionAdmissionExecutionUnsettled>()
+                    .map(DeletionAdmissionExecutionUnsettled::reason)
+            })
+        })
+}
+
+fn resolve_deletion_sqlite_codes(error: &AnyhowError) -> Option<(i32, i32)> {
+    if let Some(extended) = crate::runtime_db::persistence::sqlite_extended_code(error) {
+        return Some((extended & 0xff, extended));
+    }
+    if let Some(extended) = holon_storage::persistence::persistence_failure(error)
+        .and_then(|failure| failure.sqlite_extended_code())
+    {
+        return Some((extended & 0xff, extended));
+    }
+    if let Some(retryable) = holon_storage::persistence::retryable_db_error(error) {
+        return match (retryable.sqlite_code(), retryable.sqlite_extended_code()) {
+            (Some(code), Some(extended)) => Some((code, extended)),
+            (None, Some(extended)) => Some((extended & 0xff, extended)),
+            (Some(code), None) => Some((code, code)),
+            (None, None) => None,
+        };
+    }
+    None
+}
+
+fn classify_public_deletion_error_category(
+    error: &AnyhowError,
+    sqlite_codes: Option<(i32, i32)>,
+) -> &'static str {
+    if error_has_execution_unsettled_marker(error).is_some() {
+        return "deletion_execution_unsettled";
+    }
+    let has_locked_sqlite = error.chain().any(|source| {
+        source
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(crate::runtime_db::connection::is_sqlite_locked)
+    }) || sqlite_codes.is_some_and(|(primary, _)| {
+        matches!(
+            primary,
+            rusqlite::ffi::SQLITE_BUSY | rusqlite::ffi::SQLITE_LOCKED
+        )
+    });
+    if has_locked_sqlite {
+        return "sqlite_lock";
+    }
+    if sqlite_codes.is_some() {
+        return "sqlite_failure";
+    }
+    if error
+        .chain()
+        .any(|source| source.downcast_ref::<rusqlite::Error>().is_some())
+    {
+        return "sqlite_driver_no_code";
+    }
+    if holon_storage::persistence::retryable_db_error(error).is_some() {
+        return "reader_pool_timeout";
+    }
+    if error
+        .chain()
+        .any(|source| source.downcast_ref::<RuntimeDbProtectionError>().is_some())
+    {
+        return "storage_quarantined";
+    }
+    if error.chain().any(|source| {
+        source
+            .downcast_ref::<crate::runtime::mutation_owner::MutationOwnerError>()
+            .is_some()
+    }) {
+        return "mutation_owner";
+    }
+    if error.chain().any(|source| {
+        source
+            .downcast_ref::<RuntimeStateTransitionConflict>()
+            .is_some()
+    }) {
+        return "state_transition_conflict";
+    }
+    if error
+        .chain()
+        .any(|source| source.downcast_ref::<std::io::Error>().is_some())
+    {
+        return "io_error";
+    }
+    if holon_storage::persistence::persistence_failure(error).is_some_and(|failure| {
+        failure.phase() == crate::runtime_db::persistence::PersistenceFailurePhase::Callback
+    }) {
+        return "transaction_callback_non_sqlite";
+    }
+    "runtime_internal"
+}
+
+fn static_public_deletion_operator_message(descriptor: &RuntimeErrorDescriptor) -> &'static str {
+    match descriptor.code.as_str() {
+        "runtime_db_outcome_unknown" => "runtime database operation outcome is unknown",
+        "runtime_db_busy" => "runtime database is temporarily busy",
+        "runtime_db_locked" => "runtime database is locked",
+        "runtime_db_full" => "runtime database is full",
+        "runtime_db_constraint" => "runtime database constraint failed",
+        "runtime_db_readonly" => "runtime database is read-only",
+        "runtime_db_corrupt" => "runtime database integrity error",
+        "runtime_db_io_error" => "runtime database I/O error",
+        "runtime_db_aborted" => "runtime database operation aborted",
+        "runtime_db_quarantined" => "runtime database is quarantined",
+        "runtime_db_error" => "runtime database operation failed",
+        "agent_mutation_busy" => "target agent mutation owner is temporarily busy",
+        "agent_mutation_owner_replaced" => "target agent mutation owner was replaced",
+        "agent_reconciliation_pending" => {
+            "target agent is awaiting reconciliation of a prior mutation"
+        }
+        "runtime_commit_outcome_unknown" => "prior runtime mutation commit outcome is unknown",
+        "runtime_post_commit_publication_failed" => {
+            "runtime mutation committed but derived publication failed"
+        }
+        "runtime_invariant_violation" => "runtime invariant check failed",
+        "runtime_host_unavailable" => "runtime host is no longer available",
+        "runtime_task_cancelled" | "runtime_task_panicked" => {
+            "runtime background task did not complete"
+        }
+        "io_error" => "I/O operation failed",
+        _ => "public agent deletion failed",
+    }
+}
+
+fn apply_public_deletion_diagnostic_context(
+    error: &AnyhowError,
+    descriptor: &mut RuntimeErrorDescriptor,
+) {
+    let Some(diag) = find_public_deletion_diagnostic(error) else {
+        return;
+    };
+
+    // Never expose raw error chains or dynamic message/hint text on public
+    // deletion diagnostics; keep exact taxonomy domain, code, and retryable.
+    descriptor.source_chain.clear();
+    descriptor.operator_message = static_public_deletion_operator_message(descriptor).into();
+    if descriptor.domain == RuntimeErrorDomain::Unknown
+        || descriptor.code == "runtime_db_quarantined"
+        || error
+            .chain()
+            .any(|source| source.is::<RuntimeStateTransitionConflict>())
+    {
+        descriptor.recovery_hint = None;
+    }
+
+    let op_persistence_certainty = match holon_storage::persistence::persistence_certainty(error) {
+        Some(PersistenceCertainty::DefinitelyNotCommitted) => "definitely_not_committed",
+        Some(PersistenceCertainty::Indeterminate) => "indeterminate",
+        None => match descriptor
+            .safe_context
+            .get("persistence_certainty")
+            .map(String::as_str)
+        {
+            Some("definitely_not_committed") => "definitely_not_committed",
+            Some("indeterminate") => "indeterminate",
+            _ => match descriptor
+                .safe_context
+                .get("commit_state")
+                .map(String::as_str)
+            {
+                Some("definitely_not_committed") => "definitely_not_committed",
+                _ => "unknown",
+            },
+        },
+    };
+
+    let request_commit_state = match diag.deletion_accepted {
+        DeletionAcceptanceCertainty::Accepted => "committed",
+        DeletionAcceptanceCertainty::NotAccepted
+            if op_persistence_certainty == "definitely_not_committed" =>
+        {
+            "definitely_not_committed"
+        }
+        DeletionAcceptanceCertainty::NotAccepted | DeletionAcceptanceCertainty::Unknown => {
+            "unknown"
+        }
+    };
+
+    let sqlite_codes = resolve_deletion_sqlite_codes(error);
+    let error_category = classify_public_deletion_error_category(error, sqlite_codes);
+
+    let replace_generic_operation =
+        match descriptor.safe_context.get("operation").map(String::as_str) {
+            None => true,
+            Some(
+                "unknown"
+                | "runtime_db.transaction"
+                | "reader pool checkout"
+                | "reader pool admission"
+                | "reader pool blocking admission"
+                | "reading runtime db",
+            ) => true,
+            Some(_) => false,
+        };
+    if replace_generic_operation {
+        descriptor
+            .safe_context
+            .insert("operation".into(), diag.operation.into());
+    }
+
+    let replace_generic_phase = match descriptor.safe_context.get("phase").map(String::as_str) {
+        None | Some("unknown") => true,
+        Some(_) => false,
+    };
+    if replace_generic_phase {
+        descriptor
+            .safe_context
+            .insert("phase".into(), diag.default_phase.into());
+    }
+
+    descriptor
+        .safe_context
+        .insert("actor".into(), "control_request".into());
+    if let Some(agent_id) = sanitize_deletion_diagnostic_token(&diag.agent_id) {
+        descriptor.safe_context.insert("agent_id".into(), agent_id);
+    }
+    if let Some(incarnation) = diag.identity_incarnation {
+        descriptor
+            .safe_context
+            .entry("identity_incarnation".into())
+            .or_insert_with(|| incarnation.to_string());
+    }
+    descriptor
+        .safe_context
+        .insert("deletion_stage".into(), diag.deletion_stage.into());
+    descriptor
+        .safe_context
+        .entry("stage".into())
+        .or_insert_with(|| diag.deletion_stage.into());
+    descriptor.safe_context.insert(
+        "deletion_accepted".into(),
+        diag.deletion_accepted.as_str().into(),
+    );
+    if let Some(deletion_id) = diag
+        .deletion_id
+        .as_deref()
+        .and_then(sanitize_deletion_diagnostic_token)
+    {
+        descriptor
+            .safe_context
+            .insert("deletion_id".into(), deletion_id);
+    }
+    if let Some(created) = diag.deletion_job_created {
+        descriptor
+            .safe_context
+            .insert("deletion_job_created".into(), created.to_string());
+    }
+    descriptor.safe_context.insert(
+        "persistence_certainty".into(),
+        op_persistence_certainty.into(),
+    );
+    descriptor
+        .safe_context
+        .insert("commit_state".into(), request_commit_state.into());
+
+    match sqlite_codes {
+        Some((primary, extended)) => {
+            descriptor
+                .safe_context
+                .insert("sqlite_code".into(), primary.to_string());
+            descriptor
+                .safe_context
+                .insert("sqlite_extended_code".into(), extended.to_string());
+            descriptor
+                .safe_context
+                .insert("sqlite_code_status".into(), "present".into());
+        }
+        None => {
+            descriptor.safe_context.remove("sqlite_code");
+            descriptor.safe_context.remove("sqlite_extended_code");
+            descriptor
+                .safe_context
+                .insert("sqlite_code_status".into(), "missing".into());
+        }
+    }
+    descriptor
+        .safe_context
+        .insert("error_category".into(), error_category.into());
+
+    // Strict allowlist & token-bound check on every outgoing context pair.
+    descriptor.safe_context.retain(|key, value| {
+        if !is_safe_context_key(key) {
+            return false;
+        }
+        match sanitize_deletion_diagnostic_token(value) {
+            Some(clean) => {
+                *value = clean;
+                true
+            }
+            None => false,
+        }
+    });
 }
 
 /// Wait-owner uniqueness violations (migration 44 partial unique indexes) are

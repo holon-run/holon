@@ -1328,3 +1328,657 @@ async fn http_deleted_cleanup_repair_previews_and_purges_lifecycle_audits() {
 
     host.shutdown().await.unwrap();
 }
+
+async fn send_json_with_request_id(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Option<String>, Value) {
+    let builder = Request::builder().method(method).uri(uri);
+    let req = match body {
+        Some(body) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let request_id = resp
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let json = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+    (status, request_id, json)
+}
+
+#[tokio::test]
+async fn public_delete_http_attribution_distinguishes_pre_tx_rollback_post_accept_poll_and_concurrent_errors(
+) {
+    use crate::host::{DeletionCoordinatorPhaseHook, PublicDeletionTestHook};
+    use std::sync::Arc;
+
+    let (_home, host) = test_host();
+    let app = crate::http::router(crate::http::AppState::for_unix(host.clone()));
+    let target = "reborn-http-attr";
+    let other_coord = "unrelated-coord-agent";
+    host.create_named_agent(target, None).await.unwrap();
+    host.create_named_agent(other_coord, None).await.unwrap();
+
+    // 1. Pre-admission failure (identity_admission): not_accepted, no job created.
+    host.set_public_deletion_test_hook(Some(Arc::new(
+        PublicDeletionTestHook::for_agent(target).with_before_operator_surface_fault(|| {
+            anyhow::anyhow!(
+                "SELECT * FROM agent_canonical_relations WHERE db='/secret/pre.db' Bearer sk-pre"
+            )
+        }),
+    )));
+    let (status, req_pre, pre_body) = send_json_with_request_id(
+        &app,
+        "DELETE",
+        &format!("/api/control/agents/{target}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{pre_body}");
+    assert!(req_pre.as_deref().is_some_and(|id| id.starts_with("req_")));
+    assert_eq!(
+        pre_body["context"]["deletion_stage"],
+        json!("identity_admission")
+    );
+    assert_eq!(
+        pre_body["context"]["operation"],
+        json!("agent_deletion.check_operator_surface")
+    );
+    assert_eq!(
+        pre_body["context"]["deletion_accepted"],
+        json!("not_accepted")
+    );
+    assert_eq!(pre_body["context"]["sqlite_code_status"], json!("missing"));
+    assert!(host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(target)
+        .unwrap()
+        .is_none());
+
+    // 2. In-transaction rolled-back callback failure (non-SQLite & SQLite generic code):
+    //    confirmed rollback creates NO job and keeps identity Active at incarnation 1.
+    host.set_public_deletion_test_hook(Some(Arc::new(
+        PublicDeletionTestHook::for_agent(target).with_in_job_transaction_callback_fault(|| {
+            anyhow::anyhow!("callback rejected /secret/tx.db Authorization: Bearer sk-tx")
+        }),
+    )));
+    let (status, req_tx, tx_body) = send_json_with_request_id(
+        &app,
+        "DELETE",
+        &format!("/api/control/agents/{target}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{tx_body}");
+    assert_ne!(req_tx, req_pre);
+    assert_eq!(tx_body["code"], json!("runtime_db_error"));
+    assert_eq!(
+        tx_body["context"]["deletion_stage"],
+        json!("job_transaction")
+    );
+    assert_eq!(
+        tx_body["context"]["operation"],
+        json!("agent_deletion.job_transaction")
+    );
+    assert_eq!(tx_body["context"]["phase"], json!("callback"));
+    assert_eq!(
+        tx_body["context"]["deletion_accepted"],
+        json!("not_accepted")
+    );
+    assert_eq!(
+        tx_body["context"]["persistence_certainty"],
+        json!("definitely_not_committed")
+    );
+    assert_eq!(tx_body["context"]["sqlite_code_status"], json!("missing"));
+    assert_eq!(
+        tx_body["context"]["error_category"],
+        json!("transaction_callback_non_sqlite")
+    );
+    let serialized_tx = tx_body.to_string();
+    for forbidden in ["SELECT", "/secret", "Bearer", "sk-tx", "sk-pre"] {
+        assert!(!serialized_tx.contains(forbidden), "{serialized_tx}");
+    }
+    assert!(host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(target)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        host.agent_identity_record(target).unwrap().unwrap().status,
+        AgentRegistryStatus::Active
+    );
+
+    // 3. Unrelated background coordinator failure + post-acceptance response failure on submit:
+    //    pause target's coordinator at Workspace while failing `other_coord` in coordinator,
+    //    and fail `target`'s response read_after_submit once with a non-SQLite generic error.
+    let _ = host
+        .begin_public_agent_deletion(other_coord, false, "test")
+        .await
+        .unwrap();
+    host.set_deletion_coordinator_phase_hook(Some(
+        DeletionCoordinatorPhaseHook::fail_once_at_phase(
+            other_coord,
+            AgentDeletionPhase::Quiesce,
+            || anyhow::anyhow!("unrelated background coordinator failure"),
+        ),
+    ));
+    assert!(fixture::execute_deletion_job_for_agent(&host, other_coord)
+        .await
+        .is_err());
+
+    let pause_target =
+        DeletionCoordinatorPhaseHook::pause_at_phase(target, AgentDeletionPhase::Workspace);
+    host.set_deletion_coordinator_phase_hook(Some(pause_target.clone()));
+    host.spawn_daemon_deletion_coordinator();
+
+    host.set_public_deletion_test_hook(Some(Arc::new(
+        PublicDeletionTestHook::for_agent(target).with_before_response_resource_counts_fault(
+            || anyhow::anyhow!("non-sqlite read_after_submit failure /secret/read.db"),
+        ),
+    )));
+    let (status, req_submit, submit_err_body) = send_json_with_request_id(
+        &app,
+        "DELETE",
+        &format!("/api/control/agents/{target}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{submit_err_body}"
+    );
+    assert_eq!(
+        submit_err_body["context"]["actor"],
+        json!("control_request")
+    );
+    assert_eq!(submit_err_body["context"]["agent_id"], json!(target));
+    assert_eq!(
+        submit_err_body["context"]["deletion_stage"],
+        json!("read_after_submit")
+    );
+    assert_eq!(
+        submit_err_body["context"]["operation"],
+        json!("deletion_response.resource_counts")
+    );
+    assert_eq!(
+        submit_err_body["context"]["phase"],
+        json!("read_after_submit")
+    );
+    assert_eq!(
+        submit_err_body["context"]["deletion_accepted"],
+        json!("accepted")
+    );
+    assert_eq!(
+        submit_err_body["context"]["deletion_job_created"],
+        json!("true")
+    );
+    assert_eq!(
+        submit_err_body["context"]["persistence_certainty"],
+        json!("unknown")
+    );
+    assert_eq!(
+        submit_err_body["context"]["sqlite_code_status"],
+        json!("missing")
+    );
+    let admitted_deletion_id = submit_err_body["context"]["deletion_id"]
+        .as_str()
+        .expect("accepted deletion must report deletion_id")
+        .to_owned();
+
+    // Wait until background coordinator reaches Workspace on that exact admitted job.
+    tokio::time::timeout(Duration::from_secs(5), pause_target.wait_reached())
+        .await
+        .expect("coordinator must reach Workspace gate");
+
+    // 4. Poll[1] failure with a non-lock generic SQLite error (SQLITE_ERROR = 1):
+    //    preserves numeric codes, reports deletion_accepted=accepted & deletion_job_created=false,
+    //    and does NOT duplicate the deletion job.
+    host.set_public_deletion_test_hook(Some(Arc::new(
+        PublicDeletionTestHook::for_agent(target).with_before_response_resource_counts_fault(
+            || {
+                anyhow::Error::new(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error {
+                        code: rusqlite::ErrorCode::Unknown,
+                        extended_code: rusqlite::ffi::SQLITE_ERROR,
+                    },
+                    Some("SELECT * FROM deletion_resources -- /secret/poll.db".into()),
+                ))
+            },
+        ),
+    )));
+    let (poll_err_status, req_poll1, poll_err_body) = send_json_with_request_id(
+        &app,
+        "DELETE",
+        &format!("/api/control/agents/{target}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        poll_err_status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{poll_err_body}"
+    );
+    assert_ne!(req_poll1, req_submit);
+    assert_eq!(poll_err_body["code"], json!("runtime_db_error"));
+    assert_eq!(
+        poll_err_body["context"]["deletion_accepted"],
+        json!("accepted")
+    );
+    assert_eq!(
+        poll_err_body["context"]["deletion_id"],
+        json!(admitted_deletion_id)
+    );
+    assert_eq!(
+        poll_err_body["context"]["deletion_job_created"],
+        json!("false")
+    );
+    assert_eq!(poll_err_body["context"]["sqlite_code"], json!("1"));
+    assert_eq!(poll_err_body["context"]["sqlite_extended_code"], json!("1"));
+    assert_eq!(
+        poll_err_body["context"]["sqlite_code_status"],
+        json!("present")
+    );
+    assert_eq!(
+        poll_err_body["context"]["error_category"],
+        json!("sqlite_failure")
+    );
+    assert!(!poll_err_body.to_string().contains("/secret/poll.db"));
+
+    // Before releasing coordinator, verify a healthy poll observes the EXACT same in-flight
+    // deletion_id with `created=false` (neither the post-acceptance submit error nor the poll[1]
+    // error duplicated the deletion job).
+    host.set_public_deletion_test_hook(None);
+    let (inflight_poll_status, _, inflight_poll_body) = send_json_with_request_id(
+        &app,
+        "DELETE",
+        &format!("/api/control/agents/{target}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(inflight_poll_status, StatusCode::OK, "{inflight_poll_body}");
+    assert_eq!(inflight_poll_body["created"], json!(false));
+    assert_eq!(
+        inflight_poll_body["job"]["deletion_id"],
+        json!(admitted_deletion_id)
+    );
+
+    // Release coordinator and verify `admitted_deletion_id` completes, polling converges to
+    // `job.status=completed` + `identity.status=deleted`, and same-name recreation advances
+    // incarnation from 1 to 2.
+    host.set_deletion_coordinator_phase_hook(None);
+    pause_target.release();
+
+    let (completed_identity, completed_job) =
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (identity, job) = host.operator_agent_deletion_status(target).unwrap();
+                if let Some(job) = job {
+                    assert_eq!(job.deletion_id, admitted_deletion_id);
+                    if job.status == AgentDeletionStatus::Completed {
+                        break (identity, job);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("original admitted deletion_id must reach completed");
+    assert_eq!(completed_identity.status, AgentRegistryStatus::Deleted);
+    assert_eq!(completed_job.deletion_id, admitted_deletion_id);
+
+    let completed_poll = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (poll_status, _, body) = send_json_with_request_id(
+                &app,
+                "DELETE",
+                &format!("/api/control/agents/{target}"),
+                Some(json!({})),
+            )
+            .await;
+            assert_eq!(poll_status, StatusCode::OK, "{body}");
+            if body["job"]["status"] == json!("completed") {
+                break body;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("subsequent delete poll must converge to completed + deleted");
+    assert_eq!(completed_poll["identity"]["status"], json!("deleted"));
+
+    let recreated = host
+        .create_public_named_agent(target, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(recreated.identity.status, AgentRegistryStatus::Active);
+    assert_eq!(recreated.identity.incarnation, 2);
+
+    // 5. Post-commit sync (`post_commit_sync`) and runtime drain (`post_commit_runtime_drain`)
+    //    stages also report `deletion_accepted=accepted` without duplicating jobs.
+    let sync_target = "reborn-post-commit-sync";
+    host.create_named_agent(sync_target, None).await.unwrap();
+    host.set_public_deletion_test_hook(Some(Arc::new(
+        PublicDeletionTestHook::for_agent(sync_target).with_after_job_commit_sync_fault(|| {
+            anyhow::Error::new(crate::host::PostCommitSyncFaultInjected)
+        }),
+    )));
+    let (sync_status, _, sync_body) = send_json_with_request_id(
+        &app,
+        "DELETE",
+        &format!("/api/control/agents/{sync_target}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        sync_status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{sync_body}"
+    );
+    assert_eq!(
+        sync_body["context"]["deletion_stage"],
+        json!("post_commit_sync")
+    );
+    assert_eq!(
+        sync_body["context"]["operation"],
+        json!("agent_deletion.reconcile_metadata")
+    );
+    assert_eq!(sync_body["context"]["deletion_accepted"], json!("accepted"));
+    let sync_del_id = sync_body["context"]["deletion_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    host.set_public_deletion_test_hook(Some(Arc::new(
+        PublicDeletionTestHook::for_agent(sync_target)
+            .with_before_runtime_drain_fault(|| anyhow::anyhow!("drain failed /secret/drain.db")),
+    )));
+    let (drain_status, _, drain_body) = send_json_with_request_id(
+        &app,
+        "DELETE",
+        &format!("/api/control/agents/{sync_target}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        drain_status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{drain_body}"
+    );
+    assert_eq!(
+        drain_body["context"]["deletion_stage"],
+        json!("post_commit_runtime_drain")
+    );
+    assert_eq!(
+        drain_body["context"]["operation"],
+        json!("agent_deletion.drain_retired_runtime")
+    );
+    assert_eq!(
+        drain_body["context"]["deletion_accepted"],
+        json!("accepted")
+    );
+    assert_eq!(drain_body["context"]["deletion_id"], json!(sync_del_id));
+    assert_eq!(
+        drain_body["context"]["deletion_job_created"],
+        json!("false")
+    );
+    assert!(!drain_body.to_string().contains("/secret/drain.db"));
+    host.set_public_deletion_test_hook(None);
+
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn public_delete_active_turn_interleaving_explains_http_500_runtime_db_error_signature() {
+    use crate::provider::{AgentProvider, ModelBlock, ProviderTurnRequest, ProviderTurnResponse};
+    use async_trait::async_trait;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    struct HoldTurnProvider {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl AgentProvider for HoldTurnProvider {
+        async fn complete_turn(
+            &self,
+            _request: ProviderTurnRequest,
+        ) -> anyhow::Result<ProviderTurnResponse> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(ProviderTurnResponse {
+                blocks: vec![ModelBlock::Text {
+                    text: "settled".into(),
+                }],
+                stop_reason: None,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_usage: None,
+                normalized_token_usage: None,
+                provider_message_id: None,
+                provider_request_id: None,
+                request_diagnostics: None,
+            })
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"model":{"default":"openai/gpt-5.4"}}"#,
+    )
+    .unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut fixture_cfg =
+        holon_runtime::test_env::load_fixture_config(home.path()).expect("fixture config");
+    fixture_cfg.user_home_dir = Some(home.path().to_path_buf());
+    {
+        let openai = fixture_cfg
+            .providers
+            .get_mut(&crate::config::ProviderId::openai())
+            .expect("openai provider registered");
+        openai.auth.source = crate::config::CredentialSource::None;
+        openai.auth.kind = crate::config::CredentialKind::None;
+    }
+    assert!(fixture_cfg.default_provider_ready());
+    let host = crate::host::RuntimeHost::new_with_provider(
+        fixture_cfg,
+        Arc::new(HoldTurnProvider {
+            entered: entered.clone(),
+            release: release.clone(),
+        }),
+    )
+    .unwrap();
+    host.ensure_default_agent_identity().unwrap();
+    let app = crate::http::router(crate::http::AppState::for_unix(host.clone()));
+    let target = "reborn-active-turn";
+
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    entered_wait.as_mut().enable();
+
+    let (create_status, _, create_body) = send_json_with_request_id(
+        &app,
+        "POST",
+        &format!("/api/control/agents/{target}/create"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(create_status, StatusCode::ACCEPTED, "{create_body}");
+    tokio::time::timeout(Duration::from_secs(5), &mut entered_wait)
+        .await
+        .expect("background bootstrap intro turn must enter provider");
+
+    // Deleting while the background intro turn is active reproduces the exact HTTP 500
+    // `runtime_db_error` signature and exposes full non-distorting attribution showing it is an
+    // unsettled execution callback rollback (no SQLite numeric code, deletion not accepted, no job).
+    let (status, request_id, body) = send_json_with_request_id(
+        &app,
+        "DELETE",
+        &format!("/api/control/agents/{target}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(request_id.is_some());
+    assert_eq!(body["code"], json!("runtime_db_error"));
+    assert_eq!(body["domain"], json!("storage"));
+    assert_eq!(body["retryable"], json!(false));
+    assert_eq!(body["context"]["actor"], json!("control_request"));
+    assert_eq!(body["context"]["deletion_stage"], json!("job_transaction"));
+    assert_eq!(
+        body["context"]["operation"],
+        json!("agent_deletion.job_transaction")
+    );
+    assert_eq!(body["context"]["phase"], json!("callback"));
+    assert_eq!(body["context"]["deletion_accepted"], json!("not_accepted"));
+    assert_eq!(
+        body["context"]["persistence_certainty"],
+        json!("definitely_not_committed")
+    );
+    assert_eq!(body["context"]["sqlite_code_status"], json!("missing"));
+    assert_eq!(
+        body["context"]["error_category"],
+        json!("deletion_execution_unsettled")
+    );
+    assert!(host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(target)
+        .unwrap()
+        .is_none());
+
+    release.notify_waiters();
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn public_delete_controlled_coordinator_and_idempotent_poll_interleaving_converges_and_recreates(
+) {
+    use crate::host::DeletionCoordinatorPhaseHook;
+
+    let (_home, host) = test_host();
+    let app = crate::http::router(crate::http::AppState::for_unix(host.clone()));
+    let target = "reborn-interleaved";
+    host.create_named_agent(target, None).await.unwrap();
+    assert_eq!(
+        host.agent_identity_record(target)
+            .unwrap()
+            .unwrap()
+            .incarnation,
+        1
+    );
+
+    let fence_gate =
+        DeletionCoordinatorPhaseHook::pause_at_phase(target, AgentDeletionPhase::Fence);
+    host.set_deletion_coordinator_phase_hook(Some(fence_gate.clone()));
+    host.spawn_daemon_deletion_coordinator();
+
+    // 1. Submit non-force public deletion.
+    let (submit_status, _, submit_body) = send_json_with_request_id(
+        &app,
+        "DELETE",
+        &format!("/api/control/agents/{target}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(submit_status, StatusCode::OK, "{submit_body}");
+    assert_eq!(submit_body["created"], json!(true));
+    assert_eq!(submit_body["job"]["status"], json!("pending"));
+    let deletion_id = submit_body["job"]["deletion_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Interleave idempotent HTTP DELETE polls at Fence, Workspace, Index, and Finalize.
+    tokio::time::timeout(Duration::from_secs(5), fence_gate.wait_reached())
+        .await
+        .expect("reach Fence");
+    let (p1_status, _, p1_body) = send_json_with_request_id(
+        &app,
+        "DELETE",
+        &format!("/api/control/agents/{target}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(p1_status, StatusCode::OK, "{p1_body}");
+    assert_eq!(p1_body["created"], json!(false));
+    assert_eq!(p1_body["job"]["deletion_id"], json!(deletion_id));
+
+    let mut active_gate = fence_gate;
+    for next_phase in [
+        AgentDeletionPhase::Workspace,
+        AgentDeletionPhase::Index,
+        AgentDeletionPhase::Finalize,
+    ] {
+        let next_gate = DeletionCoordinatorPhaseHook::pause_at_phase(target, next_phase);
+        host.set_deletion_coordinator_phase_hook(Some(next_gate.clone()));
+        active_gate.release();
+        // Wait for the newly armed phase barrier and fire an idempotent poll in the same DB.
+        tokio::time::timeout(Duration::from_secs(5), next_gate.wait_reached())
+            .await
+            .unwrap_or_else(|_| panic!("reach {next_phase:?}"));
+        let (poll_status, _, poll_body) = send_json_with_request_id(
+            &app,
+            "DELETE",
+            &format!("/api/control/agents/{target}"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(poll_status, StatusCode::OK, "{poll_body}");
+        assert_eq!(poll_body["created"], json!(false));
+        assert_eq!(poll_body["job"]["deletion_id"], json!(deletion_id));
+        active_gate = next_gate;
+    }
+    host.set_deletion_coordinator_phase_hook(None);
+    active_gate.release();
+
+    // 3. Wait for Finalize completion via idempotent polling, then verify same-ID recreation
+    //    advances incarnation from 1 to 2.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let Some(job) = host
+                .runtime_db()
+                .agent_deletions()
+                .latest_for_agent(target)
+                .unwrap()
+            else {
+                unreachable!("deletion job must persist");
+            };
+            if job.status == AgentDeletionStatus::Completed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("coordinator must complete Finalize");
+
+    let (identity, final_job) = host.operator_agent_deletion_status(target).unwrap();
+    assert_eq!(identity.status, AgentRegistryStatus::Deleted);
+    assert_eq!(final_job.unwrap().status, AgentDeletionStatus::Completed);
+
+    let recreated = host
+        .create_public_named_agent(target, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(recreated.identity.status, AgentRegistryStatus::Active);
+    assert_eq!(recreated.identity.incarnation, 2);
+
+    host.shutdown().await.unwrap();
+}

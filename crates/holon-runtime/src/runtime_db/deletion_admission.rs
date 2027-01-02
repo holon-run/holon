@@ -3,8 +3,32 @@ use super::evidence::{append_audit_event_tx, upsert_agent_state_tx};
 use crate::types::{
     AgentIdentityRecord, AgentState, AgentStatus, AuditEvent, TurnRecord, TurnTerminalSummary,
 };
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use rusqlite::{OptionalExtension, Transaction};
+
+#[derive(Debug, Clone)]
+pub(crate) struct DeletionAdmissionExecutionUnsettled {
+    reason: &'static str,
+    message: String,
+}
+
+impl DeletionAdmissionExecutionUnsettled {
+    pub(crate) fn new(reason: &'static str, message: String) -> Self {
+        Self { reason, message }
+    }
+
+    pub(crate) const fn reason(&self) -> &'static str {
+        self.reason
+    }
+}
+
+impl std::fmt::Display for DeletionAdmissionExecutionUnsettled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DeletionAdmissionExecutionUnsettled {}
 
 pub(crate) fn terminal_candidate(state: &AgentState) -> Option<&str> {
     let terminal = state.last_turn_terminal.as_ref()?;
@@ -73,21 +97,31 @@ pub(super) fn reconcile_tx(tx: &Transaction<'_>, identity: &AgentIdentityRecord)
         return Ok(());
     };
     let mut state: AgentState = serde_json::from_str(&raw)?;
-    ensure!(
-        state.id == identity.agent_id,
-        "unknown_execution: state owner mismatch"
-    );
+    if state.id != identity.agent_id {
+        return Err(anyhow::Error::new(
+            DeletionAdmissionExecutionUnsettled::new(
+                "state_owner_mismatch",
+                "unknown_execution: state owner mismatch".to_owned(),
+            ),
+        ));
+    }
     if state.current_turn_id.is_none()
         && state.current_execution_binding.is_none()
         && state.current_turn_work_item_id.is_none()
     {
         return Ok(());
     }
-    ensure!(
-        stale_projection_tx(tx, &state)?,
-        "unknown_execution: no matching terminal evidence for {}",
-        identity.agent_id
-    );
+    if !stale_projection_tx(tx, &state)? {
+        return Err(anyhow::Error::new(
+            DeletionAdmissionExecutionUnsettled::new(
+                "no_matching_terminal_evidence",
+                format!(
+                    "unknown_execution: no matching terminal evidence for {}",
+                    identity.agent_id
+                ),
+            ),
+        ));
+    }
     append_audit_event_tx(
         tx,
         None,

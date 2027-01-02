@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(any(test, feature = "http-test-support"))]
+use crate::types::AgentDeletionPhase;
 use crate::types::{AgentCleanupPreflight, AgentCleanupPreflightVerdict};
 
 #[cfg(any(test, feature = "http-test-support"))]
@@ -128,12 +130,265 @@ impl Drop for ParentDeletionAdmissionHook {
 }
 
 #[cfg(any(test, feature = "http-test-support"))]
+pub type PublicDeletionOnceFault = Box<dyn FnOnce() -> anyhow::Error + Send + 'static>;
+
+/// Marker error for deterministic tests exercising an unrecovered post-commit
+/// metadata publication/sync failure after the deletion fence SQL committed.
+#[cfg(any(test, feature = "http-test-support"))]
+#[derive(Debug)]
+pub struct PostCommitSyncFaultInjected;
+
+#[cfg(any(test, feature = "http-test-support"))]
+impl std::fmt::Display for PostCommitSyncFaultInjected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("injected post-commit deletion sync failure")
+    }
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+impl std::error::Error for PostCommitSyncFaultInjected {}
+
+#[cfg(any(test, feature = "http-test-support"))]
+#[derive(Default)]
+pub struct PublicDeletionTestHook {
+    target_agent_id: Option<String>,
+    before_operator_surface_fault: std::sync::Mutex<Option<PublicDeletionOnceFault>>,
+    in_job_transaction_callback_fault: std::sync::Mutex<Option<PublicDeletionOnceFault>>,
+    after_job_transaction_fault: std::sync::Mutex<Option<PublicDeletionOnceFault>>,
+    after_job_commit_sync_fault: std::sync::Mutex<Option<PublicDeletionOnceFault>>,
+    before_runtime_drain_fault: std::sync::Mutex<Option<PublicDeletionOnceFault>>,
+    before_response_resource_counts_fault: std::sync::Mutex<Option<PublicDeletionOnceFault>>,
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+impl PublicDeletionTestHook {
+    pub fn for_agent(agent_id: impl Into<String>) -> Self {
+        Self {
+            target_agent_id: Some(agent_id.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_before_operator_surface_fault(
+        self,
+        fault: impl FnOnce() -> anyhow::Error + Send + 'static,
+    ) -> Self {
+        *self.before_operator_surface_fault.lock().unwrap() = Some(Box::new(fault));
+        self
+    }
+
+    pub fn with_in_job_transaction_callback_fault(
+        self,
+        fault: impl FnOnce() -> anyhow::Error + Send + 'static,
+    ) -> Self {
+        *self.in_job_transaction_callback_fault.lock().unwrap() = Some(Box::new(fault));
+        self
+    }
+
+    pub fn with_after_job_transaction_fault(
+        self,
+        fault: impl FnOnce() -> anyhow::Error + Send + 'static,
+    ) -> Self {
+        *self.after_job_transaction_fault.lock().unwrap() = Some(Box::new(fault));
+        self
+    }
+
+    pub fn with_after_job_commit_sync_fault(
+        self,
+        fault: impl FnOnce() -> anyhow::Error + Send + 'static,
+    ) -> Self {
+        *self.after_job_commit_sync_fault.lock().unwrap() = Some(Box::new(fault));
+        self
+    }
+
+    pub fn with_before_runtime_drain_fault(
+        self,
+        fault: impl FnOnce() -> anyhow::Error + Send + 'static,
+    ) -> Self {
+        *self.before_runtime_drain_fault.lock().unwrap() = Some(Box::new(fault));
+        self
+    }
+
+    pub fn with_before_response_resource_counts_fault(
+        self,
+        fault: impl FnOnce() -> anyhow::Error + Send + 'static,
+    ) -> Self {
+        *self.before_response_resource_counts_fault.lock().unwrap() = Some(Box::new(fault));
+        self
+    }
+
+    fn matches_agent(&self, agent_id: &str) -> bool {
+        self.target_agent_id
+            .as_deref()
+            .is_none_or(|target| target == agent_id)
+    }
+
+    pub(crate) fn take_before_operator_surface_fault(
+        &self,
+        agent_id: &str,
+    ) -> Option<anyhow::Error> {
+        self.matches_agent(agent_id)
+            .then(|| self.before_operator_surface_fault.lock().unwrap().take())
+            .flatten()
+            .map(|fault| fault())
+    }
+
+    pub(crate) fn take_in_job_transaction_callback_fault(
+        &self,
+        agent_id: &str,
+    ) -> Option<anyhow::Error> {
+        self.matches_agent(agent_id)
+            .then(|| {
+                self.in_job_transaction_callback_fault
+                    .lock()
+                    .unwrap()
+                    .take()
+            })
+            .flatten()
+            .map(|fault| fault())
+    }
+
+    pub(crate) fn take_after_job_transaction_fault(&self, agent_id: &str) -> Option<anyhow::Error> {
+        self.matches_agent(agent_id)
+            .then(|| self.after_job_transaction_fault.lock().unwrap().take())
+            .flatten()
+            .map(|fault| fault())
+    }
+
+    pub(crate) fn take_after_job_commit_sync_fault(&self, agent_id: &str) -> Option<anyhow::Error> {
+        self.matches_agent(agent_id)
+            .then(|| self.after_job_commit_sync_fault.lock().unwrap().take())
+            .flatten()
+            .map(|fault| fault())
+    }
+
+    pub(crate) fn take_before_runtime_drain_fault(&self, agent_id: &str) -> Option<anyhow::Error> {
+        self.matches_agent(agent_id)
+            .then(|| self.before_runtime_drain_fault.lock().unwrap().take())
+            .flatten()
+            .map(|fault| fault())
+    }
+
+    pub fn take_before_response_resource_counts_fault(
+        &self,
+        agent_id: &str,
+    ) -> Option<anyhow::Error> {
+        self.matches_agent(agent_id)
+            .then(|| {
+                self.before_response_resource_counts_fault
+                    .lock()
+                    .unwrap()
+                    .take()
+            })
+            .flatten()
+            .map(|fault| fault())
+    }
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+pub struct DeletionCoordinatorPhaseHook {
+    target_agent_id: String,
+    target_phase: AgentDeletionPhase,
+    gate: Option<AsyncGate>,
+    phase_fault: std::sync::Mutex<Option<PublicDeletionOnceFault>>,
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+impl DeletionCoordinatorPhaseHook {
+    pub fn pause_at_phase(
+        target_agent_id: impl Into<String>,
+        phase: AgentDeletionPhase,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            target_agent_id: target_agent_id.into(),
+            target_phase: phase,
+            gate: Some(AsyncGate::default()),
+            phase_fault: std::sync::Mutex::new(None),
+        })
+    }
+
+    pub fn fail_once_at_phase(
+        target_agent_id: impl Into<String>,
+        phase: AgentDeletionPhase,
+        fault: impl FnOnce() -> anyhow::Error + Send + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            target_agent_id: target_agent_id.into(),
+            target_phase: phase,
+            gate: None,
+            phase_fault: std::sync::Mutex::new(Some(Box::new(fault))),
+        })
+    }
+
+    pub async fn wait_reached(&self) {
+        if let Some(gate) = &self.gate {
+            gate.wait_reached().await;
+        }
+    }
+
+    pub fn release(&self) {
+        if let Some(gate) = &self.gate {
+            gate.release();
+        }
+    }
+
+    pub(crate) async fn on_phase(&self, agent_id: &str, phase: AgentDeletionPhase) -> Result<()> {
+        if self.target_agent_id != agent_id || self.target_phase != phase {
+            return Ok(());
+        }
+        if let Some(gate) = &self.gate {
+            gate.wait_async().await;
+        }
+        if let Some(fault) = self.phase_fault.lock().unwrap().take() {
+            return Err(fault());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
+impl Drop for DeletionCoordinatorPhaseHook {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(any(test, feature = "http-test-support"))]
 impl RuntimeHost {
     pub fn install_parent_deletion_admission_hook_for_test(
         &self,
         hook: Arc<ParentDeletionAdmissionHook>,
     ) {
         *self.inner.parent_deletion_admission_hook.lock().unwrap() = Some(hook);
+    }
+
+    pub fn set_public_deletion_test_hook(&self, hook: Option<Arc<PublicDeletionTestHook>>) {
+        *self.inner.public_deletion_test_hook.lock().unwrap() = hook;
+    }
+
+    pub fn take_public_deletion_response_fault_for_test(
+        &self,
+        agent_id: &str,
+    ) -> Option<anyhow::Error> {
+        let hook = self.inner.public_deletion_test_hook.lock().unwrap().clone();
+        hook.and_then(|hook| hook.take_before_response_resource_counts_fault(agent_id))
+    }
+
+    pub fn set_deletion_coordinator_phase_hook(
+        &self,
+        hook: Option<Arc<DeletionCoordinatorPhaseHook>>,
+    ) {
+        *self.inner.deletion_coordinator_phase_hook.lock().unwrap() = hook;
+    }
+
+    pub(crate) fn current_deletion_coordinator_phase_hook(
+        &self,
+    ) -> Option<Arc<DeletionCoordinatorPhaseHook>> {
+        self.inner
+            .deletion_coordinator_phase_hook
+            .lock()
+            .unwrap()
+            .clone()
     }
 }
 
@@ -653,7 +908,13 @@ impl RuntimeHost {
         let (attachment, durability) = self
             .runtime_db()
             .agent_canonical_relations()
-            .latest_attachment_and_durability(&identity.agent_id)?;
+            .latest_attachment_and_durability(&identity.agent_id)
+            .with_context(|| {
+                holon_storage::RuntimeDbReadContext::new(
+                    "agent_deletion.check_operator_surface",
+                    "identity_admission",
+                )
+            })?;
         let attachment = attachment.unwrap_or_else(|| match identity.ownership() {
             AgentOwnership::SelfOwned => crate::types::AgentLifecycleAttachment::Independent,
             AgentOwnership::ParentSupervised => {
@@ -693,12 +954,13 @@ impl RuntimeHost {
         archive: bool,
     ) -> std::result::Result<(AgentIdentityRecord, AgentDeletionJob, bool), PublicAgentError> {
         let host = self.clone();
-        let agent_id = agent_id.to_string();
+        let diag_agent_id = agent_id.to_string();
+        let owned_agent_id = diag_agent_id.clone();
         let requested_by = requested_by.to_string();
         self.run_owned_external_mutation(async move {
             Ok(host
                 .begin_public_agent_deletion_owned(
-                    &agent_id,
+                    &owned_agent_id,
                     cascade_supervised_children,
                     &requested_by,
                     archive,
@@ -706,7 +968,22 @@ impl RuntimeHost {
                 .await)
         })
         .await
-        .map_err(PublicAgentError::Runtime)?
+        .map_err(|error| {
+            PublicAgentError::Runtime(crate::runtime_error::attach_public_deletion_diagnostic(
+                error,
+                crate::runtime_error::PublicAgentDeletionDiagnosticContext {
+                    agent_id: diag_agent_id,
+                    identity_incarnation: None,
+                    deletion_stage: "identity_admission",
+                    operation: "agent_deletion.mutation_admission",
+                    default_phase: "admission",
+                    deletion_accepted:
+                        crate::runtime_error::DeletionAcceptanceCertainty::NotAccepted,
+                    deletion_id: None,
+                    deletion_job_created: None,
+                },
+            ))
+        })?
     }
 
     async fn begin_public_agent_deletion_owned(
@@ -716,17 +993,55 @@ impl RuntimeHost {
         requested_by: &str,
         archive: bool,
     ) -> std::result::Result<(AgentIdentityRecord, AgentDeletionJob, bool), PublicAgentError> {
+        use crate::runtime_error::{
+            attach_public_deletion_diagnostic, DeletionAcceptanceCertainty,
+            PublicAgentDeletionDiagnosticContext,
+        };
+
+        let attach_pre_tx = |error: anyhow::Error,
+                             operation: &'static str,
+                             default_phase: &'static str,
+                             incarnation: Option<u64>| {
+            PublicAgentError::Runtime(attach_public_deletion_diagnostic(
+                error,
+                PublicAgentDeletionDiagnosticContext {
+                    agent_id: agent_id.to_string(),
+                    identity_incarnation: incarnation,
+                    deletion_stage: "identity_admission",
+                    operation,
+                    default_phase,
+                    deletion_accepted: DeletionAcceptanceCertainty::NotAccepted,
+                    deletion_id: None,
+                    deletion_job_created: None,
+                },
+            ))
+        };
+
         self.validate_agent_id(agent_id)
-            .map_err(PublicAgentError::Runtime)?;
+            .map_err(|err| attach_pre_tx(err, "agent_deletion.validate_id", "admission", None))?;
         let bootstrap_lock = self.agent_bootstrap_lock(agent_id);
         let _bootstrap_guard = bootstrap_lock.lock().await;
         let mut reservations = self
             .reserve_agent_mutations(&[agent_id.to_string()])
             .await
-            .map_err(PublicAgentError::Runtime)?;
+            .map_err(|err| {
+                attach_pre_tx(
+                    err,
+                    "agent_deletion.reserve_mutation",
+                    "reserve_mutation",
+                    None,
+                )
+            })?;
         let identity = self
             .agent_identity_record(agent_id)
-            .map_err(PublicAgentError::Runtime)?
+            .map_err(|err| {
+                attach_pre_tx(
+                    err,
+                    "agent_deletion.read_identity_cache",
+                    "identity_admission",
+                    None,
+                )
+            })?
             .ok_or_else(|| PublicAgentError::NotFound {
                 agent_id: agent_id.to_string(),
             })?;
@@ -736,10 +1051,28 @@ impl RuntimeHost {
                 reason: "the configured default agent cannot be deleted".into(),
             });
         }
-        if !self
-            .has_operator_delete_surface(&identity)
-            .map_err(PublicAgentError::Runtime)?
+        #[cfg(any(test, feature = "http-test-support"))]
+        let test_hook = self.inner.public_deletion_test_hook.lock().unwrap().clone();
+        #[cfg(any(test, feature = "http-test-support"))]
+        if let Some(fault) = test_hook
+            .as_ref()
+            .and_then(|hook| hook.take_before_operator_surface_fault(agent_id))
         {
+            return Err(attach_pre_tx(
+                fault,
+                "agent_deletion.check_operator_surface",
+                "identity_admission",
+                Some(identity.incarnation),
+            ));
+        }
+        if !self.has_operator_delete_surface(&identity).map_err(|err| {
+            attach_pre_tx(
+                err,
+                "agent_deletion.check_operator_surface",
+                "identity_admission",
+                Some(identity.incarnation),
+            )
+        })? {
             return Err(PublicAgentError::DeleteForbidden {
                 agent_id: agent_id.to_string(),
                 reason: "only persistent independent agents and supervision-attached child agents have an operator delete surface".into(),
@@ -747,35 +1080,155 @@ impl RuntimeHost {
         }
         let _home_guard = self.inner.agent_home_cleanup_lock.lock().await;
         let archive_root = self.config().data_dir.join("archives");
-        let mut facts = self
-            .external_identity_facts(&reservations)
-            .map_err(PublicAgentError::Runtime)?;
+        let mut facts = self.external_identity_facts(&reservations).map_err(|err| {
+            attach_pre_tx(
+                err,
+                "agent_deletion.read_identity_facts",
+                "identity_admission",
+                Some(identity.incarnation),
+            )
+        })?;
+        let mut entered_sql = false;
         let mut acknowledged = None;
-        let committed = self
-            .commit_external_metadata(&mut reservations, ids::audit_event_id(), || {
-                let admitted = self.runtime_db().agent_deletions().begin_with_archive(
-                    agent_id,
-                    identity.revision,
-                    requested_by,
-                    cascade_supervised_children,
-                    archive.then_some(archive_root.as_path()),
-                )?;
-                for fact in &mut facts {
-                    fact.identity = Some(Arc::new(admitted.0.clone()));
+        let committed = {
+            #[cfg(any(test, feature = "http-test-support"))]
+            let tx_hook = test_hook.clone();
+            let persisted = self.acknowledge_external_metadata(
+                &mut reservations,
+                ids::audit_event_id(),
+                || {
+                    entered_sql = true;
+                    #[cfg(any(test, feature = "http-test-support"))]
+                    if let Some(fault) = tx_hook
+                        .as_ref()
+                        .and_then(|hook| hook.take_after_job_transaction_fault(agent_id))
+                    {
+                        return Err(fault);
+                    }
+                    let admitted = self
+                        .runtime_db()
+                        .agent_deletions()
+                        .begin_with_archive_and_hook(
+                            agent_id,
+                            identity.revision,
+                            requested_by,
+                            cascade_supervised_children,
+                            archive.then_some(archive_root.as_path()),
+                            || {
+                                #[cfg(any(test, feature = "http-test-support"))]
+                                if let Some(fault) = tx_hook.as_ref().and_then(|hook| {
+                                    hook.take_in_job_transaction_callback_fault(agent_id)
+                                }) {
+                                    return Err(fault);
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    for fact in &mut facts {
+                        fact.identity = Some(Arc::new(admitted.0.clone()));
+                    }
+                    acknowledged = Some(admitted.clone());
+                    Ok((admitted, facts))
+                },
+            );
+            match persisted {
+                Ok(admitted) => {
+                    #[cfg(any(test, feature = "http-test-support"))]
+                    let injected_sync_fault = test_hook
+                        .as_ref()
+                        .and_then(|hook| hook.take_after_job_commit_sync_fault(agent_id));
+                    #[cfg(not(any(test, feature = "http-test-support")))]
+                    let injected_sync_fault: Option<anyhow::Error> = None;
+                    match injected_sync_fault {
+                        Some(fault) => Err(fault),
+                        None => self
+                            .publish_external_metadata(&mut reservations)
+                            .await
+                            .map(|()| admitted),
+                    }
                 }
-                acknowledged = Some(admitted.clone());
-                Ok((admitted, facts))
-            })
-            .await;
+                Err(err) => Err(err),
+            }
+        };
         let (updated_identity, job, created) = match committed {
             Ok(admitted) => admitted,
             Err(error) => {
                 let Some(admitted) = acknowledged else {
-                    return Err(PublicAgentError::Runtime(error));
+                    let deletion_accepted = if !entered_sql
+                        || crate::runtime_db::persistence_certainty(&error)
+                            == Some(crate::runtime_db::PersistenceCertainty::DefinitelyNotCommitted)
+                    {
+                        DeletionAcceptanceCertainty::NotAccepted
+                    } else {
+                        DeletionAcceptanceCertainty::Unknown
+                    };
+                    return Err(PublicAgentError::Runtime(
+                        attach_public_deletion_diagnostic(
+                            error,
+                            PublicAgentDeletionDiagnosticContext {
+                                agent_id: agent_id.to_string(),
+                                identity_incarnation: Some(identity.incarnation),
+                                deletion_stage: "job_transaction",
+                                operation: "agent_deletion.job_transaction",
+                                default_phase: if entered_sql {
+                                    "unknown"
+                                } else {
+                                    "before_begin"
+                                },
+                                deletion_accepted,
+                                deletion_id: None,
+                                deletion_job_created: None,
+                            },
+                        ),
+                    ));
                 };
-                self.reconcile_external_mutations(&mut reservations)
-                    .await
-                    .map_err(PublicAgentError::Runtime)?;
+                if let Err(reconcile_err) =
+                    self.reconcile_external_mutations(&mut reservations).await
+                {
+                    return Err(PublicAgentError::Runtime(
+                        attach_public_deletion_diagnostic(
+                            reconcile_err,
+                            PublicAgentDeletionDiagnosticContext {
+                                agent_id: agent_id.to_string(),
+                                identity_incarnation: Some(admitted.0.incarnation),
+                                deletion_stage: "post_commit_sync",
+                                operation: "agent_deletion.reconcile_metadata",
+                                default_phase: "reconcile_metadata",
+                                deletion_accepted: DeletionAcceptanceCertainty::Accepted,
+                                deletion_id: Some(admitted.1.deletion_id),
+                                deletion_job_created: Some(admitted.2),
+                            },
+                        ),
+                    ));
+                }
+                // If the publication step injected a test fault after commit and
+                // reconciliation also did not clear or the caller is testing a
+                // post-commit sync failure directly, surface that fault only when
+                // reconciliation failed; otherwise `error` was recovered cleanly,
+                // matching the existing metadata-ACK recovery contract unless the
+                // test explicitly wrapped a terminal post-commit fault marker.
+                #[cfg(any(test, feature = "http-test-support"))]
+                if error
+                    .downcast_ref::<PostCommitSyncFaultInjected>()
+                    .is_some()
+                {
+                    return Err(PublicAgentError::Runtime(
+                        attach_public_deletion_diagnostic(
+                            error,
+                            PublicAgentDeletionDiagnosticContext {
+                                agent_id: agent_id.to_string(),
+                                identity_incarnation: Some(admitted.0.incarnation),
+                                deletion_stage: "post_commit_sync",
+                                operation: "agent_deletion.reconcile_metadata",
+                                default_phase: "reconcile_metadata",
+                                deletion_accepted: DeletionAcceptanceCertainty::Accepted,
+                                deletion_id: Some(admitted.1.deletion_id),
+                                deletion_job_created: Some(admitted.2),
+                            },
+                        ),
+                    ));
+                }
+                let _ = error;
                 admitted
             }
         };
@@ -784,15 +1237,90 @@ impl RuntimeHost {
         if crate::deletion::AgentDeletionPolicy::from(job.mode)
             == crate::deletion::AgentDeletionPolicy::DeleteAgentData
         {
+            #[cfg(any(test, feature = "http-test-support"))]
+            if let Some(fault) = test_hook
+                .as_ref()
+                .and_then(|hook| hook.take_before_runtime_drain_fault(agent_id))
+            {
+                return Err(PublicAgentError::Runtime(
+                    attach_public_deletion_diagnostic(
+                        fault,
+                        PublicAgentDeletionDiagnosticContext {
+                            agent_id: agent_id.to_string(),
+                            identity_incarnation: Some(updated_identity.incarnation),
+                            deletion_stage: "post_commit_runtime_drain",
+                            operation: "agent_deletion.drain_retired_runtime",
+                            default_phase: "drain_retired_runtime",
+                            deletion_accepted: DeletionAcceptanceCertainty::Accepted,
+                            deletion_id: Some(job.deletion_id),
+                            deletion_job_created: Some(created),
+                        },
+                    ),
+                ));
+            }
             self.drain_retired_runtime(agent_id, identity.incarnation)
                 .await
-                .map_err(PublicAgentError::Runtime)?;
+                .map_err(|err| {
+                    PublicAgentError::Runtime(attach_public_deletion_diagnostic(
+                        err,
+                        PublicAgentDeletionDiagnosticContext {
+                            agent_id: agent_id.to_string(),
+                            identity_incarnation: Some(updated_identity.incarnation),
+                            deletion_stage: "post_commit_runtime_drain",
+                            operation: "agent_deletion.drain_retired_runtime",
+                            default_phase: "drain_retired_runtime",
+                            deletion_accepted: DeletionAcceptanceCertainty::Accepted,
+                            deletion_id: Some(job.deletion_id.clone()),
+                            deletion_job_created: Some(created),
+                        },
+                    ))
+                })?;
         }
         // Coalesce new work into the single daemon deletion coordinator.
         if created {
             self.notify_deletion_coordinator();
         }
         Ok((updated_identity, job, created))
+    }
+
+    pub fn public_deletion_response_resource_counts(
+        &self,
+        agent_id: &str,
+        deletion_id: &str,
+        identity_incarnation: u64,
+        created: bool,
+    ) -> Result<Option<holon_domain::DeletionResourceCounts>> {
+        #[cfg(any(test, feature = "http-test-support"))]
+        let injected = self.take_public_deletion_response_fault_for_test(agent_id);
+        #[cfg(not(any(test, feature = "http-test-support")))]
+        let injected: Option<anyhow::Error> = None;
+
+        let result = match injected {
+            Some(fault) => Err(fault.context(holon_storage::RuntimeDbReadContext::new(
+                "deletion_response.resource_counts",
+                "read_after_submit",
+            ))),
+            None => self.runtime_db().deletion_resource_counts_labeled(
+                "deletion_response.resource_counts",
+                "read_after_submit",
+                deletion_id,
+            ),
+        };
+        result.map_err(|error| {
+            crate::runtime_error::attach_public_deletion_diagnostic(
+                error,
+                crate::runtime_error::PublicAgentDeletionDiagnosticContext {
+                    agent_id: agent_id.to_owned(),
+                    identity_incarnation: Some(identity_incarnation),
+                    deletion_stage: "read_after_submit",
+                    operation: "deletion_response.resource_counts",
+                    default_phase: "read_after_submit",
+                    deletion_accepted: crate::runtime_error::DeletionAcceptanceCertainty::Accepted,
+                    deletion_id: Some(deletion_id.to_owned()),
+                    deletion_job_created: Some(created),
+                },
+            )
+        })
     }
 
     pub fn public_agent_deletion_status(

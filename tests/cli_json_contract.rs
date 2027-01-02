@@ -5,11 +5,11 @@
 //! pretty-printing, and persisted config paths are covered together.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{BufRead, BufReader},
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
-    sync::{mpsc, Mutex, OnceLock},
+    sync::{mpsc, Arc, Condvar, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -49,19 +49,173 @@ fn isolated_holon_command(home: &tempfile::TempDir) -> Command {
     command
 }
 
+#[derive(Default)]
+struct LiveStderrCapture {
+    lines: Mutex<Vec<String>>,
+    closed: Mutex<bool>,
+    updated: Condvar,
+}
+
+impl LiveStderrCapture {
+    fn push_line(&self, line: String) {
+        if let Ok(mut lines) = self.lines.lock() {
+            lines.push(line);
+            self.updated.notify_all();
+        }
+    }
+
+    fn mark_closed(&self) {
+        if let Ok(mut closed) = self.closed.lock() {
+            *closed = true;
+            self.updated.notify_all();
+        }
+    }
+
+    fn snapshot_text(&self) -> String {
+        match self.lines.lock() {
+            Ok(lines) if !lines.is_empty() => {
+                let mut text = lines.join("\n");
+                text.push('\n');
+                text
+            }
+            Ok(_) => String::new(),
+            Err(error) => format!("stderr capture unavailable: {error}"),
+        }
+    }
+
+    fn find_correlated_http_5xx(
+        &self,
+        expected_request_id: &str,
+        timeout: Duration,
+    ) -> Option<BTreeMap<&'static str, String>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let matched = self.lines.lock().ok().and_then(|lines| {
+                lines
+                    .iter()
+                    .filter_map(|line| parse_sanitized_http_5xx_line(line))
+                    .find(|fields| {
+                        fields.get("request_id").map(String::as_str) == Some(expected_request_id)
+                    })
+            });
+            if matched.is_some() {
+                return matched;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let closed = self.closed.lock().ok().is_some_and(|closed| *closed);
+            if closed {
+                return None;
+            }
+            if let Ok(guard) = self.lines.lock() {
+                let _ = self.updated.wait_timeout(guard, remaining);
+            } else {
+                return None;
+            }
+        }
+    }
+}
+
+fn strip_ansi_csi(raw: &str) -> String {
+    let mut clean = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        clean.push(ch);
+    }
+    clean
+}
+
+fn sanitize_test_evidence_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn sanitize_test_route_template(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    match trimmed {
+        "/api/control/agents/{agent_id}"
+        | "/api/control/agents/{agent_id}/detail"
+        | "<unmatched>" => Some(trimmed.to_owned()),
+        _ => None,
+    }
+}
+
+/// Extract only allowlisted structured scalar fields from a `holon::http`
+/// `HTTP 5xx response` log line, ignoring background coordinator warnings,
+/// non-HTTP logs, raw messages, paths, SQL, and credentials.
+fn parse_sanitized_http_5xx_line(raw_line: &str) -> Option<BTreeMap<&'static str, String>> {
+    let clean = strip_ansi_csi(raw_line);
+    if !clean.contains("HTTP 5xx response") {
+        return None;
+    }
+    let mut extracted = BTreeMap::new();
+    for token in clean.split_whitespace() {
+        let Some((key, raw_val)) = token.split_once('=') else {
+            continue;
+        };
+        let allowlisted: Option<(&'static str, Option<String>)> = match key {
+            "request_id" => Some(("request_id", sanitize_test_evidence_token(raw_val))),
+            "method" => Some(("method", sanitize_test_evidence_token(raw_val))),
+            "route" => Some(("route", sanitize_test_route_template(raw_val))),
+            "status" => Some(("status", sanitize_test_evidence_token(raw_val))),
+            "stage" => Some(("stage", sanitize_test_evidence_token(raw_val))),
+            "domain" => Some(("domain", sanitize_test_evidence_token(raw_val))),
+            "reason_code" => Some(("reason_code", sanitize_test_evidence_token(raw_val))),
+            "retryable" => Some(("retryable", sanitize_test_evidence_token(raw_val))),
+            "commit_state" => Some(("commit_state", sanitize_test_evidence_token(raw_val))),
+            "agent_id" => Some(("agent_id", sanitize_test_evidence_token(raw_val))),
+            "identity_incarnation" => Some((
+                "identity_incarnation",
+                sanitize_test_evidence_token(raw_val),
+            )),
+            _ => None,
+        };
+        if let Some((canonical_key, Some(clean_val))) = allowlisted {
+            extracted.insert(canonical_key, clean_val);
+        }
+    }
+    extracted.contains_key("request_id").then_some(extracted)
+}
+
 struct ServeChild {
     child: Child,
-    stderr: mpsc::Receiver<String>,
+    stderr: Arc<LiveStderrCapture>,
 }
 
 impl ServeChild {
     fn diagnostics(&mut self) -> String {
         let status = self.child.try_wait();
-        let stderr = self
-            .stderr
-            .recv_timeout(Duration::from_millis(100))
-            .unwrap_or_else(|error| format!("stderr capture unavailable: {error}"));
+        let stderr = self.stderr.snapshot_text();
         format!("child status: {status:?}\nstderr:\n{stderr}")
+    }
+
+    fn correlated_http_5xx_evidence(
+        &self,
+        request_id: &str,
+        timeout: Duration,
+    ) -> Option<BTreeMap<&'static str, String>> {
+        self.stderr.find_correlated_http_5xx(request_id, timeout)
     }
 }
 
@@ -200,27 +354,24 @@ fn spawn_serve_command(mut command: Command) -> (ServeChild, String) {
     thread::spawn(move || {
         forward_serve_stdout(BufReader::new(stdout), line_tx);
     });
-    let (stderr_tx, stderr_rx) = mpsc::channel();
+    let stderr_capture = Arc::new(LiveStderrCapture::default());
+    let stderr_writer = Arc::clone(&stderr_capture);
     thread::spawn(move || {
         let reader = BufReader::new(stderr);
-        let mut captured = String::new();
         for line in reader.lines() {
             match line {
-                Ok(line) => {
-                    captured.push_str(&line);
-                    captured.push('\n');
-                }
+                Ok(line) => stderr_writer.push_line(line),
                 Err(error) => {
-                    captured.push_str(&format!("failed to read serve stderr: {error}\n"));
+                    stderr_writer.push_line(format!("failed to read serve stderr: {error}"));
                     break;
                 }
             }
         }
-        let _ = stderr_tx.send(captured);
+        stderr_writer.mark_closed();
     });
     let mut serve = ServeChild {
         child,
-        stderr: stderr_rx,
+        stderr: stderr_capture,
     };
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut addr = None;
@@ -1907,13 +2058,151 @@ fn timer_pause_and_resume_preserve_json_and_schedule() {
     assert_terminal_conflict(id, &[]);
 }
 
+fn parse_cli_deletion_diagnostics(stderr: &str) -> BTreeMap<&'static str, String> {
+    let mut fields = BTreeMap::new();
+    for line in stderr.lines() {
+        let Some(rest) = line.trim().strip_prefix("deletion_diagnostics:") else {
+            continue;
+        };
+        for pair in rest.split_whitespace() {
+            let Some((key, raw_val)) = pair.split_once('=') else {
+                continue;
+            };
+            let canonical_key = match key {
+                "request_id" => Some("request_id"),
+                "http_status" => Some("http_status"),
+                "domain" => Some("domain"),
+                "code" => Some("code"),
+                "retryable" => Some("retryable"),
+                "actor" => Some("actor"),
+                "operation" => Some("operation"),
+                "deletion_stage" => Some("deletion_stage"),
+                "phase" => Some("phase"),
+                "deletion_accepted" => Some("deletion_accepted"),
+                "persistence_certainty" => Some("persistence_certainty"),
+                "sqlite_code_status" => Some("sqlite_code_status"),
+                "sqlite_code" => Some("sqlite_code"),
+                "sqlite_extended_code" => Some("sqlite_extended_code"),
+                "error_category" => Some("error_category"),
+                "missing_evidence" => Some("missing_evidence"),
+                "deletion_id" => Some("deletion_id"),
+                "deletion_job_created" => Some("deletion_job_created"),
+                _ => None,
+            };
+            if let (Some(canonical), Some(clean_val)) =
+                (canonical_key, sanitize_test_evidence_token(raw_val))
+            {
+                fields.insert(canonical, clean_val);
+            }
+        }
+    }
+    if fields.is_empty() {
+        // Fallback bounded classification for non-5xx HTTP errors without
+        // dumping raw stderr text, paths, SQL, or credentials.
+        for line in stderr.lines() {
+            if let Some((_, after_http)) = line.split_once("returned HTTP ") {
+                let status_tok = after_http
+                    .split(|ch: char| !ch.is_ascii_digit())
+                    .next()
+                    .unwrap_or_default();
+                if let Some(clean_status) = sanitize_test_evidence_token(status_tok) {
+                    fields.insert("http_status", clean_status);
+                }
+            }
+            if let (Some(open), Some(close)) = (line.rfind('['), line.rfind(']')) {
+                if open + 1 < close {
+                    if let Some(clean_code) = sanitize_test_evidence_token(&line[open + 1..close]) {
+                        fields.insert("code", clean_code);
+                    }
+                }
+            }
+        }
+    }
+    fields
+}
+
+fn format_attributed_delete_failure(
+    attempt_label: &str,
+    exit_code: Option<i32>,
+    stderr: &str,
+    serve: Option<&ServeChild>,
+) -> String {
+    let client_fields = parse_cli_deletion_diagnostics(stderr);
+    let server_fields = client_fields
+        .get("request_id")
+        .filter(|id| id.as_str() != "missing")
+        .and_then(|request_id| {
+            serve.and_then(|serve| {
+                serve.correlated_http_5xx_evidence(request_id, Duration::from_millis(250))
+            })
+        });
+    let format_map = |map: &BTreeMap<&'static str, String>| -> String {
+        if map.is_empty() {
+            "none".to_owned()
+        } else {
+            map.iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    };
+    let server_summary = match server_fields.as_ref() {
+        Some(map) => format_map(map),
+        None => "unmatched_or_not_5xx".to_owned(),
+    };
+    format!(
+        "holon agent delete failed at attempt={attempt_label} exit_code={exit_code:?}\n\
+         client_evidence: {}\n\
+         server_5xx_evidence: {server_summary}",
+        format_map(&client_fields),
+    )
+}
+
+fn run_attributed_delete_json(
+    home: &tempfile::TempDir,
+    serve: &ServeChild,
+    attempt_label: &str,
+    agent_id: &str,
+    envs: &[(&str, &str)],
+) -> Value {
+    let args = ["agent", "delete", agent_id, "-y", "--json"];
+    let mut command = isolated_holon_command(home);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("run holon delete ({attempt_label}): {error}"));
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if output.status.code() != Some(0) {
+        panic!(
+            "{}",
+            format_attributed_delete_failure(
+                attempt_label,
+                output.status.code(),
+                &stderr,
+                Some(serve)
+            )
+        );
+    }
+    assert!(
+        stderr.is_empty(),
+        "stderr should stay empty on successful delete ({attempt_label})"
+    );
+    serde_json::from_str(&stdout).unwrap_or_else(|error| {
+        panic!("stdout should be JSON on successful delete ({attempt_label}): {error}")
+    })
+}
+
 #[test]
 fn agent_delete_then_recreate_reports_incarnation_json() {
     let _serve_guard = serve_test_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
-    let (_serve, addr) = spawn_local_serve(&home);
+    let (serve, addr) = spawn_local_serve(&home);
     let envs = [("HOLON_HTTP_ADDR", addr.as_str())];
 
     // Preserve the legacy-install fixture: the configured `main` agent
@@ -1922,22 +2211,15 @@ fn agent_delete_then_recreate_reports_incarnation_json() {
     let created = run_json_with_env(&home, &["agent", "create", "reborn-cli"], &envs);
     assert_eq!(created["identity"]["incarnation"], json!(1));
 
-    let deleted = run_json_with_env(
-        &home,
-        &["agent", "delete", "reborn-cli", "-y", "--json"],
-        &envs,
-    );
+    let deleted = run_attributed_delete_json(&home, &serve, "submit", "reborn-cli", &envs);
     assert_eq!(deleted["job"]["status"], json!("pending"));
     // `--json` prints the initial job; poll the idempotent delete surface
     // until the background coordinator completes the job.
     let mut completed = false;
-    for _ in 0..20 {
+    for poll_index in 1..=20 {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        let polled = run_json_with_env(
-            &home,
-            &["agent", "delete", "reborn-cli", "-y", "--json"],
-            &envs,
-        );
+        let attempt_label = format!("poll[{poll_index}]");
+        let polled = run_attributed_delete_json(&home, &serve, &attempt_label, "reborn-cli", &envs);
         if polled["job"]["status"] == json!("completed") {
             assert_eq!(polled["identity"]["status"], json!("deleted"));
             completed = true;
@@ -3841,4 +4123,311 @@ fn models_dev_json_failures_exit_non_zero_without_a_partial_result() {
         canonical,
         "a failed refresh leaves the supplement untouched"
     );
+}
+
+#[test]
+fn agent_delete_cli_attribution_tags_submit_and_poll_and_isolates_request_id() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock server");
+    let addr = listener.local_addr().unwrap().to_string();
+
+    // Scripted HTTP sequence for three CLI invocations:
+    // 1. Call 1 (`submit` failure): GET /detail -> 200 public agent, DELETE -> 500 pre-commit rollback
+    //    (missing SQLite numeric code, poisoned raw error text).
+    // 2. Call 2 (`submit` success): GET /detail -> 200 public agent, DELETE -> 200 pending job.
+    // 3. Call 3 (`poll[1]` failure): GET /detail -> 200 deleting agent, DELETE -> 500 read_after_submit
+    //    (SQLite code 1, deletion_accepted=accepted, request_id=req_poll_target_02).
+    let public_detail = json!({
+        "identity": {
+            "agent_id": "reborn-cli",
+            "status": "active",
+            "is_default_agent": false,
+            "incarnation": 1
+        },
+        "display_name": "reborn-cli",
+        "created_at": "2027-01-02T08:00:00Z",
+        "updated_at": "2027-01-02T08:00:00Z",
+        "canonical_relations": {
+            "agent_id": "reborn-cli",
+            "identity_lifecycle": "active",
+            "lifecycle_fence": "open",
+            "resolution": "resolved",
+            "sources": {}
+        }
+    })
+    .to_string();
+    serde_json::from_str::<holon::types::AgentDetail>(&public_detail)
+        .expect("public_detail fixture must match AgentDetail schema");
+    let pending_delete = json!({
+        "ok": true,
+        "created": true,
+        "outcome": "accepted",
+        "identity": {
+            "agent_id": "reborn-cli",
+            "status": "deleting",
+            "is_default_agent": false,
+            "incarnation": 1
+        },
+        "job": {
+            "deletion_id": "del_cli_attr_1",
+            "agent_id": "reborn-cli",
+            "mode": "delete",
+            "status": "pending",
+            "phase": "fence",
+            "requested_by": "authenticated_operator_control",
+            "expected_identity_revision": 1,
+            "cascade_supervised_children": false,
+            "attempts": 0,
+            "created_at": "2027-01-02T08:00:01Z",
+            "updated_at": "2027-01-02T08:00:01Z"
+        }
+    })
+    .to_string();
+    serde_json::from_str::<holon::client::wire::AgentDeletionResponse>(&pending_delete)
+        .expect("pending_delete fixture must match AgentDeletionResponse schema");
+    let submit_500 = json!({
+        "ok": false,
+        "error": "SELECT * FROM agent_deletion_jobs WHERE db='/secret/submit.db' Bearer sk-submit-99",
+        "code": "runtime_db_error",
+        "domain": "storage",
+        "retryable": false,
+        "context": {
+            "actor": "control_request",
+            "agent_id": "reborn-cli",
+            "operation": "agent_deletion.job_transaction",
+            "deletion_stage": "job_transaction",
+            "phase": "callback",
+            "deletion_accepted": "not_accepted",
+            "persistence_certainty": "definitely_not_committed",
+            "sqlite_code_status": "missing",
+            "error_category": "deletion_execution_unsettled"
+        }
+    })
+    .to_string();
+    let poll_500 = json!({
+        "ok": false,
+        "error": "SELECT * FROM deletion_resources WHERE db='/secret/poll.db' Bearer sk-poll-99",
+        "code": "runtime_db_error",
+        "domain": "storage",
+        "retryable": false,
+        "context": {
+            "actor": "control_request",
+            "agent_id": "reborn-cli",
+            "operation": "deletion_response.resource_counts",
+            "deletion_stage": "read_after_submit",
+            "phase": "read_after_submit",
+            "deletion_accepted": "accepted",
+            "deletion_id": "del_cli_attr_1",
+            "deletion_job_created": "false",
+            "persistence_certainty": "unknown",
+            "sqlite_code": "1",
+            "sqlite_extended_code": "1",
+            "sqlite_code_status": "present",
+            "error_category": "sqlite_failure"
+        }
+    })
+    .to_string();
+
+    let responses = vec![
+        (200u16, "req_detail_01", public_detail.clone()),
+        (500u16, "req_submit_target_01", submit_500),
+        (200u16, "req_detail_02", public_detail.clone()),
+        (200u16, "req_submit_ok_02", pending_delete),
+        (200u16, "req_detail_03", public_detail),
+        (500u16, "req_poll_target_02", poll_500),
+    ];
+
+    let server_thread = thread::spawn(move || {
+        for (status, req_id, body) in responses {
+            let (mut stream, _) = listener.accept().expect("accept CLI HTTP connection");
+            let mut buf = [0u8; 4096];
+            let mut total = Vec::new();
+            loop {
+                let n = stream.read(&mut buf).expect("read request");
+                if n == 0 {
+                    break;
+                }
+                total.extend_from_slice(&buf[..n]);
+                if let Some(hdr_end) = total.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = String::from_utf8_lossy(&total[..hdr_end]);
+                    let content_len = hdr
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if total.len() >= hdr_end + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            let reason = if status == 200 {
+                "OK"
+            } else {
+                "Internal Server Error"
+            };
+            let reply = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nx-request-id: {req_id}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).expect("write response");
+        }
+    });
+
+    let envs = [("HOLON_HTTP_ADDR", addr.as_str())];
+    let live_capture = LiveStderrCapture::default();
+    // Push unrelated background coordinator error AND an unrelated request's 5xx log line
+    // AFTER our target request lines to verify attribution never grabs the latest unrelated line.
+    live_capture.push_line(
+        "2027-01-02T08:10:00Z ERROR holon::http: HTTP 5xx response request_id=req_submit_target_01 method=DELETE route=\"/api/control/agents/{agent_id}\" status=500 stage=job_transaction domain=storage reason_code=runtime_db_error retryable=false commit_state=definitely_not_committed agent_id=reborn-cli identity_incarnation=1"
+            .into(),
+    );
+    live_capture.push_line(
+        "\u{1b}[31mERROR\u{1b}[0m holon::http: HTTP 5xx response \u{1b}[3mrequest_id\u{1b}[0m=req_poll_target_02 method=DELETE route=\"/api/control/agents/{agent_id}\" status=500 stage=read_after_submit domain=storage reason_code=runtime_db_error retryable=false commit_state=committed agent_id=reborn-cli identity_incarnation=1 raw_sql=\"SELECT * FROM secret\" path=/secret/server.db"
+            .into(),
+    );
+    live_capture.push_line(
+        "2027-01-02T08:10:01Z WARN holon_runtime::deletion: deletion phase failed agent_id=other-bg phase=Workspace error=SELECT * FROM /secret/bg.db"
+            .into(),
+    );
+    live_capture.push_line(
+        "2027-01-02T08:10:02Z ERROR holon::http: HTTP 5xx response request_id=req_unrelated_999 method=DELETE route=\"/api/control/agents/{agent_id}\" status=500 stage=unknown domain=unknown reason_code=unclassified_server_error retryable=false commit_state=unknown agent_id=other-agent"
+            .into(),
+    );
+
+    // 1. Failing `submit`: exits non-zero, marks `attempt=submit`, missing SQLite code, not_accepted.
+    let out_submit_fail = isolated_holon_command(&home)
+        .env("HOLON_HTTP_ADDR", &addr)
+        .args(["agent", "delete", "reborn-cli", "-y", "--json"])
+        .output()
+        .expect("run submit failure");
+    assert_eq!(out_submit_fail.status.code(), Some(1));
+    assert!(out_submit_fail.stdout.is_empty());
+    let stderr_submit = String::from_utf8_lossy(&out_submit_fail.stderr);
+    let report_submit = format!(
+        "{}\nmatched_5xx={:?}",
+        format_attributed_delete_failure(
+            "submit",
+            out_submit_fail.status.code(),
+            &stderr_submit,
+            None
+        ),
+        live_capture.find_correlated_http_5xx("req_submit_target_01", Duration::from_millis(20))
+    );
+    assert!(report_submit.contains("attempt=submit"), "{report_submit}");
+    assert!(
+        report_submit.contains("request_id=req_submit_target_01"),
+        "{report_submit}"
+    );
+    assert!(
+        report_submit.contains("deletion_stage=job_transaction"),
+        "{report_submit}"
+    );
+    assert!(
+        report_submit.contains("deletion_accepted=not_accepted"),
+        "{report_submit}"
+    );
+    assert!(
+        report_submit.contains("persistence_certainty=definitely_not_committed"),
+        "{report_submit}"
+    );
+    assert!(
+        report_submit.contains("sqlite_code_status=missing"),
+        "{report_submit}"
+    );
+    assert!(
+        report_submit.contains("error_category=deletion_execution_unsettled"),
+        "{report_submit}"
+    );
+
+    // 2. Successful `submit`: unchanged JSON stdout and empty stderr.
+    let ok_json = run_json_with_env(
+        &home,
+        &["agent", "delete", "reborn-cli", "-y", "--json"],
+        &envs,
+    );
+    assert_eq!(ok_json["job"]["status"], json!("pending"));
+    assert_eq!(ok_json["job"]["deletion_id"], json!("del_cli_attr_1"));
+
+    // 3. Failing `poll[1]`: exits non-zero, marks `attempt=poll[1]`, correlates ONLY `req_poll_target_02`
+    //    (ignoring `req_unrelated_999` and background coordinator WARN), records `deletion_accepted=accepted`
+    //    separately from `persistence_certainty=unknown`, preserves SQLite code 1, and redacts all secrets.
+    let out_poll_fail = isolated_holon_command(&home)
+        .env("HOLON_HTTP_ADDR", &addr)
+        .args(["agent", "delete", "reborn-cli", "-y", "--json"])
+        .output()
+        .expect("run poll[1] failure");
+    assert_eq!(out_poll_fail.status.code(), Some(1));
+    assert!(out_poll_fail.stdout.is_empty());
+    let stderr_poll = String::from_utf8_lossy(&out_poll_fail.stderr);
+    let matched_poll_5xx = live_capture
+        .find_correlated_http_5xx("req_poll_target_02", Duration::from_millis(20))
+        .expect("correlate exact request_id");
+    assert_eq!(matched_poll_5xx["request_id"], "req_poll_target_02");
+    assert_eq!(matched_poll_5xx["stage"], "read_after_submit");
+    assert_eq!(matched_poll_5xx["commit_state"], "committed");
+    assert!(!matched_poll_5xx.contains_key("raw_sql"));
+    assert!(!matched_poll_5xx.contains_key("path"));
+
+    let report_poll = format_attributed_delete_failure(
+        "poll[1]",
+        out_poll_fail.status.code(),
+        &stderr_poll,
+        None,
+    );
+    assert!(report_poll.contains("attempt=poll[1]"), "{report_poll}");
+    assert!(
+        report_poll.contains("request_id=req_poll_target_02"),
+        "{report_poll}"
+    );
+    assert!(
+        report_poll.contains("operation=deletion_response.resource_counts"),
+        "{report_poll}"
+    );
+    assert!(
+        report_poll.contains("deletion_stage=read_after_submit"),
+        "{report_poll}"
+    );
+    assert!(
+        report_poll.contains("deletion_accepted=accepted"),
+        "{report_poll}"
+    );
+    assert!(
+        report_poll.contains("persistence_certainty=unknown"),
+        "{report_poll}"
+    );
+    assert!(report_poll.contains("sqlite_code=1"), "{report_poll}");
+    assert!(
+        report_poll.contains("sqlite_extended_code=1"),
+        "{report_poll}"
+    );
+    assert!(!report_poll.contains("req_unrelated_999"), "{report_poll}");
+
+    for surface in [
+        &stderr_submit[..],
+        &stderr_poll[..],
+        &report_submit,
+        &report_poll,
+    ] {
+        for forbidden in [
+            "SELECT",
+            "/secret",
+            "Bearer",
+            "sk-submit-99",
+            "sk-poll-99",
+            "other-bg",
+        ] {
+            assert!(
+                !surface.contains(forbidden),
+                "diagnostic surface leaked {forbidden:?}: {surface}"
+            );
+        }
+    }
+
+    server_thread.join().expect("mock HTTP server thread");
 }

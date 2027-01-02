@@ -347,6 +347,7 @@ pub struct LocalEventStream {
 pub struct LocalHttpError {
     pub path: String,
     pub status_code: u16,
+    pub request_id: Option<String>,
     pub message: String,
     pub code: Option<String>,
     pub hint: Option<String>,
@@ -360,9 +361,256 @@ pub struct LocalHttpError {
     pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
+fn sanitize_client_diagnostic_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn sanitize_client_request_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn request_id_from_headers(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(sanitize_client_request_id)
+}
+
+fn runtime_domain_token(domain: RuntimeErrorDomain) -> &'static str {
+    match domain {
+        RuntimeErrorDomain::Runtime => "runtime",
+        RuntimeErrorDomain::Storage => "storage",
+        RuntimeErrorDomain::Policy => "policy",
+        RuntimeErrorDomain::Io => "io",
+        RuntimeErrorDomain::Conflict => "conflict",
+        RuntimeErrorDomain::NotFound => "not_found",
+        RuntimeErrorDomain::Validation => "validation",
+        RuntimeErrorDomain::Provider => "provider",
+        RuntimeErrorDomain::Tool => "tool",
+        RuntimeErrorDomain::Task => "task",
+        RuntimeErrorDomain::Http => "http",
+        RuntimeErrorDomain::Unknown => "unknown",
+    }
+}
+
 impl LocalHttpError {
     pub fn has_code(&self, expected: &str) -> bool {
         self.code.as_deref() == Some(expected)
+    }
+
+    pub fn carries_public_deletion_diagnostics(&self) -> bool {
+        self.status_code >= 500
+            || self.context.contains_key("deletion_stage")
+            || self.context.contains_key("deletion_accepted")
+    }
+
+    /// Return a copy whose human-readable `message` and `hint` are replaced by
+    /// bounded static summaries whenever they are not known static storage/runtime
+    /// messages, preventing raw SQL, paths, credentials, or chains from being
+    /// printed to CLI stderr on public non-force deletion failures.
+    pub fn with_sanitized_public_deletion_display(&self) -> Self {
+        let mut sanitized = self.clone();
+        sanitized.hint = None;
+        let safe_static_message = match sanitized.code.as_deref() {
+            Some("runtime_db_outcome_unknown") => "runtime database operation outcome is unknown",
+            Some("runtime_db_busy") => "runtime database is temporarily busy",
+            Some("runtime_db_locked") => "runtime database is locked",
+            Some("runtime_db_full") => "runtime database is full",
+            Some("runtime_db_constraint") => "runtime database constraint failed",
+            Some("runtime_db_readonly") => "runtime database is read-only",
+            Some("runtime_db_corrupt") => "runtime database integrity error",
+            Some("runtime_db_io_error") => "runtime database I/O error",
+            Some("runtime_db_aborted") => "runtime database operation aborted",
+            Some("runtime_db_quarantined") => "runtime database is quarantined",
+            Some("runtime_db_error") => "runtime database operation failed",
+            Some("io_error") => "I/O operation failed",
+            _ => "public agent deletion failed",
+        };
+        sanitized.message = safe_static_message.to_owned();
+        sanitized
+    }
+
+    /// Strictly allowlisted, bounded scalar key/value pairs for non-force
+    /// public agent deletion failure attribution. Never includes `message`,
+    /// `hint`, raw paths, SQL, credentials, request bodies, or error chains.
+    pub fn sanitized_deletion_diagnostic_fields(
+        &self,
+        default_operation: &'static str,
+        default_deletion_stage: &'static str,
+        default_accepted: &'static str,
+    ) -> Vec<(&'static str, String)> {
+        let request_id = self
+            .request_id
+            .as_deref()
+            .and_then(sanitize_client_request_id)
+            .unwrap_or_else(|| "missing".to_owned());
+        let domain = self
+            .domain
+            .map(runtime_domain_token)
+            .unwrap_or("unknown")
+            .to_owned();
+        let code = self
+            .code
+            .as_deref()
+            .and_then(sanitize_client_diagnostic_token)
+            .unwrap_or_else(|| "unknown".to_owned());
+        let retryable = match self.retryable {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        }
+        .to_owned();
+        let actor = self
+            .context
+            .get("actor")
+            .and_then(|v| sanitize_client_diagnostic_token(v))
+            .unwrap_or_else(|| "control_request".to_owned());
+        let operation = self
+            .context
+            .get("operation")
+            .and_then(|v| sanitize_client_diagnostic_token(v))
+            .unwrap_or_else(|| default_operation.to_owned());
+        let deletion_stage = self
+            .context
+            .get("deletion_stage")
+            .or_else(|| self.context.get("stage"))
+            .and_then(|v| sanitize_client_diagnostic_token(v))
+            .unwrap_or_else(|| default_deletion_stage.to_owned());
+        let phase = self
+            .context
+            .get("phase")
+            .and_then(|v| sanitize_client_diagnostic_token(v))
+            .unwrap_or_else(|| "unknown".to_owned());
+        let deletion_accepted = match self.context.get("deletion_accepted").map(String::as_str) {
+            Some("accepted") => "accepted",
+            Some("not_accepted") => "not_accepted",
+            Some("unknown") => "unknown",
+            _ => default_accepted,
+        }
+        .to_owned();
+        let persistence_certainty = match self
+            .context
+            .get("persistence_certainty")
+            .or_else(|| self.context.get("certainty"))
+            .map(String::as_str)
+        {
+            Some("definitely_not_committed") => "definitely_not_committed",
+            Some("indeterminate") => "indeterminate",
+            Some("committed") => "committed",
+            Some("not_applicable") => "not_applicable",
+            _ => "unknown",
+        }
+        .to_owned();
+
+        let sqlite_code = self
+            .context
+            .get("sqlite_code")
+            .and_then(|v| v.trim().parse::<i32>().ok());
+        let sqlite_extended_code = self
+            .context
+            .get("sqlite_extended_code")
+            .and_then(|v| v.trim().parse::<i32>().ok());
+        let sqlite_code_status = if sqlite_code.is_some() || sqlite_extended_code.is_some() {
+            "present"
+        } else {
+            "missing"
+        }
+        .to_owned();
+        let error_category = self
+            .context
+            .get("error_category")
+            .and_then(|v| sanitize_client_diagnostic_token(v))
+            .unwrap_or_else(|| {
+                if sqlite_code.is_some() || sqlite_extended_code.is_some() {
+                    "sqlite_failure".to_owned()
+                } else {
+                    "unclassified_no_sqlite_code".to_owned()
+                }
+            });
+
+        let mut fields = vec![
+            ("request_id", request_id),
+            ("http_status", self.status_code.to_string()),
+            ("domain", domain),
+            ("code", code),
+            ("retryable", retryable),
+            ("actor", actor),
+            ("operation", operation),
+            ("deletion_stage", deletion_stage),
+            ("phase", phase),
+            ("deletion_accepted", deletion_accepted),
+            ("persistence_certainty", persistence_certainty),
+            ("sqlite_code_status", sqlite_code_status),
+        ];
+        if let Some(primary) = sqlite_code {
+            fields.push(("sqlite_code", primary.to_string()));
+        }
+        if let Some(extended) = sqlite_extended_code {
+            fields.push(("sqlite_extended_code", extended.to_string()));
+        }
+        fields.push(("error_category", error_category));
+        if let Some(missing_evidence) = self
+            .context
+            .get("missing_evidence")
+            .and_then(|v| sanitize_client_diagnostic_token(v))
+        {
+            fields.push(("missing_evidence", missing_evidence));
+        }
+        if let Some(deletion_id) = self
+            .context
+            .get("deletion_id")
+            .and_then(|v| sanitize_client_diagnostic_token(v))
+        {
+            fields.push(("deletion_id", deletion_id));
+        }
+        if let Some(created) = self
+            .context
+            .get("deletion_job_created")
+            .map(String::as_str)
+            .filter(|v| matches!(*v, "true" | "false"))
+        {
+            fields.push(("deletion_job_created", created.to_owned()));
+        }
+        fields
+    }
+
+    pub fn format_sanitized_deletion_diagnostics(
+        &self,
+        default_operation: &'static str,
+        default_deletion_stage: &'static str,
+        default_accepted: &'static str,
+    ) -> String {
+        self.sanitized_deletion_diagnostic_fields(
+            default_operation,
+            default_deletion_stage,
+            default_accepted,
+        )
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ")
     }
 
     fn code_suffix(&self) -> String {
@@ -2881,11 +3129,13 @@ impl LocalClient {
                 .await
                 .with_context(|| format!("failed to send {}", request.path))?;
             let status = response.status();
+            let request_id = request_id_from_headers(response.headers());
             if let Some(origin) = remote_origin.as_ref() {
                 transport_security::reject_redirect_if_present(origin, status, response.headers())?;
             }
             let bytes = read_http_response_body(response, &request.path, self.network).await?;
-            let body = decode_or_error(status.as_u16(), bytes, &request.path)?;
+            let body =
+                decode_or_error_with_request_id(status.as_u16(), bytes, &request.path, request_id)?;
             return serde_json::from_slice(&body).with_context(|| {
                 format!("failed to decode discovery response for {}", request.path)
             });
@@ -3025,11 +3275,12 @@ impl LocalClient {
             })?
             .with_context(|| format!("failed to send {}", request.path))?;
         let status = response.status();
+        let request_id = request_id_from_headers(response.headers());
         if let Some(origin) = remote_origin.as_ref() {
             transport_security::reject_redirect_if_present(origin, status, response.headers())?;
         }
         let bytes = read_http_response_body(response, &request.path, self.network).await?;
-        decode_or_error(status.as_u16(), bytes, &request.path)
+        decode_or_error_with_request_id(status.as_u16(), bytes, &request.path, request_id)
     }
 
     async fn stream_http_events(
@@ -3048,12 +3299,13 @@ impl LocalClient {
             .map_err(|_| anyhow!("timed out opening event stream {}", path))?
             .with_context(|| format!("failed to open event stream {}", path))?;
         let status = response.status();
+        let request_id = request_id_from_headers(response.headers());
         if let Some(origin) = remote_origin.as_ref() {
             transport_security::reject_redirect_if_present(origin, status, response.headers())?;
         }
         if !status.is_success() {
             let bytes = read_http_response_body(response, path, self.network).await?;
-            decode_or_error(status.as_u16(), bytes, path)?;
+            decode_or_error_with_request_id(status.as_u16(), bytes, path, request_id)?;
             unreachable!("decode_or_error returns Ok only for successful responses");
         }
         Ok(LocalEventStream {
@@ -3138,6 +3390,7 @@ impl LocalClient {
             },
         };
         let status = response.status();
+        let request_id = request_id_from_headers(response.headers());
         if let Some(origin) = remote_origin.as_ref() {
             transport_security::reject_redirect_if_present(origin, status, response.headers())?;
         }
@@ -3149,7 +3402,7 @@ impl LocalClient {
             deadline,
         )
         .await?;
-        decode_or_error(status.as_u16(), bytes, &request.path)
+        decode_or_error_with_request_id(status.as_u16(), bytes, &request.path, request_id)
     }
 
     async fn send_tcp_connector_call(
@@ -3374,7 +3627,12 @@ impl LocalClient {
                 ),
             )
         })?;
-        let body = decode_or_error(parsed.status_code, parsed.body, &request.path)?;
+        let body = decode_or_error_with_request_id(
+            parsed.status_code,
+            parsed.body,
+            &request.path,
+            parsed.request_id,
+        )?;
         Ok((body, parsed.framed))
     }
 
@@ -3525,7 +3783,12 @@ impl LocalClient {
         let parsed = parse_http_response(&response).with_context(|| {
             format!("failed to parse {transport} response for {}", request.path)
         })?;
-        decode_or_error(parsed.status_code, parsed.body, &request.path)
+        decode_or_error_with_request_id(
+            parsed.status_code,
+            parsed.body,
+            &request.path,
+            parsed.request_id,
+        )
     }
 
     #[cfg(unix)]
@@ -3579,6 +3842,7 @@ impl LocalClient {
             .with_context(|| format!("failed to parse unix-socket response for {path}"))?;
         if !(200..300).contains(&response.status_code) {
             let status_code = response.status_code;
+            let request_id = response.request_id;
             let content_length = response.content_length;
             let stream = UnixEventStream {
                 stream,
@@ -3589,7 +3853,7 @@ impl LocalClient {
                 eof: false,
             };
             let body = stream.read_error_body(content_length).await?;
-            decode_or_error(status_code, body, path)?;
+            decode_or_error_with_request_id(status_code, body, path, request_id)?;
             unreachable!("decode_or_error returns Ok only for successful responses");
         }
 
@@ -3933,11 +4197,13 @@ impl UnixEventStream {
 
 struct ParsedHttpResponse {
     status_code: u16,
+    request_id: Option<String>,
     body: Vec<u8>,
 }
 
 struct ParsedHttpResponseHead {
     status_code: u16,
+    request_id: Option<String>,
     chunked: bool,
     /// Exact body length advertised by `Content-Length`; unused when `chunked`.
     content_length: Option<usize>,
@@ -4190,6 +4456,7 @@ async fn read_unix_response_head(
     let mut chunked = false;
     let mut content_length = None;
     let mut contract_version = None;
+    let mut request_id = None;
     for line in lines {
         let lower = line.to_ascii_lowercase();
         if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
@@ -4202,11 +4469,17 @@ async fn read_unix_response_head(
             lower.strip_prefix(holon_domain::runtime_event::EVENT_CONTRACT_VERSION_HEADER)
         {
             contract_version = value.trim_start_matches(':').trim().parse::<u32>().ok();
+        } else if line
+            .get(..13)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-request-id:"))
+        {
+            request_id = sanitize_client_request_id(&line[13..]);
         }
     }
 
     Ok(ParsedHttpResponseHead {
         status_code,
+        request_id,
         chunked,
         content_length,
         contract_version: if runtime_contract && (200..300).contains(&status_code) {
@@ -4248,6 +4521,15 @@ fn validate_event_contract_version(version: u32) -> Result<u32> {
 }
 
 fn decode_or_error(status_code: u16, body: Vec<u8>, path: &str) -> Result<Vec<u8>> {
+    decode_or_error_with_request_id(status_code, body, path, None)
+}
+
+fn decode_or_error_with_request_id(
+    status_code: u16,
+    body: Vec<u8>,
+    path: &str,
+    request_id: Option<String>,
+) -> Result<Vec<u8>> {
     if (200..300).contains(&status_code) {
         return Ok(body);
     }
@@ -4277,6 +4559,7 @@ fn decode_or_error(status_code: u16, body: Vec<u8>, path: &str) -> Result<Vec<u8
     Err(LocalHttpError {
         path: path.to_string(),
         status_code,
+        request_id,
         message,
         code,
         hint,
@@ -4307,6 +4590,7 @@ fn classify_remote_connector_send_error(path: &str, err: reqwest::Error) -> Cont
 
 struct ParsedHttpResponseStrict {
     status_code: u16,
+    request_id: Option<String>,
     body: Vec<u8>,
     framed: bool,
 }
@@ -4332,6 +4616,7 @@ fn parse_http_response_strict(buffer: &[u8]) -> Result<ParsedHttpResponseStrict>
         .context("malformed HTTP response: invalid status code")?;
     let mut chunked = false;
     let mut content_length: Option<usize> = None;
+    let mut request_id: Option<String> = None;
     for line in lines {
         let lower = line.to_ascii_lowercase();
         if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
@@ -4342,12 +4627,18 @@ fn parse_http_response_strict(buffer: &[u8]) -> Result<ParsedHttpResponseStrict>
                 .parse::<usize>()
                 .context("malformed HTTP response: invalid Content-Length")?;
             content_length = Some(parsed);
+        } else if line
+            .get(..13)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-request-id:"))
+        {
+            request_id = sanitize_client_request_id(&line[13..]);
         }
     }
 
     if chunked {
         return Ok(ParsedHttpResponseStrict {
             status_code,
+            request_id,
             body: decode_chunked_body(body)?,
             framed: true,
         });
@@ -4363,6 +4654,7 @@ fn parse_http_response_strict(buffer: &[u8]) -> Result<ParsedHttpResponseStrict>
         }
         return Ok(ParsedHttpResponseStrict {
             status_code,
+            request_id,
             body: body[..expected_len].to_vec(),
             framed: true,
         });
@@ -4370,6 +4662,7 @@ fn parse_http_response_strict(buffer: &[u8]) -> Result<ParsedHttpResponseStrict>
 
     Ok(ParsedHttpResponseStrict {
         status_code,
+        request_id,
         body: body.to_vec(),
         framed: false,
     })
@@ -4394,13 +4687,23 @@ fn parse_http_response(buffer: &[u8]) -> Result<ParsedHttpResponse> {
         .ok_or_else(|| anyhow!("malformed HTTP response: missing status code"))?
         .parse::<u16>()
         .context("malformed HTTP response: invalid status code")?;
-    let chunked = lines.any(|line| {
+    let mut chunked = false;
+    let mut request_id = None;
+    for line in lines {
         let lower = line.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
+        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            chunked = true;
+        } else if line
+            .get(..13)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("x-request-id:"))
+        {
+            request_id = sanitize_client_request_id(&line[13..]);
+        }
+    }
 
     Ok(ParsedHttpResponse {
         status_code,
+        request_id,
         body: if chunked {
             decode_chunked_body(body)?
         } else {

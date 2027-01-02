@@ -1501,17 +1501,18 @@ pub async fn delete_agent(
         )
         .await
         .map_err(agent_access_error)?;
+    let resources = state
+        .host
+        .public_deletion_response_resource_counts(
+            &agent_id,
+            &job.deletion_id,
+            identity.incarnation,
+            created,
+        )
+        .map_err(error_response)?;
     Ok(Json(AgentDeletionResponse {
         outcome: holon_domain::AgentDeletionOutcome::from_records(&identity, &job),
-        resources: state
-            .host
-            .runtime_db()
-            .deletion_resource_counts_labeled(
-                "deletion_response.resource_counts",
-                "read_after_submit",
-                &job.deletion_id,
-            )
-            .map_err(error_response)?,
+        resources,
         ok: true,
         created,
         identity: crate::types::AgentIdentityView::from_record(
