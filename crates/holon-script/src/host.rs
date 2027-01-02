@@ -9,8 +9,8 @@ use crate::protocol::{
     WorkerToHostFrame,
 };
 use crate::subprocess::{
-    sample_proc_memory, CancellationToken, ProcMemorySample, WorkerExecutable, WorkerSubprocess,
-    WorkerTransportError,
+    sample_proc_memory, CancellationToken, ProcMemorySample, ReapStatus, WorkerExecutable,
+    WorkerSubprocess, WorkerTransportError,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -143,6 +143,7 @@ pub struct TurnTelemetry {
     pub execution_id: String,
     pub program_version: u64,
     pub worker_pid: Option<u32>,
+    pub worker_reap_status: Option<ReapStatus>,
     pub quickjs_init_us: u64,
     pub cumulative_js_us: u64,
     pub host_total_us: u64,
@@ -201,12 +202,18 @@ pub enum SessionResponsePayload {
     RecoverableError(RecoverableErrorPayload),
 }
 
-/// Rejection error for manual `TurnSession::submit_response` when a duplicate, stale,
-/// cross-execution, out-of-order, or oversized response is presented (does NOT advance Generator).
+/// Rejection error for manual `TurnSession::submit_response`.
+///
+/// Out-of-order, duplicate, cross-execution, or oversized responses do NOT advance the Generator
+/// and do NOT reset the pending ticket's absolute `max_driver_wait_ms` deadline. Submitting an
+/// expired response returns `TicketExpired` after terminating and reaping the session as
+/// `TerminationReason::DriverWaitTimeout`.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ResponseRejectError {
     #[error("execution is already finished or terminated; late response ignored")]
     SessionNotPending,
+    #[error("pending request ticket at step {step_seq} expired after {timeout_ms}ms; session terminated and worker reaped")]
+    TicketExpired { step_seq: u32, timeout_ms: u64 },
     #[error("cross-execution response rejected")]
     ExecutionMismatch,
     #[error("duplicate, stale, or out-of-order response step (expected step {expected_step}, got {actual_step})")]
@@ -224,30 +231,56 @@ pub enum SessionStep {
     Finished(TurnOutcome),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionDriveMode {
+    /// Step-by-step harness API (`ProgramHost::start_session` / `TurnSession::start`) for
+    /// deterministic protocol testing or custom external drivers. Handing a mutating ticket across
+    /// this boundary conservatively forbids default fallback immediately (without inflating
+    /// `mutating_dispatches` until a response is actually accepted).
+    ManualHarness,
+    /// Host-driven automatic turn execution (`ProgramHost::run_turn`).
+    AutomaticDriver,
+}
+
 /// Single-ticket dispatch state preventing duplicate driver dispatches of the same `yield`.
 #[derive(Debug, Clone)]
 enum PendingSlotState {
     None,
-    /// Yielded by worker, waiting to be claimed once for dispatch.
-    ReadyToDispatch(PendingRequestTicket),
+    /// Yielded by worker, waiting to be claimed once for dispatch (or answered via manual harness).
+    ReadyToDispatch {
+        ticket: PendingRequestTicket,
+        side_effect: SideEffectClass,
+        deadline: Instant,
+    },
     /// Claimed once for driver dispatch (`claim_for_dispatch`); can NEVER be dispatched again.
     DispatchedOnce {
         ticket: PendingRequestTicket,
         #[allow(dead_code)]
         side_effect: SideEffectClass,
+        deadline: Instant,
     },
 }
 
 enum ClaimOutcome {
-    Claimed(PendingRequestTicket),
+    Claimed {
+        ticket: PendingRequestTicket,
+        deadline: Instant,
+    },
     Finished(TurnOutcome),
 }
 
-/// Controllable single-turn execution session bound to ONE dedicated Worker subprocess
+/// Low-level controllable single-turn execution session bound to ONE dedicated Worker subprocess
 /// and ONE live QuickJS Generator instance.
+///
+/// Intended for step-by-step protocol testing and custom host driver harnesses; production single-turn
+/// execution should prefer `ProgramHost::run_turn`. Callers of `TurnSession` assume driver responsibility
+/// to respond before each ticket's absolute `max_driver_wait_ms` deadline (invalid/duplicate submissions
+/// never extend the deadline, and expired tickets terminate and reap immediately) and to report uncertain
+/// writes via `report_uncertain_write_outcome`.
 pub struct TurnSession {
     program: Arc<VerifiedProgram>,
     request_nonce: String,
+    drive_mode: SessionDriveMode,
     limits: ScriptLimits,
     permissions: SharedPermissions,
     budget: TurnBudget,
@@ -270,6 +303,29 @@ impl TurnSession {
         budget: TurnBudget,
         cancel: CancellationToken,
     ) -> Self {
+        Self::start_with_mode(
+            executable,
+            program,
+            input,
+            limits,
+            permissions,
+            budget,
+            cancel,
+            SessionDriveMode::ManualHarness,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_mode(
+        executable: &WorkerExecutable,
+        program: Arc<VerifiedProgram>,
+        input: Value,
+        limits: ScriptLimits,
+        permissions: SharedPermissions,
+        budget: TurnBudget,
+        cancel: CancellationToken,
+        drive_mode: SessionDriveMode,
+    ) -> Self {
         let seq = NEXT_EXECUTION_SEQ.fetch_add(1, Ordering::SeqCst);
         let execution_id = format!("turn_exec_{}_v{}", seq, program.version);
         let request_nonce = generate_nonce_hex();
@@ -284,6 +340,7 @@ impl TurnSession {
         let mut session = Self {
             program,
             request_nonce,
+            drive_mode,
             limits,
             permissions,
             budget,
@@ -317,7 +374,7 @@ impl TurnSession {
             return SessionStep::Finished(outcome.clone());
         }
         match &self.pending {
-            PendingSlotState::ReadyToDispatch(ticket)
+            PendingSlotState::ReadyToDispatch { ticket, .. }
             | PendingSlotState::DispatchedOnce { ticket, .. } => {
                 SessionStep::Pending(ticket.clone())
             }
@@ -327,7 +384,8 @@ impl TurnSession {
         }
     }
 
-    /// Force-terminates the active turn and immediately kills & reaps the Worker subprocess.
+    /// Force-terminates the active turn and immediately kills & reaps (or hands off to `DeferredReaper`)
+    /// the Worker subprocess.
     pub fn terminate_immediately(&mut self, reason: TerminationReason) -> TurnOutcome {
         if matches!(
             reason,
@@ -338,7 +396,7 @@ impl TurnSession {
         }
         self.pending = PendingSlotState::None;
         if let Some(mut w) = self.worker.take() {
-            w.kill_and_reap();
+            self.telemetry.worker_reap_status = Some(w.kill_and_reap());
         }
         if let Some(ref existing) = self.finished {
             return existing.clone();
@@ -356,7 +414,8 @@ impl TurnSession {
     }
 
     /// Atomically transitions the single pending ticket from `ReadyToDispatch` -> `DispatchedOnce`,
-    /// evaluating live permissions and side-effect classification on the exact same lock snapshot.
+    /// enforcing the ticket's absolute deadline and evaluating live permissions + side-effect
+    /// classification on the exact same lock snapshot.
     ///
     /// A ticket that has already been claimed (`DispatchedOnce`) can NEVER be claimed a second time.
     fn claim_for_dispatch(&mut self) -> ClaimOutcome {
@@ -371,7 +430,20 @@ impl TurnSession {
 
         let prev = std::mem::replace(&mut self.pending, PendingSlotState::None);
         match prev {
-            PendingSlotState::ReadyToDispatch(ticket) => {
+            PendingSlotState::ReadyToDispatch {
+                ticket,
+                side_effect: initial_side_effect,
+                deadline,
+            } => {
+                if Instant::now() >= deadline {
+                    return ClaimOutcome::Finished(self.terminate_immediately(
+                        TerminationReason::DriverWaitTimeout {
+                            step_seq: ticket.step_seq,
+                            timeout_ms: self.limits.max_driver_wait_ms,
+                        },
+                    ));
+                }
+
                 let auth_class = self
                     .permissions
                     .read()
@@ -385,7 +457,14 @@ impl TurnSession {
                             target,
                         },
                     )),
-                    Ok(side_effect) => {
+                    Ok(live_side_effect) => {
+                        let side_effect = if initial_side_effect == SideEffectClass::Mutating
+                            || live_side_effect == SideEffectClass::Mutating
+                        {
+                            SideEffectClass::Mutating
+                        } else {
+                            SideEffectClass::ReadOnly
+                        };
                         if side_effect == SideEffectClass::Mutating {
                             self.telemetry.mutating_dispatches =
                                 self.telemetry.mutating_dispatches.saturating_add(1);
@@ -394,8 +473,9 @@ impl TurnSession {
                         self.pending = PendingSlotState::DispatchedOnce {
                             ticket: ticket.clone(),
                             side_effect,
+                            deadline,
                         };
-                        ClaimOutcome::Claimed(ticket)
+                        ClaimOutcome::Claimed { ticket, deadline }
                     }
                 }
             }
@@ -431,17 +511,19 @@ impl TurnSession {
 
     /// Delivers the outcome of an already-dispatched driver call (`run_turn`).
     ///
-    /// Re-verifies cancellation and live permission BEFORE reinjecting into QuickJS, and treats
-    /// any oversized/over-depth driver response (including `RecoverableError`) as terminal
-    /// with `fallback_to_default_allowed = false`.
+    /// Precedence order:
+    /// 1. `UncertainWriteOutcome` is NEVER masked by concurrent timeout, cancellation, or
+    ///    permission revocation — it is always reported explicitly with `fallback_to_default_allowed = false`
+    ///    and never reinjected.
+    /// 2. Unified absolute `deadline` re-check before accepting any `Resolve` or `RecoverableError`.
+    /// 3. Cancellation and live permission re-verification before reinjecting into QuickJS.
+    /// 4. Payload size/depth bounds check (`InvalidDriverResponse` forbids fallback).
     fn complete_dispatched_step(&mut self, outcome: DriverDispatchOutcome) -> SessionStep {
-        if self.cancel.is_cancelled() {
-            let out = self.terminate_immediately(TerminationReason::Cancelled);
-            return SessionStep::Finished(out);
-        }
-
         let prev = std::mem::replace(&mut self.pending, PendingSlotState::None);
-        let PendingSlotState::DispatchedOnce { ticket, .. } = prev else {
+        let PendingSlotState::DispatchedOnce {
+            ticket, deadline, ..
+        } = prev
+        else {
             let out = self.terminate_immediately(TerminationReason::ScriptFailure {
                 phase: DiagnosticPhase::TurnStep,
                 kind: WorkerFailureKind::ProtocolViolation,
@@ -450,8 +532,30 @@ impl TurnSession {
             return SessionStep::Finished(out);
         };
 
-        // Re-check live permission right before reinjection/settlement: if revoked while waiting
-        // (e.g., via side_hook before return), do NOT reinject or allow `return yield` to complete!
+        // 1. Known write uncertainty takes highest precedence over timeout, cancel, or revocation!
+        if matches!(outcome, DriverDispatchOutcome::UncertainWriteOutcome { .. }) {
+            self.forbid_default_fallback = true;
+            let out = self.terminate_immediately(TerminationReason::UncertainWriteOutcome {
+                step_seq: ticket.step_seq,
+            });
+            return SessionStep::Finished(out);
+        }
+
+        // 2. Re-check unified absolute driver deadline BEFORE accepting the returned outcome.
+        if Instant::now() >= deadline {
+            let out = self.terminate_immediately(TerminationReason::DriverWaitTimeout {
+                step_seq: ticket.step_seq,
+                timeout_ms: self.limits.max_driver_wait_ms,
+            });
+            return SessionStep::Finished(out);
+        }
+
+        // 3. Re-check cancellation and live permission BEFORE reinjecting/settling.
+        if self.cancel.is_cancelled() {
+            let out = self.terminate_immediately(TerminationReason::Cancelled);
+            return SessionStep::Finished(out);
+        }
+
         let post_wait_auth = self
             .permissions
             .read()
@@ -466,13 +570,7 @@ impl TurnSession {
         }
 
         let outbound_frame = match outcome {
-            DriverDispatchOutcome::UncertainWriteOutcome { .. } => {
-                self.forbid_default_fallback = true;
-                let out = self.terminate_immediately(TerminationReason::UncertainWriteOutcome {
-                    step_seq: ticket.step_seq,
-                });
-                return SessionStep::Finished(out);
-            }
+            DriverDispatchOutcome::UncertainWriteOutcome { .. } => unreachable!(),
             DriverDispatchOutcome::Resolve(val) => {
                 if let Err(proto_err) = validate_value_bounds(&val, &self.limits) {
                     self.forbid_default_fallback = true;
@@ -520,11 +618,47 @@ impl TurnSession {
         self.send_and_advance(outbound_frame)
     }
 
-    /// Manual step-by-step response submission API.
+    /// Explicitly reports an uncertain external write outcome on a manual `TurnSession`.
     ///
-    /// Out-of-order, duplicate, stale, cross-execution, late, or over-bound responses return
-    /// `Err(ResponseRejectError)` WITHOUT consuming the pending ticket or advancing the Generator.
-    /// Cancellation or permission revocation while pending terminates and reaps immediately.
+    /// Takes precedence over concurrent expiry, cancellation, or permission revocation,
+    /// immediately terminates & reaps without reinjection, and forbids default fallback.
+    pub fn report_uncertain_write_outcome(
+        &mut self,
+        execution_id: &str,
+        step_seq: u32,
+        request_id: &str,
+    ) -> Result<TurnOutcome, ResponseRejectError> {
+        if self.finished.is_some() {
+            return Err(ResponseRejectError::SessionNotPending);
+        }
+        let expected = match &self.pending {
+            PendingSlotState::ReadyToDispatch { ticket, .. }
+            | PendingSlotState::DispatchedOnce { ticket, .. } => ticket,
+            PendingSlotState::None => return Err(ResponseRejectError::SessionNotPending),
+        };
+        if execution_id != expected.execution_id {
+            return Err(ResponseRejectError::ExecutionMismatch);
+        }
+        if step_seq != expected.step_seq || request_id != expected.request_id {
+            return Err(ResponseRejectError::StepOrIdMismatch {
+                expected_step: expected.step_seq,
+                actual_step: step_seq,
+            });
+        }
+        self.forbid_default_fallback = true;
+        Ok(self.terminate_immediately(TerminationReason::UncertainWriteOutcome { step_seq }))
+    }
+
+    /// Manual step-by-step response submission API for test harnesses and custom drivers.
+    ///
+    /// - Enforces the pending ticket's fixed absolute `max_driver_wait_ms` deadline BEFORE
+    ///   envelope/bounds checks (so bad/duplicate submissions never extend or reset the timer);
+    ///   expired submissions terminate and reap the session as `DriverWaitTimeout` and return
+    ///   `Err(ResponseRejectError::TicketExpired)`.
+    /// - Non-expired out-of-order, duplicate, cross-execution, or oversized responses return
+    ///   `Err(ResponseRejectError)` WITHOUT consuming the pending ticket or advancing QuickJS.
+    /// - Uses the immutable `SideEffectClass` captured when the ticket was issued (never
+    ///   re-classifying after permission mutations).
     pub fn submit_response(
         &mut self,
         response: SessionResponse,
@@ -533,43 +667,84 @@ impl TurnSession {
             return Err(ResponseRejectError::SessionNotPending);
         }
 
+        let (
+            expected_exec,
+            expected_step,
+            expected_req_id,
+            expected_req,
+            frozen_side_effect,
+            deadline,
+            was_ready,
+        ) = match &self.pending {
+            PendingSlotState::ReadyToDispatch {
+                ticket,
+                side_effect,
+                deadline,
+            } => (
+                ticket.execution_id.clone(),
+                ticket.step_seq,
+                ticket.request_id.clone(),
+                ticket.request.clone(),
+                *side_effect,
+                *deadline,
+                true,
+            ),
+            PendingSlotState::DispatchedOnce {
+                ticket,
+                side_effect,
+                deadline,
+            } => (
+                ticket.execution_id.clone(),
+                ticket.step_seq,
+                ticket.request_id.clone(),
+                ticket.request.clone(),
+                *side_effect,
+                *deadline,
+                false,
+            ),
+            PendingSlotState::None => return Err(ResponseRejectError::SessionNotPending),
+        };
+
+        // 1. Check fixed absolute ticket deadline FIRST so malformed/duplicate calls cannot reset or bypass expiry.
+        if Instant::now() >= deadline {
+            let timeout_ms = self.limits.max_driver_wait_ms;
+            self.terminate_immediately(TerminationReason::DriverWaitTimeout {
+                step_seq: expected_step,
+                timeout_ms,
+            });
+            return Err(ResponseRejectError::TicketExpired {
+                step_seq: expected_step,
+                timeout_ms,
+            });
+        }
+
+        // 2. Check cancellation and live authorization (without retroactively re-classifying side effects).
         if self.cancel.is_cancelled() {
             let out = self.terminate_immediately(TerminationReason::Cancelled);
             return Ok(SessionStep::Finished(out));
         }
 
-        let expected = match &self.pending {
-            PendingSlotState::ReadyToDispatch(t)
-            | PendingSlotState::DispatchedOnce { ticket: t, .. } => t,
-            PendingSlotState::None => return Err(ResponseRejectError::SessionNotPending),
-        };
-
-        // Re-verify live authorization before accepting or reinjecting any pending response:
-        // if revoked while pending, terminate & reap immediately; subsequent late responses get SessionNotPending.
-        let auth_class = self
+        let live_auth = self
             .permissions
             .read()
             .expect("permission policy lock poisoned")
-            .authorize_and_classify(&expected.request);
-        let side_effect = match auth_class {
-            Ok(se) => se,
-            Err(target) => {
-                let step_seq = expected.step_seq;
-                let out = self.terminate_immediately(TerminationReason::PermissionDenied {
-                    step_seq,
-                    target,
-                });
-                return Ok(SessionStep::Finished(out));
-            }
-        };
+            .authorize(&expected_req);
+        if let Err(target) = live_auth {
+            let out = self.terminate_immediately(TerminationReason::PermissionDenied {
+                step_seq: expected_step,
+                target,
+            });
+            return Ok(SessionStep::Finished(out));
+        }
 
-        if response.execution_id != expected.execution_id {
+        // 3. Validate response envelope and payload bounds without consuming the ticket on failure.
+        if response.execution_id != expected_exec {
             return Err(ResponseRejectError::ExecutionMismatch);
         }
 
-        if response.step_seq != expected.step_seq || response.request_id != expected.request_id {
+        if response.step_seq != expected_step || response.request_id != expected_req_id {
             return Err(ResponseRejectError::StepOrIdMismatch {
-                expected_step: expected.step_seq,
+                expected_step,
                 actual_step: response.step_seq,
             });
         }
@@ -605,9 +780,20 @@ impl TurnSession {
             }
         };
 
-        if matches!(self.pending, PendingSlotState::ReadyToDispatch(_))
-            && side_effect == SideEffectClass::Mutating
-        {
+        // 4. Re-check absolute ticket deadline right before accepting and sending the resume frame.
+        if Instant::now() >= deadline {
+            let timeout_ms = self.limits.max_driver_wait_ms;
+            self.terminate_immediately(TerminationReason::DriverWaitTimeout {
+                step_seq: expected_step,
+                timeout_ms,
+            });
+            return Err(ResponseRejectError::TicketExpired {
+                step_seq: expected_step,
+                timeout_ms,
+            });
+        }
+
+        if was_ready && frozen_side_effect == SideEffectClass::Mutating {
             self.telemetry.mutating_dispatches =
                 self.telemetry.mutating_dispatches.saturating_add(1);
             self.forbid_default_fallback = true;
@@ -618,14 +804,17 @@ impl TurnSession {
     }
 
     fn send_and_advance(&mut self, outbound_frame: HostToWorkerFrame) -> SessionStep {
-        let timeout = self.limits.host_step_watchdog_timeout();
+        // Share ONE absolute IPC watchdog deadline across both send and recv (never resetting!).
+        let ipc_timeout = self.limits.host_step_watchdog_timeout();
+        let ipc_timeout_ms = ipc_timeout.as_millis() as u64;
+        let ipc_deadline = Instant::now() + ipc_timeout;
         let cancel = self.cancel.clone();
 
         let send_res = self
             .worker
             .as_mut()
             .expect("active session must hold worker")
-            .send_frame_with_watchdog(&outbound_frame, timeout, &cancel);
+            .send_frame_until_deadline(&outbound_frame, ipc_deadline, ipc_timeout_ms, &cancel);
 
         match send_res {
             Ok(()) => {}
@@ -644,10 +833,18 @@ impl TurnSession {
             .worker
             .as_mut()
             .expect("active session must hold worker")
-            .recv_frame_with_watchdog(timeout, &cancel);
+            .recv_frame_until_deadline(ipc_deadline, ipc_timeout_ms, &cancel);
 
         match recv_res {
             Ok(frame) => {
+                if Instant::now() >= ipc_deadline {
+                    let out = self.terminate_immediately(TerminationReason::WorkerTransport(
+                        WorkerTransportError::StepWatchdogTimeout {
+                            timeout_ms: ipc_timeout_ms,
+                        },
+                    ));
+                    return SessionStep::Finished(out);
+                }
                 self.ingest_worker_frame(frame);
                 self.current_step()
             }
@@ -673,6 +870,11 @@ impl TurnSession {
             return;
         }
 
+        // Share ONE absolute IPC watchdog deadline across bootstrap send + initial worker step + recv!
+        let ipc_timeout = self.limits.host_step_watchdog_timeout();
+        let ipc_timeout_ms = ipc_timeout.as_millis() as u64;
+        let ipc_deadline = Instant::now() + ipc_timeout;
+
         let mut worker = match WorkerSubprocess::spawn(executable, &self.limits) {
             Ok(w) => w,
             Err(err) => {
@@ -690,9 +892,13 @@ impl TurnSession {
             limits: self.limits.clone(),
         };
 
-        let timeout = self.limits.host_step_watchdog_timeout();
-        if let Err(err) = worker.send_frame_with_watchdog(&start_frame, timeout, &self.cancel) {
-            worker.kill_and_reap();
+        if let Err(err) = worker.send_frame_until_deadline(
+            &start_frame,
+            ipc_deadline,
+            ipc_timeout_ms,
+            &self.cancel,
+        ) {
+            self.telemetry.worker_reap_status = Some(worker.kill_and_reap());
             match err {
                 WorkerTransportError::Cancelled => {
                     self.terminate_immediately(TerminationReason::Cancelled);
@@ -704,11 +910,22 @@ impl TurnSession {
             return;
         }
 
-        let frame_res = worker.recv_frame_with_watchdog(timeout, &self.cancel);
+        let frame_res =
+            worker.recv_frame_until_deadline(ipc_deadline, ipc_timeout_ms, &self.cancel);
         self.worker = Some(worker);
 
         match frame_res {
-            Ok(frame) => self.ingest_worker_frame(frame),
+            Ok(frame) => {
+                if Instant::now() >= ipc_deadline {
+                    self.terminate_immediately(TerminationReason::WorkerTransport(
+                        WorkerTransportError::StepWatchdogTimeout {
+                            timeout_ms: ipc_timeout_ms,
+                        },
+                    ));
+                    return;
+                }
+                self.ingest_worker_frame(frame);
+            }
             Err(WorkerTransportError::Cancelled) => {
                 self.terminate_immediately(TerminationReason::Cancelled);
             }
@@ -784,18 +1001,21 @@ impl TurnSession {
                     return;
                 }
 
-                let auth_res = self
+                let auth_class = self
                     .permissions
                     .read()
                     .expect("permission policy lock poisoned")
-                    .authorize(&request);
-                if let Err(target) = auth_res {
-                    self.terminate_immediately(TerminationReason::PermissionDenied {
-                        step_seq,
-                        target,
-                    });
-                    return;
-                }
+                    .authorize_and_classify(&request);
+                let side_effect = match auth_class {
+                    Ok(se) => se,
+                    Err(target) => {
+                        self.terminate_immediately(TerminationReason::PermissionDenied {
+                            step_seq,
+                            target,
+                        });
+                        return;
+                    }
+                };
 
                 if let Err(limit_kind) = self
                     .budget
@@ -808,13 +1028,28 @@ impl TurnSession {
                     return;
                 }
 
+                // When handing a mutating ticket across the manual harness boundary, conservatively
+                // latch `forbid_default_fallback = true` immediately (without inflating actual
+                // `mutating_dispatches`) so subsequent revocation/timeout/cancellation cannot
+                // allow blind default fallback after an external caller received a write ticket.
+                if self.drive_mode == SessionDriveMode::ManualHarness
+                    && side_effect == SideEffectClass::Mutating
+                {
+                    self.forbid_default_fallback = true;
+                }
+
+                let deadline = Instant::now() + self.limits.driver_wait_timeout();
                 self.telemetry.yield_count = next_yield_count;
-                self.pending = PendingSlotState::ReadyToDispatch(PendingRequestTicket {
-                    execution_id,
-                    step_seq,
-                    request_id,
-                    request,
-                });
+                self.pending = PendingSlotState::ReadyToDispatch {
+                    ticket: PendingRequestTicket {
+                        execution_id,
+                        step_seq,
+                        request_id,
+                        request,
+                    },
+                    side_effect,
+                    deadline,
+                };
             }
             WorkerToHostFrame::Completed {
                 execution_id,
@@ -858,7 +1093,7 @@ impl TurnSession {
                 }
 
                 if let Some(mut w) = self.worker.take() {
-                    w.graceful_shutdown_or_kill();
+                    self.telemetry.worker_reap_status = Some(w.graceful_shutdown_or_kill());
                 }
 
                 self.telemetry.host_total_us = self.turn_started_at.elapsed().as_micros() as u64;
@@ -949,6 +1184,12 @@ impl ProgramHost {
             });
         }
 
+        let cancel = CancellationToken::new();
+        // Share ONE absolute IPC watchdog deadline across candidate send + worker validation + recv!
+        let ipc_timeout = self.limits.host_step_watchdog_timeout();
+        let ipc_timeout_ms = ipc_timeout.as_millis() as u64;
+        let ipc_deadline = Instant::now() + ipc_timeout;
+
         let mut worker = WorkerSubprocess::spawn(&self.executable, &self.limits)
             .map_err(CandidateRejectError::WorkerFailure)?;
 
@@ -963,16 +1204,22 @@ impl ProgramHost {
             limits: self.limits.clone(),
         };
 
-        let cancel = CancellationToken::new();
-        let timeout = self.limits.host_step_watchdog_timeout();
         worker
-            .send_frame_with_watchdog(&frame, timeout, &cancel)
+            .send_frame_until_deadline(&frame, ipc_deadline, ipc_timeout_ms, &cancel)
             .map_err(CandidateRejectError::WorkerFailure)?;
 
         let reply = worker
-            .recv_frame_with_watchdog(timeout, &cancel)
+            .recv_frame_until_deadline(ipc_deadline, ipc_timeout_ms, &cancel)
             .map_err(CandidateRejectError::WorkerFailure)?;
-        worker.graceful_shutdown_or_kill();
+        let _ = worker.graceful_shutdown_or_kill();
+
+        if Instant::now() >= ipc_deadline {
+            return Err(CandidateRejectError::WorkerFailure(
+                WorkerTransportError::StepWatchdogTimeout {
+                    timeout_ms: ipc_timeout_ms,
+                },
+            ));
+        }
 
         match reply {
             WorkerToHostFrame::CandidateValid {
@@ -1023,7 +1270,10 @@ impl ProgramHost {
         }
     }
 
-    /// Starts a controllable step-by-step `TurnSession` pinned to the currently active Program version.
+    /// Starts a low-level step-by-step `TurnSession` harness pinned to the currently active Program version.
+    ///
+    /// Intended for step-by-step protocol testing and custom external drivers; callers must submit
+    /// each step response within `max_driver_wait_ms` (expired tickets terminate and reap immediately).
     pub fn start_session(
         &self,
         input: Value,
@@ -1034,7 +1284,7 @@ impl ProgramHost {
         let prog = self
             .active_program()
             .ok_or("no active VerifiedProgram published on ProgramHost")?;
-        Ok(TurnSession::start(
+        Ok(TurnSession::start_with_mode(
             &self.executable,
             prog,
             input,
@@ -1042,12 +1292,14 @@ impl ProgramHost {
             permissions,
             budget,
             cancel,
+            SessionDriveMode::ManualHarness,
         ))
     }
 
-    /// Executes a complete single turn end-to-end against `driver`, owning bounded wait polling,
-    /// mid-wait cancellation and live permission revocation, single-dispatch ticket enforcement,
-    /// and strict post-write / invalid-driver-response non-fallback termination.
+    /// Executes a complete single turn end-to-end against `driver`, owning unified absolute wait
+    /// deadlines (verified before every poll and before accepting any result), mid-wait cancellation
+    /// and live permission revocation, single-dispatch ticket enforcement, and highest-precedence
+    /// `UncertainWriteOutcome` / post-write non-fallback termination.
     pub fn run_turn<D: TurnDriver>(
         &self,
         input: Value,
@@ -1056,31 +1308,39 @@ impl ProgramHost {
         cancel: CancellationToken,
         driver: &mut D,
     ) -> Result<TurnOutcome, &'static str> {
-        let mut session =
-            self.start_session(input, Arc::clone(&permissions), budget, cancel.clone())?;
+        let prog = self
+            .active_program()
+            .ok_or("no active VerifiedProgram published on ProgramHost")?;
+        let mut session = TurnSession::start_with_mode(
+            &self.executable,
+            prog,
+            input,
+            self.limits.clone(),
+            Arc::clone(&permissions),
+            budget,
+            cancel.clone(),
+            SessionDriveMode::AutomaticDriver,
+        );
 
         loop {
-            let ticket = match session.claim_for_dispatch() {
+            let (ticket, deadline) = match session.claim_for_dispatch() {
                 ClaimOutcome::Finished(outcome) => return Ok(outcome),
-                ClaimOutcome::Claimed(ticket) => ticket,
+                ClaimOutcome::Claimed { ticket, deadline } => (ticket, deadline),
             };
 
-            let wait_timeout = self.limits.driver_wait_timeout();
-            let wait_start = Instant::now();
+            if Instant::now() >= deadline {
+                return Ok(
+                    session.terminate_immediately(TerminationReason::DriverWaitTimeout {
+                        step_seq: ticket.step_seq,
+                        timeout_ms: self.limits.max_driver_wait_ms,
+                    }),
+                );
+            }
 
+            let submit_at = Instant::now();
             let dispatch_out =
                 match driver.submit(&ticket.execution_id, ticket.step_seq, &ticket.request) {
-                    DriverSubmission::Ready(out) => {
-                        if wait_start.elapsed() > wait_timeout {
-                            return Ok(session.terminate_immediately(
-                                TerminationReason::DriverWaitTimeout {
-                                    step_seq: ticket.step_seq,
-                                    timeout_ms: self.limits.max_driver_wait_ms,
-                                },
-                            ));
-                        }
-                        out
-                    }
+                    DriverSubmission::Ready(out) => out,
                     DriverSubmission::Pending(mut pending_call) => {
                         loop {
                             if cancel.is_cancelled() {
@@ -1090,8 +1350,6 @@ impl ProgramHost {
                                 );
                             }
 
-                            // Check live permissions while awaiting driver response:
-                            // revocation mid-wait aborts immediately without reinjection or settlement!
                             let live_auth = permissions
                                 .read()
                                 .expect("permission policy lock poisoned")
@@ -1106,12 +1364,9 @@ impl ProgramHost {
                                 ));
                             }
 
-                            let elapsed = wait_start.elapsed();
-                            if let Some(ready_out) = pending_call.poll(elapsed) {
-                                break ready_out;
-                            }
-
-                            if elapsed >= wait_timeout {
+                            // Verify unified absolute deadline BEFORE polling `pending_call`.
+                            let now_before_poll = Instant::now();
+                            if now_before_poll >= deadline {
                                 pending_call.abort();
                                 return Ok(session.terminate_immediately(
                                     TerminationReason::DriverWaitTimeout {
@@ -1121,8 +1376,27 @@ impl ProgramHost {
                                 ));
                             }
 
-                            let remaining = wait_timeout.saturating_sub(elapsed);
-                            thread::sleep(remaining.min(Duration::from_millis(1)));
+                            // Because `now_before_poll < deadline` and `submit_at >= ticket_issued_at`,
+                            // `elapsed_for_poll` is strictly `< max_driver_wait_ms`.
+                            let elapsed_for_poll =
+                                now_before_poll.saturating_duration_since(submit_at);
+                            if let Some(ready_out) = pending_call.poll(elapsed_for_poll) {
+                                break ready_out;
+                            }
+
+                            let now_after_poll = Instant::now();
+                            if now_after_poll >= deadline {
+                                pending_call.abort();
+                                return Ok(session.terminate_immediately(
+                                    TerminationReason::DriverWaitTimeout {
+                                        step_seq: ticket.step_seq,
+                                        timeout_ms: self.limits.max_driver_wait_ms,
+                                    },
+                                ));
+                            }
+
+                            let remaining = deadline.saturating_duration_since(now_after_poll);
+                            thread::sleep(remaining.min(Duration::from_micros(500)));
                         }
                     }
                 };

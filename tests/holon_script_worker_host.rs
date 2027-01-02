@@ -1,5 +1,6 @@
 //! Integration verification that the primary `holon` binary executes its internal
 //! `__holon-script-worker` subcommand as an isolated resident QuickJS Generator worker (#6203).
+#![cfg(unix)]
 
 use holon_script::{
     measure_bounded_worker_costs, probe_pid_state, CancellationToken, CountingFakeDriver,
@@ -319,6 +320,83 @@ fn holon_binary_worker_enforces_review_regressions_end_to_end() {
             high_fd
         );
         assert_reaped(pid);
+    }
+
+    // 6) Exact round-2 counterexamples on real `holon` binary:
+    //    - `max_driver_wait_ms = 5` + `FakeStepRule.delay = 5001us` -> DriverWaitTimeout (never Completed);
+    //    - unmarked tool returning `UncertainWriteOutcome` + `side_hook` revocation -> UncertainWriteOutcome, fallback=false.
+    {
+        let mut tight_limits = ScriptLimits::default();
+        tight_limits.max_driver_wait_ms = 5;
+        let tight_host = ProgramHost::new(holon_worker_executable(), tight_limits);
+        tight_host
+            .publish_candidate(
+                r#"export function* main(self) { return yield self.tool("Op", {}); }"#,
+            )
+            .unwrap();
+
+        let perms_5001 = Arc::new(RwLock::new(PermissionPolicy::allow_all_tools(["Op"])));
+        let mut drv_5001 = CountingFakeDriver::new();
+        drv_5001.push_tool_rule(
+            "Op",
+            FakeStepRule {
+                delay: Duration::from_micros(5_001),
+                side_hook: None,
+                outcome: DriverDispatchOutcome::Resolve(json!("ok")),
+            },
+        );
+        let out_5001 = tight_host
+            .run_turn(
+                json!({}),
+                perms_5001,
+                TurnBudget::default(),
+                CancellationToken::new(),
+                &mut drv_5001,
+            )
+            .unwrap();
+        assert!(matches!(
+            out_5001,
+            TurnOutcome::Terminated {
+                reason: TerminationReason::DriverWaitTimeout {
+                    step_seq: 0,
+                    timeout_ms: 5,
+                },
+                ..
+            }
+        ));
+
+        let perms_unc = Arc::new(RwLock::new(PermissionPolicy::allow_all_tools(["Op"])));
+        let perms_unc_hook = Arc::clone(&perms_unc);
+        let mut drv_unc = CountingFakeDriver::new();
+        drv_unc.push_tool_rule(
+            "Op",
+            FakeStepRule {
+                delay: Duration::ZERO,
+                side_hook: Some(Box::new(move || {
+                    perms_unc_hook.write().unwrap().allowed_tools.remove("Op");
+                })),
+                outcome: DriverDispatchOutcome::UncertainWriteOutcome {
+                    detail: "uncertain".to_string(),
+                },
+            },
+        );
+        let out_unc = tight_host
+            .run_turn(
+                json!({}),
+                perms_unc,
+                TurnBudget::default(),
+                CancellationToken::new(),
+                &mut drv_unc,
+            )
+            .unwrap();
+        assert!(matches!(
+            out_unc,
+            TurnOutcome::Terminated {
+                reason: TerminationReason::UncertainWriteOutcome { step_seq: 0 },
+                fallback_to_default_allowed: false,
+                ..
+            }
+        ));
     }
 }
 

@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use holon_script::{
     measure_bounded_worker_costs, probe_pid_state, BudgetLimitKind, CancellationToken,
     CandidateRejectError, CountingFakeDriver, DiagnosticPhase, DriverDispatchOutcome, FakeStepRule,
@@ -2106,6 +2108,377 @@ sys.stdout.buffer.flush()
                 ..
             })
         ));
+        assert_reaped_eventually(pid);
+    }
+}
+
+#[test]
+fn regression_round2_absolute_deadlines_uncertain_write_precedence_manual_mutating_and_shared_ipc_watchdog(
+) {
+    // 1a. Exact counterexample: `max_driver_wait_ms = 5`, `FakeStepRule.delay = 5001us`
+    //     MUST time out (`DriverWaitTimeout`), NEVER `Completed`!
+    {
+        let mut limits = ScriptLimits::default();
+        limits.max_driver_wait_ms = 5;
+        let host = ProgramHost::new(worker_executable(), limits);
+        host.publish_candidate(
+            r#"export function* main(self) { return yield self.tool("Read", {}); }"#,
+        )
+        .unwrap();
+
+        let perms = Arc::new(RwLock::new(PermissionPolicy::allow_all_tools(["Read"])));
+        let mut drv = CountingFakeDriver::new();
+        drv.push_tool_rule(
+            "Read",
+            FakeStepRule {
+                delay: Duration::from_micros(5_001),
+                side_hook: None,
+                outcome: DriverDispatchOutcome::Resolve(json!({ "ok": true })),
+            },
+        );
+        let out = host
+            .run_turn(
+                json!({}),
+                Arc::clone(&perms),
+                TurnBudget::default(),
+                CancellationToken::new(),
+                &mut drv,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                out,
+                TurnOutcome::Terminated {
+                    reason: TerminationReason::DriverWaitTimeout {
+                        step_seq: 0,
+                        timeout_ms: 5,
+                    },
+                    ..
+                }
+            ),
+            "5001us delay on 5ms deadline must timeout, got {:?}",
+            out
+        );
+
+        // Also verify pre-accept deadline check when a synchronous driver returns `Ready` late (> 5ms):
+        struct LateReadyDriver;
+        impl holon_script::TurnDriver for LateReadyDriver {
+            fn submit(
+                &mut self,
+                _execution_id: &str,
+                _step_seq: u32,
+                _request: &ScriptRequest,
+            ) -> holon_script::DriverSubmission {
+                thread::sleep(Duration::from_millis(8));
+                holon_script::DriverSubmission::Ready(DriverDispatchOutcome::Resolve(json!(true)))
+            }
+        }
+        let out_late_ready = host
+            .run_turn(
+                json!({}),
+                perms,
+                TurnBudget::default(),
+                CancellationToken::new(),
+                &mut LateReadyDriver,
+            )
+            .unwrap();
+        assert!(matches!(
+            out_late_ready,
+            TurnOutcome::Terminated {
+                reason: TerminationReason::DriverWaitTimeout {
+                    step_seq: 0,
+                    timeout_ms: 5,
+                },
+                ..
+            }
+        ));
+    }
+
+    // 1b. Manual `start_session` with `max_driver_wait_ms = 5`:
+    //     - Submitting a bad/duplicate response does NOT reset the 5ms ticket deadline;
+    //     - Submitting after 25ms (or > 5ms) rejects as `TicketExpired`, terminates & reaps!
+    {
+        let mut limits = ScriptLimits::default();
+        limits.max_driver_wait_ms = 5;
+        let host = ProgramHost::new(worker_executable(), limits);
+        host.publish_candidate(
+            r#"export function* main(self) { return yield self.tool("Read", {}); }"#,
+        )
+        .unwrap();
+
+        let perms = Arc::new(RwLock::new(PermissionPolicy::allow_all_tools(["Read"])));
+        let mut session = host
+            .start_session(
+                json!({}),
+                perms,
+                TurnBudget::default(),
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let pid = session.worker_pid().unwrap();
+        let SessionStep::Pending(ticket) = session.current_step() else {
+            panic!("expected pending Read step");
+        };
+
+        // Submit an out-of-order response before expiry: must fail without resetting deadline.
+        let _ = session.submit_response(SessionResponse {
+            execution_id: ticket.execution_id.clone(),
+            step_seq: 99,
+            request_id: ticket.request_id.clone(),
+            payload: SessionResponsePayload::Value(json!(true)),
+        });
+
+        thread::sleep(Duration::from_millis(25));
+        let expired_err = session
+            .submit_response(SessionResponse {
+                execution_id: ticket.execution_id.clone(),
+                step_seq: ticket.step_seq,
+                request_id: ticket.request_id.clone(),
+                payload: SessionResponsePayload::Value(json!({ "late": true })),
+            })
+            .expect_err("25ms late response on 5ms deadline must be rejected");
+        assert_eq!(
+            expired_err,
+            ResponseRejectError::TicketExpired {
+                step_seq: 0,
+                timeout_ms: 5,
+            }
+        );
+        assert!(matches!(
+            session.current_step(),
+            SessionStep::Finished(TurnOutcome::Terminated {
+                reason: TerminationReason::DriverWaitTimeout {
+                    step_seq: 0,
+                    timeout_ms: 5,
+                },
+                ..
+            })
+        ));
+        assert_reaped_eventually(pid);
+
+        // Any subsequent submission after expiry termination gets `SessionNotPending`.
+        assert_eq!(
+            session
+                .submit_response(SessionResponse {
+                    execution_id: ticket.execution_id,
+                    step_seq: ticket.step_seq,
+                    request_id: ticket.request_id,
+                    payload: SessionResponsePayload::Value(json!(true)),
+                })
+                .unwrap_err(),
+            ResponseRejectError::SessionNotPending
+        );
+    }
+
+    // 2a. Unmarked tool returning `UncertainWriteOutcome` while `side_hook` revokes permission
+    //     (or cancels, or crosses `max_driver_wait_ms`) MUST report `UncertainWriteOutcome`
+    //     with `fallback_to_default_allowed = false` — NEVER masked by PermissionDenied/Cancelled/Timeout!
+    {
+        let mut limits = ScriptLimits::default();
+        limits.max_driver_wait_ms = 5;
+        let host = ProgramHost::new(worker_executable(), limits);
+        host.publish_candidate(
+            r#"export function* main(self) { return yield self.tool("UnmarkedWrite", {}); }"#,
+        )
+        .unwrap();
+
+        // Subcase i: `UncertainWriteOutcome` + `side_hook` permission revocation
+        let perms = Arc::new(RwLock::new(PermissionPolicy::allow_all_tools([
+            "UnmarkedWrite",
+        ])));
+        let perms_hook = Arc::clone(&perms);
+        let mut drv = CountingFakeDriver::new();
+        drv.push_tool_rule(
+            "UnmarkedWrite",
+            FakeStepRule {
+                delay: Duration::ZERO,
+                side_hook: Some(Box::new(move || {
+                    perms_hook
+                        .write()
+                        .unwrap()
+                        .allowed_tools
+                        .remove("UnmarkedWrite");
+                })),
+                outcome: DriverDispatchOutcome::UncertainWriteOutcome {
+                    detail: "socket dropped post-request".to_string(),
+                },
+            },
+        );
+        let out = host
+            .run_turn(
+                json!({}),
+                perms,
+                TurnBudget::default(),
+                CancellationToken::new(),
+                &mut drv,
+            )
+            .unwrap();
+        match out {
+            TurnOutcome::Terminated {
+                reason: TerminationReason::UncertainWriteOutcome { step_seq: 0 },
+                fallback_to_default_allowed,
+                telemetry,
+            } => {
+                assert!(
+                    !fallback_to_default_allowed,
+                    "UncertainWriteOutcome must forbid fallback even when permission was concurrently revoked"
+                );
+                assert_reaped_eventually(telemetry.worker_pid.unwrap());
+            }
+            other => panic!(
+                "UncertainWriteOutcome must not be overwritten by PermissionDenied, got {:?}",
+                other
+            ),
+        }
+
+        // Subcase ii: `UncertainWriteOutcome` + concurrent cancellation + deadline expiry
+        let perms2 = Arc::new(RwLock::new(PermissionPolicy::allow_all_tools([
+            "UnmarkedWrite",
+        ])));
+        let cancel = CancellationToken::new();
+        let cancel_hook = cancel.clone();
+        let mut drv2 = CountingFakeDriver::new();
+        drv2.push_tool_rule(
+            "UnmarkedWrite",
+            FakeStepRule {
+                delay: Duration::ZERO,
+                side_hook: Some(Box::new(move || {
+                    thread::sleep(Duration::from_millis(8));
+                    cancel_hook.cancel();
+                })),
+                outcome: DriverDispatchOutcome::UncertainWriteOutcome {
+                    detail: "timeout after write flush".to_string(),
+                },
+            },
+        );
+        let out2 = host
+            .run_turn(json!({}), perms2, TurnBudget::default(), cancel, &mut drv2)
+            .unwrap();
+        assert!(matches!(
+            out2,
+            TurnOutcome::Terminated {
+                reason: TerminationReason::UncertainWriteOutcome { step_seq: 0 },
+                fallback_to_default_allowed: false,
+                ..
+            }
+        ));
+    }
+
+    // 2b. Manual `start_session` with `Save` marked `mutating`:
+    //     Take ticket -> revoke `"Save"` (and even wipe `tool_side_effects`) -> submit response:
+    //     MUST forbid fallback (`fallback_to_default_allowed == false`) AND keep
+    //     `telemetry.mutating_dispatches == 0` (no retroactive re-classification, no inflated count!).
+    {
+        let host = ProgramHost::new(worker_executable(), ScriptLimits::default());
+        host.publish_candidate(
+            r#"export function* main(self) { return yield self.tool("Save", {}); }"#,
+        )
+        .unwrap();
+
+        let perms = Arc::new(RwLock::new(
+            PermissionPolicy::default().with_mutating_tool("Save"),
+        ));
+        let mut sess = host
+            .start_session(
+                json!({}),
+                Arc::clone(&perms),
+                TurnBudget::default(),
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let pid = sess.worker_pid().unwrap();
+        let SessionStep::Pending(ticket) = sess.current_step() else {
+            panic!("expected pending Save step");
+        };
+
+        {
+            let mut guard = perms.write().unwrap();
+            guard.allowed_tools.remove("Save");
+            guard.tool_side_effects.clear();
+        }
+
+        let step = sess
+            .submit_response(SessionResponse {
+                execution_id: ticket.execution_id,
+                step_seq: ticket.step_seq,
+                request_id: ticket.request_id,
+                payload: SessionResponsePayload::Value(json!(true)),
+            })
+            .unwrap();
+        match step {
+            SessionStep::Finished(TurnOutcome::Terminated {
+                reason:
+                    TerminationReason::PermissionDenied {
+                        step_seq: 0,
+                        target: PermissionTarget::Tool,
+                    },
+                fallback_to_default_allowed,
+                telemetry,
+            }) => {
+                assert!(
+                    !fallback_to_default_allowed,
+                    "handing out mutating ticket across manual boundary must conservatively forbid fallback"
+                );
+                assert_eq!(
+                    telemetry.mutating_dispatches, 0,
+                    "must not inflate actual mutating_dispatches count when response was rejected"
+                );
+                assert_reaped_eventually(pid);
+            }
+            other => panic!(
+                "expected PermissionDenied with fallback=false, got {:?}",
+                other
+            ),
+        }
+    }
+
+    // 3d. Shared absolute IPC watchdog deadline across send + recv (never resetting between send and recv):
+    //     Step watchdog = 90ms (45ms + 45ms). Child stalls 55ms before draining 220 KiB stdin
+    //     (so send takes ~55ms < 90ms), then stalls another 55ms before writing stdout
+    //     (each phase < 90ms individually, combined ~110ms > 90ms shared deadline!).
+    {
+        let mut limits = ScriptLimits::default();
+        limits.max_single_js_ms = 45;
+        limits.watchdog_grace_ms = 45; // shared IPC watchdog = 90ms
+
+        let valid_host = ProgramHost::new(worker_executable(), limits.clone());
+        let padded_prog = valid_host
+            .publish_candidate(format!(
+                "export function* main() {{ return \"{}\".length; }}",
+                "w".repeat(80 * 1024)
+            ))
+            .unwrap();
+
+        let slow_two_phase_py = r#"
+import sys, time
+time.sleep(0.055)
+_ = sys.stdin.buffer.read(4096)
+_ = sys.stdin.buffer.read(250000)
+time.sleep(0.055)
+"#;
+        let sess = holon_script::TurnSession::start(
+            &WorkerExecutable::custom("python3", ["-I", "-c", slow_two_phase_py]),
+            padded_prog,
+            json!({ "blob": "z".repeat(160 * 1024) }),
+            limits,
+            Arc::new(RwLock::new(PermissionPolicy::default())),
+            TurnBudget::default(),
+            CancellationToken::new(),
+        );
+        let pid = sess.worker_pid().unwrap();
+        assert!(
+            matches!(
+                sess.current_step(),
+                SessionStep::Finished(TurnOutcome::Terminated {
+                    reason: TerminationReason::WorkerTransport(
+                        WorkerTransportError::StepWatchdogTimeout { timeout_ms: 90 }
+                    ),
+                    ..
+                })
+            ),
+            "shared 90ms IPC watchdog across 55ms send + 55ms recv must timeout, got {:?}",
+            sess.current_step()
+        );
         assert_reaped_eventually(pid);
     }
 }

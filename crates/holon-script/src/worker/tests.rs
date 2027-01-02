@@ -325,3 +325,171 @@ fn post_disarm_final_resume_step_over_cumulative_or_single_budget_rejects_final_
         ));
     }
 }
+
+#[test]
+fn zero_remaining_budget_never_enters_js_and_raw_submillisecond_durations_accumulate_exact_ns() {
+    // 1. Zero `max_single_js_ms` or zero `max_turn_js_ms` must reject BEFORE entering QuickJS
+    //    (even if the source has a syntax error or runtime throw that would otherwise classify differently!).
+    let syntax_bomb = "export function* main( { SYNTAX_BOMB_SHOULD_NOT_EVEN_PARSE";
+
+    let mut zero_single = ScriptLimits::default();
+    zero_single.max_single_js_ms = 0;
+    let cand_zero_single = handle_validate_candidate_with_clock(
+        "c_z1".to_string(),
+        syntax_bomb,
+        &zero_single,
+        ScriptedStepClock::from_durations([]),
+    );
+    assert!(matches!(
+        cand_zero_single,
+        WorkerToHostFrame::CandidateInvalid {
+            kind: WorkerFailureKind::SingleStepCpuTimeout,
+            code: ScriptDiagnosticCode::SingleStepCpuLimitExceeded,
+            ..
+        }
+    ));
+
+    let mut zero_turn = ScriptLimits::default();
+    zero_turn.max_turn_js_ms = 0;
+    let cand_zero_turn = handle_validate_candidate_with_clock(
+        "c_z2".to_string(),
+        syntax_bomb,
+        &zero_turn,
+        ScriptedStepClock::from_durations([]),
+    );
+    assert!(matches!(
+        cand_zero_turn,
+        WorkerToHostFrame::CandidateInvalid {
+            kind: WorkerFailureKind::TurnCpuTimeout,
+            code: ScriptDiagnosticCode::TurnCpuLimitExceeded,
+            ..
+        }
+    ));
+
+    {
+        let mut out = Vec::new();
+        let mut empty_in = Cursor::new(Vec::<u8>::new());
+        let _ = handle_resident_turn_loop_with_clock(
+            "exec_z0".to_string(),
+            "nonce_z0".to_string(),
+            syntax_bomb,
+            json!({}),
+            zero_single,
+            &mut empty_in,
+            &mut out,
+            ScriptedStepClock::from_durations([]),
+        );
+        let frames = decode_all_worker_frames(&out, ScriptLimits::default().step_frame_max_bytes());
+        assert_eq!(frames.len(), 1);
+        assert!(matches!(
+            frames[0],
+            WorkerToHostFrame::Failed {
+                kind: WorkerFailureKind::SingleStepCpuTimeout,
+                code: ScriptDiagnosticCode::SingleStepCpuLimitExceeded,
+                cumulative_js_us: 0,
+                ..
+            }
+        ));
+    }
+
+    // 2. Step 0 consumes the exact 50ms turn budget (leaving 0ns balance) -> Step 1 must NOT enter JS
+    //    (even though Step 1 would throw an uncaught exception if executed!).
+    {
+        let mut exact_limits = ScriptLimits::default();
+        exact_limits.max_single_js_ms = 50;
+        exact_limits.max_turn_js_ms = 50;
+        let exec_id = "exec_exact_zero_rem".to_string();
+        let nonce = "nonce_rem".to_string();
+        let resume_wire = encode_bounded_frame(
+            &HostToWorkerFrame::ResumeValue {
+                execution_id: exec_id.clone(),
+                step_seq: 0,
+                request_id: expected_step_request_id(&exec_id, &nonce, 0),
+                value: json!(1),
+            },
+            exact_limits.step_frame_max_bytes(),
+        )
+        .unwrap();
+        let mut reader = Cursor::new(resume_wire);
+        let mut out = Vec::new();
+        let _ = handle_resident_turn_loop_with_clock(
+            exec_id,
+            nonce,
+            r#"
+            export function* main(self) {
+              yield self.tool("Fetch", {});
+              throw new Error("MUST_NOT_ENTER_JS_WITH_ZERO_REMAINING_BUDGET");
+            }
+            "#,
+            json!({}),
+            exact_limits.clone(),
+            &mut reader,
+            &mut out,
+            ScriptedStepClock::from_durations([Duration::from_millis(50)]),
+        );
+        let frames = decode_all_worker_frames(&out, exact_limits.step_frame_max_bytes());
+        assert_eq!(frames.len(), 2);
+        assert!(matches!(frames[0], WorkerToHostFrame::Yielded { .. }));
+        assert!(matches!(
+            frames[1],
+            WorkerToHostFrame::Failed {
+                kind: WorkerFailureKind::TurnCpuTimeout,
+                code: ScriptDiagnosticCode::TurnCpuLimitExceeded,
+                cumulative_js_us: 50_000,
+                ..
+            }
+        ));
+    }
+
+    // 3. Raw `Duration` sub-millisecond accumulation: `max_turn_js_ms = 1` (1,000us),
+    //    Step 0 = 600us + Step 1 final `return` = 500us -> 1,100us > 1,000us -> `TurnCpuTimeout`!
+    //    (Millisecond-truncated accounting `0ms + 0ms = 0ms` would have missed this.)
+    {
+        let mut subms_limits = ScriptLimits::default();
+        subms_limits.max_single_js_ms = 1;
+        subms_limits.max_turn_js_ms = 1;
+        let exec_id = "exec_subms".to_string();
+        let nonce = "nonce_subms".to_string();
+        let resume_wire = encode_bounded_frame(
+            &HostToWorkerFrame::ResumeValue {
+                execution_id: exec_id.clone(),
+                step_seq: 0,
+                request_id: expected_step_request_id(&exec_id, &nonce, 0),
+                value: json!(9),
+            },
+            subms_limits.step_frame_max_bytes(),
+        )
+        .unwrap();
+        let mut reader = Cursor::new(resume_wire);
+        let mut out = Vec::new();
+        let _ = handle_resident_turn_loop_with_clock(
+            exec_id,
+            nonce,
+            r#"
+            export function* main(self) {
+              const v = yield self.tool("Fetch", {});
+              return { v };
+            }
+            "#,
+            json!({}),
+            subms_limits.clone(),
+            &mut reader,
+            &mut out,
+            ScriptedStepClock::from_durations([
+                Duration::from_micros(600),
+                Duration::from_micros(500),
+            ]),
+        );
+        let frames = decode_all_worker_frames(&out, subms_limits.step_frame_max_bytes());
+        assert_eq!(frames.len(), 2);
+        assert!(matches!(
+            frames[1],
+            WorkerToHostFrame::Failed {
+                kind: WorkerFailureKind::TurnCpuTimeout,
+                code: ScriptDiagnosticCode::TurnCpuLimitExceeded,
+                cumulative_js_us: 1_100,
+                ..
+            }
+        ));
+    }
+}

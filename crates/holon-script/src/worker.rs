@@ -679,6 +679,22 @@ pub(crate) fn handle_validate_candidate_with_clock(
         };
     }
 
+    // Zero budget must NEVER enter QuickJS.
+    if limits.turn_js_timeout().is_zero() {
+        return WorkerToHostFrame::CandidateInvalid {
+            request_id,
+            kind: WorkerFailureKind::TurnCpuTimeout,
+            code: ScriptDiagnosticCode::TurnCpuLimitExceeded,
+        };
+    }
+    if limits.single_js_timeout().is_zero() {
+        return WorkerToHostFrame::CandidateInvalid {
+            request_id,
+            kind: WorkerFailureKind::SingleStepCpuTimeout,
+            code: ScriptDiagnosticCode::SingleStepCpuLimitExceeded,
+        };
+    }
+
     let (rt, ctx, timer, quickjs_init_us) = match init_bounded_runtime_with_clock(limits, clock) {
         Ok(t) => t,
         Err(code) => {
@@ -836,6 +852,36 @@ pub(crate) fn handle_resident_turn_loop_with_clock<R: io::Read, W: io::Write>(
                 worker_pid,
                 kind: WorkerFailureKind::PayloadLimitExceeded,
                 code: ScriptDiagnosticCode::PayloadBoundsExceeded,
+                cumulative_js_us: 0,
+            },
+            step_frame_max,
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    // Zero budget must NEVER enter QuickJS.
+    if limits.turn_js_timeout().is_zero() {
+        let _ = write_bounded_frame(
+            writer,
+            &WorkerToHostFrame::Failed {
+                execution_id: Some(execution_id),
+                worker_pid,
+                kind: WorkerFailureKind::TurnCpuTimeout,
+                code: ScriptDiagnosticCode::TurnCpuLimitExceeded,
+                cumulative_js_us: 0,
+            },
+            step_frame_max,
+        );
+        return ExitCode::SUCCESS;
+    }
+    if limits.single_js_timeout().is_zero() {
+        let _ = write_bounded_frame(
+            writer,
+            &WorkerToHostFrame::Failed {
+                execution_id: Some(execution_id),
+                worker_pid,
+                kind: WorkerFailureKind::SingleStepCpuTimeout,
+                code: ScriptDiagnosticCode::SingleStepCpuLimitExceeded,
                 cumulative_js_us: 0,
             },
             step_frame_max,
@@ -1242,6 +1288,21 @@ pub(crate) fn handle_resident_turn_loop_with_clock<R: io::Read, W: io::Write>(
             );
             return ExitCode::SUCCESS;
         };
+
+        if limits.single_js_timeout().is_zero() {
+            let _ = write_bounded_frame(
+                writer,
+                &WorkerToHostFrame::Failed {
+                    execution_id: Some(execution_id),
+                    worker_pid,
+                    kind: WorkerFailureKind::SingleStepCpuTimeout,
+                    code: ScriptDiagnosticCode::SingleStepCpuLimitExceeded,
+                    cumulative_js_us: cumulative_js.as_micros() as u64,
+                },
+                step_frame_max,
+            );
+            return ExitCode::SUCCESS;
+        }
 
         let step_arm = timer.arm(limits.single_js_timeout(), remaining_turn);
         let step_res: Result<String, CaughtHints> = ctx.with(|ctx| {

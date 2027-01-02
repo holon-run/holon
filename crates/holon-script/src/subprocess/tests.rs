@@ -1,17 +1,28 @@
 use super::{
-    probe_pid_state, reap_with_wait_target, ChildWaitTarget, FdIsolationOptions, ProcessAliveState,
-    WorkerExecutable, WorkerSubprocess, WorkerTransportError,
+    reap_with_wait_target, ChildWaitTarget, FdIsolationOptions, PostSpawnFault, ReapStatus,
+    WorkerExecutable, WorkerSubprocess, WorkerTransportError, DEFAULT_SYNC_REAP_TIMEOUT,
 };
 use crate::limits::ScriptLimits;
-use crate::protocol::{encode_bounded_frame, WorkerToHostFrame};
-use serde_json::json;
-use std::collections::BTreeMap;
 use std::io;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[cfg(unix)]
-use super::{apply_fd_isolation_with_ops, FdSyscallOps};
+use super::{
+    apply_fd_isolation_with_ops, probe_pid_state, sweep_deferred_reaper, FdSyscallOps,
+    ProcessAliveState, LAST_SPAWNED_PID_FOR_TEST,
+};
+#[cfg(unix)]
+use crate::protocol::{encode_bounded_frame, WorkerToHostFrame};
+#[cfg(unix)]
+use serde_json::json;
+#[cfg(unix)]
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
+#[cfg(unix)]
+use std::thread;
+#[cfg(unix)]
+use std::time::Instant;
 
 struct MockWaitTarget {
     outcomes: Vec<io::Result<bool>>,
@@ -24,9 +35,7 @@ impl ChildWaitTarget for MockWaitTarget {
         if self.idx < self.outcomes.len() {
             let res = match &self.outcomes[self.idx] {
                 Ok(v) => Ok(*v),
-                Err(e) => Err(io::Error::from_raw_os_error(
-                    e.raw_os_error().unwrap_or(libc::ECHILD),
-                )),
+                Err(e) => Err(io::Error::from(e.kind())),
             };
             self.idx += 1;
             res
@@ -47,7 +56,7 @@ fn reap_state_marks_reaped_strictly_when_wait_succeeds() {
     let mut stuck = MockWaitTarget {
         outcomes: vec![
             Ok(false),
-            Err(io::Error::from_raw_os_error(libc::EINTR)),
+            Err(io::Error::from(io::ErrorKind::Interrupted)),
             Ok(false),
         ],
         idx: 0,
@@ -71,6 +80,20 @@ fn reap_state_marks_reaped_strictly_when_wait_succeeds() {
     assert!(done_ok);
     assert!(reaped);
     assert_eq!(eventual.kills, 1);
+
+    #[cfg(not(unix))]
+    {
+        let err = WorkerSubprocess::spawn_internal(
+            &WorkerExecutable::custom("worker", ["arg"]),
+            &ScriptLimits::default(),
+            FdIsolationOptions::default(),
+            DEFAULT_SYNC_REAP_TIMEOUT,
+            PostSpawnFault::None,
+        )
+        .err()
+        .expect("non-unix must refuse spawn cleanly");
+        assert_eq!(err, WorkerTransportError::BoundedIoUnsupported);
+    }
 }
 
 #[cfg(unix)]
@@ -139,26 +162,28 @@ fn fd_isolation_degrades_across_high_fds_and_fails_closed_on_unbounded_or_fcntl_
     let opts = FdIsolationOptions::default();
 
     // 1. Degraded to bounded full-range scan (`close_range` + `/proc/self/fd` both unavailable),
-    //    with `hard_ceiling = 4096` and open non-CLOEXEC high FD = 2048 (> 1024!):
-    //    must mark FD 2048 `FD_CLOEXEC` (never stopping at 1024!).
+    //    with `hard_ceiling = 131_072` (> 65,536!) and open non-CLOEXEC high FD = 70_000 (> 65,536!):
+    //    must mark FD 70_000 `FD_CLOEXEC` (never dropping back to 1023 when OPEN_MAX > 65,536!).
     {
         let mut open_fds = BTreeMap::new();
         open_fds.insert(4, 0);
         open_fds.insert(2048, 0);
+        open_fds.insert(70_000, 0);
         let mut ops = FakeUnixFdOps {
             close_range_supported: false,
             proc_fd_supported: false,
-            hard_ceiling: Some(4096),
+            hard_ceiling: Some(131_072),
             open_fds,
             fail_getfd_on: None,
             fail_setfd_on: None,
         };
-        apply_fd_isolation_with_ops(opts, &mut ops).expect("full [3, 4096) scan must succeed");
+        apply_fd_isolation_with_ops(opts, &mut ops).expect("full [3, 131072) scan must succeed");
         assert_ne!(ops.open_fds[&4] & libc::FD_CLOEXEC, 0);
+        assert_ne!(ops.open_fds[&2048] & libc::FD_CLOEXEC, 0);
         assert_ne!(
-            ops.open_fds[&2048] & libc::FD_CLOEXEC,
+            ops.open_fds[&70_000] & libc::FD_CLOEXEC,
             0,
-            "high FD 2048 (> 1024) must receive FD_CLOEXEC"
+            "high FD 70,000 (> 65,536) must receive FD_CLOEXEC"
         );
     }
 
@@ -374,10 +399,14 @@ fn real_subprocess_full_stdout_queue_disconnects_before_join_and_verifies_pid_re
     assert_eq!(probe_pid_state(pid), ProcessAliveState::Alive);
 
     let t0 = Instant::now();
-    let reaped = worker.kill_and_reap();
+    let reap_status = worker.kill_and_reap();
     let elapsed = t0.elapsed();
 
-    assert!(reaped, "kill_and_reap must observe wait success");
+    assert_eq!(
+        reap_status,
+        ReapStatus::Reaped,
+        "kill_and_reap must observe wait success"
+    );
     assert!(worker.is_reaped());
     assert!(
         worker.io_threads_joined(),
@@ -394,4 +423,90 @@ fn real_subprocess_full_stdout_queue_disconnects_before_join_and_verifies_pid_re
         "OS process table entry for child PID {} must be completely reaped",
         pid
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orphan_pid() {
+    let limits = ScriptLimits::default();
+    let sleep_exe = WorkerExecutable::custom("/bin/sleep", ["30"]);
+
+    // 1. Immediate post-spawn custodianship: injected failures at `set_fd_nonblocking`,
+    //    `stdout` reader thread creation, and `stderr` thread creation NEVER panic,
+    //    NEVER block unboundedly, return `SpawnFailed`, and reap the spawned OS PID.
+    for fault in [
+        PostSpawnFault::FailNonblockingSetup,
+        PostSpawnFault::FailStdoutThreadSpawn,
+        PostSpawnFault::FailStderrThreadSpawn,
+    ] {
+        LAST_SPAWNED_PID_FOR_TEST.store(0, Ordering::SeqCst);
+        let res = WorkerSubprocess::spawn_internal(
+            &sleep_exe,
+            &limits,
+            FdIsolationOptions::default(),
+            DEFAULT_SYNC_REAP_TIMEOUT,
+            fault,
+        );
+        let spawned_pid = LAST_SPAWNED_PID_FOR_TEST.load(Ordering::SeqCst);
+        assert!(
+            spawned_pid > 1,
+            "child must have spawned before injected init failure"
+        );
+        assert!(
+            matches!(res, Err(WorkerTransportError::SpawnFailed { .. })),
+            "expected SpawnFailed for {:?}",
+            fault
+        );
+
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < deadline {
+            let _ = sweep_deferred_reaper();
+            if probe_pid_state(spawned_pid) == ProcessAliveState::NotPresent {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            probe_pid_state(spawned_pid),
+            ProcessAliveState::NotPresent,
+            "PID {} leaked after post-spawn fault {:?}",
+            spawned_pid,
+            fault
+        );
+    }
+
+    // 2. Deferred reaping handoff: when synchronous `try_wait()` does not confirm exit
+    //    immediately after `SIGKILL`, `kill_and_reap()` returns `ReapStatus::DeferredToReaper`
+    //    (`is_reaped() == false`), transfers sole `Child` ownership to `DeferredReaper`
+    //    instead of dropping `Child` unreaped, and `DeferredReaper` reaps the PID to `NotPresent`.
+    {
+        let mut worker = WorkerSubprocess::spawn(&sleep_exe, &limits).expect("spawn sleep child");
+        let pid = worker.pid();
+        worker.set_force_defer_sync_reap_for_test();
+
+        let status = worker.kill_and_reap();
+        assert_eq!(status, ReapStatus::DeferredToReaper);
+        assert!(
+            !worker.is_reaped(),
+            "must NOT claim reaped before wait confirms exit"
+        );
+        // Drop `WorkerSubprocess` immediately while `DeferredReaper` owns the `Child`.
+        drop(worker);
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            let pending = sweep_deferred_reaper();
+            if pending == 0 && probe_pid_state(pid) == ProcessAliveState::NotPresent {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(sweep_deferred_reaper(), 0);
+        assert_eq!(
+            probe_pid_state(pid),
+            ProcessAliveState::NotPresent,
+            "sole DeferredReaper must reap PID {} completely",
+            pid
+        );
+    }
 }
