@@ -20,6 +20,8 @@ use crate::{
 use holon_storage::codec::timestamp;
 use tempfile::TempDir;
 
+mod provider_recovery;
+
 fn runtime_db() -> Result<(TempDir, RuntimeDb)> {
     let dir = tempfile::tempdir()?;
     let db = RuntimeDb::open_and_migrate(
