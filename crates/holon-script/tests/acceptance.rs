@@ -1,6 +1,6 @@
 use holon_script::{
     measure_bounded_worker_costs, probe_pid_state, BudgetLimitKind, CancellationToken,
-    CandidateRejectError, CountingFakeDriver, DriverDispatchOutcome, FakeStepRule,
+    CandidateRejectError, CountingFakeDriver, DiagnosticPhase, DriverDispatchOutcome, FakeStepRule,
     PermissionPolicy, PermissionTarget, ProcessAliveState, ProgramHost, ProtocolError,
     RecordedCallKind, ResponseRejectError, ScriptDiagnosticCode, ScriptLimits, ScriptRequest,
     SessionResponse, SessionResponsePayload, SessionStep, TerminationReason, TurnBudget,
@@ -226,6 +226,7 @@ fn resident_multistep_yield_star_local_state_and_recoverable_error_catch_keep_si
         uncaught_out,
         TurnOutcome::Terminated {
             reason: TerminationReason::ScriptFailure {
+                phase: DiagnosticPhase::TurnStep,
                 kind: WorkerFailureKind::UncaughtException,
                 code: ScriptDiagnosticCode::UncaughtJsException,
             },
@@ -1748,6 +1749,133 @@ fn regression_gap3_diagnostics_never_leak_input_model_answer_or_secret_markers()
         )
         .unwrap();
     assert!(!format!("{:?}", out_unc).contains(MARKER));
+
+    // 4. Unexpected wire frames (`host.rs` `publish_candidate` & `ingest_worker_frame`) and
+    //    frame/program `Debug` output must preserve fixed category + `DiagnosticPhase` while
+    //    NEVER including raw frames, source text, payloads, or stacks!
+    {
+        use holon_script::protocol::{encode_bounded_frame, HostToWorkerFrame, WorkerToHostFrame};
+
+        let sample_prog = host
+            .publish_candidate(format!(
+                "export function* main() {{ return \"{}\"; }}",
+                MARKER
+            ))
+            .unwrap();
+        assert!(
+            !format!("{:?}", sample_prog).contains(MARKER),
+            "VerifiedProgram Debug must not dump raw source"
+        );
+
+        let h_frame = HostToWorkerFrame::StartTurn {
+            execution_id: "exec_dbg".to_string(),
+            request_nonce: MARKER.to_string(),
+            source: format!("export function* main() {{ return \"{}\"; }}", MARKER),
+            input: json!({ "secret": MARKER }),
+            limits: ScriptLimits::default(),
+        };
+        assert!(
+            !format!("{:?}", h_frame).contains(MARKER),
+            "HostToWorkerFrame Debug must not dump source/input/nonce"
+        );
+
+        let w_completed = WorkerToHostFrame::Completed {
+            execution_id: MARKER.to_string(),
+            worker_pid: 99,
+            total_yields: 0,
+            value: json!({ "leak": MARKER, "stack": format!("Error: {}\n at main:1:1", MARKER) }),
+            quickjs_init_us: 1,
+            step_js_us: 1,
+            cumulative_js_us: 1,
+            quickjs_heap_bytes: 1,
+        };
+        assert!(
+            !format!("{:?}", w_completed).contains(MARKER),
+            "WorkerToHostFrame Debug must not dump payload"
+        );
+
+        // 4a. Rogue worker emits a turn `Completed` frame carrying `MARKER` during `publish_candidate`:
+        let wire_completed =
+            encode_bounded_frame(&w_completed, ScriptLimits::default().step_frame_max_bytes())
+                .unwrap();
+        let mut octal_completed = String::new();
+        for &b in &wire_completed {
+            use std::fmt::Write;
+            let _ = write!(&mut octal_completed, "\\{:03o}", b);
+        }
+        let rogue_cand_host = ProgramHost::new(
+            WorkerExecutable::custom(
+                "/bin/sh",
+                [
+                    "-c",
+                    &format!("head -c 32 >/dev/null; printf '{}'", octal_completed),
+                ],
+            ),
+            ScriptLimits::default(),
+        );
+        let cand_unexpected = rogue_cand_host
+            .publish_candidate("export function* main() { return 1; }")
+            .unwrap_err();
+        assert_eq!(
+            cand_unexpected,
+            CandidateRejectError::InvalidProgram {
+                phase: DiagnosticPhase::CandidateValidation,
+                kind: WorkerFailureKind::ProtocolViolation,
+                code: ScriptDiagnosticCode::UnexpectedFrameInCandidateValidation,
+            }
+        );
+        let cand_unexpected_diag = format!("{:?} {}", cand_unexpected, cand_unexpected);
+        assert!(!cand_unexpected_diag.contains(MARKER));
+
+        // 4b. Rogue worker emits a `CandidateValid` frame carrying `MARKER` during active turn bootstrap:
+        let w_cand_in_turn = WorkerToHostFrame::CandidateValid {
+            request_id: MARKER.to_string(),
+            worker_pid: 77,
+            quickjs_init_us: 1,
+            validate_js_us: 1,
+            quickjs_heap_bytes: 1,
+        };
+        let wire_cand = encode_bounded_frame(
+            &w_cand_in_turn,
+            ScriptLimits::default().step_frame_max_bytes(),
+        )
+        .unwrap();
+        let mut octal_cand = String::new();
+        for &b in &wire_cand {
+            use std::fmt::Write;
+            let _ = write!(&mut octal_cand, "\\{:03o}", b);
+        }
+        let sess_unexpected = holon_script::TurnSession::start(
+            &WorkerExecutable::custom(
+                "/bin/sh",
+                [
+                    "-c",
+                    &format!("head -c 32 >/dev/null; printf '{}'", octal_cand),
+                ],
+            ),
+            sample_prog,
+            json!({ "in": MARKER }),
+            ScriptLimits::default(),
+            Arc::new(RwLock::new(PermissionPolicy::default())),
+            TurnBudget::default(),
+            CancellationToken::new(),
+        );
+        let rogue_pid = sess_unexpected.worker_pid().unwrap();
+        let step_unexpected = sess_unexpected.current_step();
+        assert!(matches!(
+            step_unexpected,
+            SessionStep::Finished(TurnOutcome::Terminated {
+                reason: TerminationReason::ScriptFailure {
+                    phase: DiagnosticPhase::TurnBootstrap,
+                    kind: WorkerFailureKind::ProtocolViolation,
+                    code: ScriptDiagnosticCode::UnexpectedFrameInActiveTurn,
+                },
+                ..
+            })
+        ));
+        assert!(!format!("{:?}", step_unexpected).contains(MARKER));
+        assert_reaped_eventually(rogue_pid);
+    }
 }
 
 #[test]
@@ -1971,6 +2099,7 @@ sys.stdout.buffer.flush()
             sess.current_step(),
             SessionStep::Finished(TurnOutcome::Terminated {
                 reason: TerminationReason::ScriptFailure {
+                    phase: DiagnosticPhase::TurnBootstrap,
                     kind: WorkerFailureKind::ProtocolViolation,
                     code: ScriptDiagnosticCode::EnvelopeMismatch,
                 },

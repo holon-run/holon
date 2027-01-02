@@ -22,12 +22,13 @@ pub use metrics::{
     measure_bounded_worker_costs, HostCostReport, LatencyDistributionUs, MemoryFootprintSample,
 };
 pub use protocol::{
-    expected_step_request_id, InvalidRequestCode, ProtocolError, RecoverableErrorKind,
-    RecoverableErrorPayload, ScriptDiagnosticCode, ScriptRequest, WorkerFailureKind,
+    expected_step_request_id, DiagnosticPhase, InvalidRequestCode, ProtocolError,
+    RecoverableErrorKind, RecoverableErrorPayload, ScriptDiagnosticCode, ScriptRequest,
+    WorkerFailureKind,
 };
 pub use subprocess::{
     probe_pid_state, sample_proc_memory, CancellationToken, ProcMemorySample, ProcessAliveState,
-    WorkerExecutable, WorkerSubprocess, WorkerTransportError,
+    WorkerExecutable, WorkerSubprocess, WorkerTransportError, MAX_FALLBACK_FD_SCAN,
 };
 pub use worker::{
     maybe_run_from_args_os, maybe_run_internal_worker_from_env, run_stdio_worker,

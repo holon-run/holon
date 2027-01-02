@@ -269,8 +269,39 @@ enum RawStepOut {
     InvalidReturn,
 }
 
-struct JsTimerGate {
+pub(crate) trait WorkerClock: Send + Sync + 'static {
+    fn now_ns(&self) -> u64;
+
+    fn on_disarm_now_ns(&self) -> u64 {
+        self.now_ns()
+    }
+
+    #[cfg(test)]
+    fn simulate_post_step_interrupt_flags(&self) -> (bool, bool) {
+        (false, false)
+    }
+}
+
+pub(crate) struct SystemMonotonicClock {
     epoch: Instant,
+}
+
+impl SystemMonotonicClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+        }
+    }
+}
+
+impl WorkerClock for SystemMonotonicClock {
+    fn now_ns(&self) -> u64 {
+        self.epoch.elapsed().as_nanos().min(u64::MAX as u128 - 1) as u64
+    }
+}
+
+struct JsTimerGate {
+    clock: Arc<dyn WorkerClock>,
     /// `u64::MAX` means QuickJS is idle (no deadline armed).
     deadline_ns: AtomicU64,
     single_step_timed_out: AtomicBool,
@@ -279,9 +310,9 @@ struct JsTimerGate {
 }
 
 impl JsTimerGate {
-    fn new() -> Self {
+    fn with_clock(clock: Arc<dyn WorkerClock>) -> Self {
         Self {
-            epoch: Instant::now(),
+            clock,
             deadline_ns: AtomicU64::new(u64::MAX),
             single_step_timed_out: AtomicBool::new(false),
             turn_total_timed_out: AtomicBool::new(false),
@@ -290,27 +321,37 @@ impl JsTimerGate {
     }
 
     fn now_ns(&self) -> u64 {
-        self.epoch.elapsed().as_nanos().min(u64::MAX as u128 - 1) as u64
+        self.clock.now_ns()
     }
 
-    fn arm(&self, single_budget: Duration, remaining_turn_budget: Duration) -> Instant {
+    fn arm(&self, single_budget: Duration, remaining_turn_budget: Duration) -> u64 {
         self.single_step_timed_out.store(false, Ordering::SeqCst);
         self.turn_total_timed_out.store(false, Ordering::SeqCst);
         let capped_by_turn = remaining_turn_budget < single_budget;
         self.step_capped_by_turn
             .store(capped_by_turn, Ordering::SeqCst);
         let effective = single_budget.min(remaining_turn_budget);
-        let start = Instant::now();
-        let deadline_ns = self
-            .now_ns()
-            .saturating_add(effective.as_nanos().min(u64::MAX as u128 / 2) as u64);
+        let start_ns = self.now_ns();
+        let deadline_ns =
+            start_ns.saturating_add(effective.as_nanos().min(u64::MAX as u128 / 2) as u64);
         self.deadline_ns.store(deadline_ns, Ordering::SeqCst);
-        start
+        start_ns
     }
 
-    fn disarm(&self, step_start: Instant) -> Duration {
+    fn disarm(&self, step_start_ns: u64) -> Duration {
         self.deadline_ns.store(u64::MAX, Ordering::SeqCst);
-        step_start.elapsed()
+        #[cfg(test)]
+        {
+            let (single_flag, turn_flag) = self.clock.simulate_post_step_interrupt_flags();
+            if single_flag {
+                self.single_step_timed_out.store(true, Ordering::SeqCst);
+            }
+            if turn_flag {
+                self.turn_total_timed_out.store(true, Ordering::SeqCst);
+            }
+        }
+        let end_ns = self.clock.on_disarm_now_ns();
+        Duration::from_nanos(end_ns.saturating_sub(step_start_ns))
     }
 
     fn poll_interrupt(&self) -> bool {
@@ -328,6 +369,52 @@ impl JsTimerGate {
         }
         false
     }
+}
+
+/// Settles post-`disarm` single-step and cumulative JS CPU budgets plus interrupt flags.
+///
+/// Must run IMMEDIATELY after `timer.disarm(...)` even when QuickJS returned `Ok(...)`
+/// (e.g., finishing in native/module code or crossing a budget boundary on the final `return`),
+/// so an over-budget step never publishes a candidate version, emits a `Yielded` request,
+/// or accepts a final `Completed` return. Host `watchdog_grace_ms` is solely for kill/reap.
+fn settle_post_disarm_js_budget(
+    step_elapsed: Duration,
+    cumulative_js: Duration,
+    timer: &JsTimerGate,
+    limits: &ScriptLimits,
+) -> Option<(WorkerFailureKind, ScriptDiagnosticCode)> {
+    if timer.turn_total_timed_out.load(Ordering::SeqCst) {
+        return Some((
+            WorkerFailureKind::TurnCpuTimeout,
+            ScriptDiagnosticCode::TurnCpuLimitExceeded,
+        ));
+    }
+    if timer.single_step_timed_out.load(Ordering::SeqCst) {
+        return Some((
+            WorkerFailureKind::SingleStepCpuTimeout,
+            ScriptDiagnosticCode::SingleStepCpuLimitExceeded,
+        ));
+    }
+    if timer.step_capped_by_turn.load(Ordering::SeqCst) && cumulative_js > limits.turn_js_timeout()
+    {
+        return Some((
+            WorkerFailureKind::TurnCpuTimeout,
+            ScriptDiagnosticCode::TurnCpuLimitExceeded,
+        ));
+    }
+    if step_elapsed > limits.single_js_timeout() {
+        return Some((
+            WorkerFailureKind::SingleStepCpuTimeout,
+            ScriptDiagnosticCode::SingleStepCpuLimitExceeded,
+        ));
+    }
+    if cumulative_js > limits.turn_js_timeout() {
+        return Some((
+            WorkerFailureKind::TurnCpuTimeout,
+            ScriptDiagnosticCode::TurnCpuLimitExceeded,
+        ));
+    }
+    None
 }
 
 /// Internal classification signals extracted from QuickJS WITHOUT propagating raw exception text.
@@ -486,15 +573,16 @@ pub fn run_stdio_worker() -> ExitCode {
     }
 }
 
-fn init_bounded_runtime(
+fn init_bounded_runtime_with_clock(
     limits: &ScriptLimits,
+    clock: Arc<dyn WorkerClock>,
 ) -> Result<(Runtime, Context, Arc<JsTimerGate>, u64), ScriptDiagnosticCode> {
     let init_start = Instant::now();
     let rt = Runtime::new().map_err(|_| ScriptDiagnosticCode::HeapMemoryLimitExceeded)?;
     rt.set_memory_limit(limits.js_heap_limit_bytes);
     rt.set_max_stack_size(limits.js_stack_limit_bytes);
 
-    let timer = Arc::new(JsTimerGate::new());
+    let timer = Arc::new(JsTimerGate::with_clock(clock));
     let timer_hook = Arc::clone(&timer);
     rt.set_interrupt_handler(Some(Box::new(move || timer_hook.poll_interrupt())));
 
@@ -568,6 +656,20 @@ fn handle_validate_candidate(
     source: &str,
     limits: &ScriptLimits,
 ) -> WorkerToHostFrame {
+    handle_validate_candidate_with_clock(
+        request_id,
+        source,
+        limits,
+        Arc::new(SystemMonotonicClock::new()),
+    )
+}
+
+pub(crate) fn handle_validate_candidate_with_clock(
+    request_id: String,
+    source: &str,
+    limits: &ScriptLimits,
+    clock: Arc<dyn WorkerClock>,
+) -> WorkerToHostFrame {
     let worker_pid = std::process::id();
     if source.len() > limits.max_program_bytes {
         return WorkerToHostFrame::CandidateInvalid {
@@ -577,7 +679,7 @@ fn handle_validate_candidate(
         };
     }
 
-    let (rt, ctx, timer, quickjs_init_us) = match init_bounded_runtime(limits) {
+    let (rt, ctx, timer, quickjs_init_us) = match init_bounded_runtime_with_clock(limits, clock) {
         Ok(t) => t,
         Err(code) => {
             return WorkerToHostFrame::CandidateInvalid {
@@ -618,6 +720,15 @@ fn handle_validate_candidate(
         })
     });
     let validate_elapsed = timer.disarm(arm_at);
+    if let Some((kind, code)) =
+        settle_post_disarm_js_budget(validate_elapsed, validate_elapsed, &timer, limits)
+    {
+        return WorkerToHostFrame::CandidateInvalid {
+            request_id,
+            kind,
+            code,
+        };
+    }
 
     let raw_check = match eval_res {
         Ok(s) => s,
@@ -676,6 +787,29 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> ExitCode {
+    handle_resident_turn_loop_with_clock(
+        execution_id,
+        request_nonce,
+        source,
+        input,
+        limits,
+        reader,
+        writer,
+        Arc::new(SystemMonotonicClock::new()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_resident_turn_loop_with_clock<R: io::Read, W: io::Write>(
+    execution_id: String,
+    request_nonce: String,
+    source: &str,
+    input: Value,
+    limits: ScriptLimits,
+    reader: &mut R,
+    writer: &mut W,
+    clock: Arc<dyn WorkerClock>,
+) -> ExitCode {
     let worker_pid = std::process::id();
     let step_frame_max = limits.step_frame_max_bytes();
 
@@ -709,7 +843,7 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
         return ExitCode::SUCCESS;
     }
 
-    let (rt, ctx, timer, quickjs_init_us) = match init_bounded_runtime(&limits) {
+    let (rt, ctx, timer, quickjs_init_us) = match init_bounded_runtime_with_clock(&limits, clock) {
         Ok(t) => t,
         Err(code) => {
             let _ = write_bounded_frame(
@@ -788,6 +922,22 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
     });
     let first_elapsed = timer.disarm(arm_at);
     cumulative_js += first_elapsed;
+    if let Some((kind, code)) =
+        settle_post_disarm_js_budget(first_elapsed, cumulative_js, &timer, &limits)
+    {
+        let _ = write_bounded_frame(
+            writer,
+            &WorkerToHostFrame::Failed {
+                execution_id: Some(execution_id),
+                worker_pid,
+                kind,
+                code,
+                cumulative_js_us: cumulative_js.as_micros() as u64,
+            },
+            step_frame_max,
+        );
+        return ExitCode::SUCCESS;
+    }
 
     let (persistent_step_fn, mut current_raw_out) = match init_res {
         Ok(pair) => pair,
@@ -1115,6 +1265,22 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
         let elapsed = timer.disarm(step_arm);
         cumulative_js += elapsed;
         step_js_us = elapsed.as_micros() as u64;
+        if let Some((kind, code)) =
+            settle_post_disarm_js_budget(elapsed, cumulative_js, &timer, &limits)
+        {
+            let _ = write_bounded_frame(
+                writer,
+                &WorkerToHostFrame::Failed {
+                    execution_id: Some(execution_id),
+                    worker_pid,
+                    kind,
+                    code,
+                    cumulative_js_us: cumulative_js.as_micros() as u64,
+                },
+                step_frame_max,
+            );
+            return ExitCode::SUCCESS;
+        }
 
         let raw_next = match step_res {
             Ok(raw) => raw,
@@ -1153,3 +1319,6 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
         current_raw_out = raw_next;
     }
 }
+
+#[cfg(test)]
+mod tests;

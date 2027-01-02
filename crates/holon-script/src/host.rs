@@ -4,8 +4,8 @@ use crate::driver::{
 };
 use crate::limits::ScriptLimits;
 use crate::protocol::{
-    expected_step_request_id, validate_value_bounds, HostToWorkerFrame, ProtocolError,
-    RecoverableErrorPayload, ScriptDiagnosticCode, ScriptRequest, WorkerFailureKind,
+    expected_step_request_id, validate_value_bounds, DiagnosticPhase, HostToWorkerFrame,
+    ProtocolError, RecoverableErrorPayload, ScriptDiagnosticCode, ScriptRequest, WorkerFailureKind,
     WorkerToHostFrame,
 };
 use crate::subprocess::{
@@ -14,6 +14,7 @@ use crate::subprocess::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,7 +66,7 @@ fn generate_nonce_hex() -> String {
 }
 
 /// Validated immutable Program snapshot stored in memory.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct VerifiedProgram {
     pub version: u64,
     pub source: Arc<str>,
@@ -74,12 +75,25 @@ pub struct VerifiedProgram {
     pub validate_js_us: u64,
 }
 
+impl fmt::Debug for VerifiedProgram {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedProgram")
+            .field("version", &self.version)
+            .field("source_bytes", &self.source.len())
+            .field("source_sha256", &self.source_sha256)
+            .field("validate_quickjs_init_us", &self.validate_quickjs_init_us)
+            .field("validate_js_us", &self.validate_js_us)
+            .finish()
+    }
+}
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CandidateRejectError {
     #[error("program source size ({actual} bytes) exceeds max_program_bytes ({max})")]
     SourceTooLarge { actual: usize, max: usize },
-    #[error("candidate failed isolated worker validation ({kind:?} / {code:?})")]
+    #[error("candidate failed isolated worker validation in {phase:?} ({kind:?} / {code:?})")]
     InvalidProgram {
+        phase: DiagnosticPhase,
         kind: WorkerFailureKind,
         code: ScriptDiagnosticCode,
     },
@@ -87,8 +101,8 @@ pub enum CandidateRejectError {
     WorkerFailure(WorkerTransportError),
 }
 
-/// Controlled termination reasons containing only enum codes and numeric step/limit fields
-/// (never raw inputs, model answers, credentials, script error messages, or stack traces).
+/// Controlled termination reasons containing only fixed phase/category enums and numeric fields
+/// (never wire frames, raw inputs, source text, model answers, credentials, or JS stacks).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminationReason {
     Cancelled,
@@ -112,6 +126,7 @@ pub enum TerminationReason {
         error: ProtocolError,
     },
     ScriptFailure {
+        phase: DiagnosticPhase,
         kind: WorkerFailureKind,
         code: ScriptDiagnosticCode,
     },
@@ -389,6 +404,7 @@ impl TurnSession {
                 self.forbid_default_fallback = true;
                 ClaimOutcome::Finished(self.terminate_immediately(
                     TerminationReason::ScriptFailure {
+                        phase: DiagnosticPhase::TurnStep,
                         kind: WorkerFailureKind::ProtocolViolation,
                         code: ScriptDiagnosticCode::EnvelopeMismatch,
                     },
@@ -397,10 +413,19 @@ impl TurnSession {
             }
             PendingSlotState::None => ClaimOutcome::Finished(self.terminate_immediately(
                 TerminationReason::ScriptFailure {
+                    phase: DiagnosticPhase::TurnStep,
                     kind: WorkerFailureKind::ProtocolViolation,
                     code: ScriptDiagnosticCode::EnvelopeMismatch,
                 },
             )),
+        }
+    }
+
+    fn active_turn_phase(&self) -> DiagnosticPhase {
+        if self.telemetry.yield_count == 0 {
+            DiagnosticPhase::TurnBootstrap
+        } else {
+            DiagnosticPhase::TurnStep
         }
     }
 
@@ -418,6 +443,7 @@ impl TurnSession {
         let prev = std::mem::replace(&mut self.pending, PendingSlotState::None);
         let PendingSlotState::DispatchedOnce { ticket, .. } = prev else {
             let out = self.terminate_immediately(TerminationReason::ScriptFailure {
+                phase: DiagnosticPhase::TurnStep,
                 kind: WorkerFailureKind::ProtocolViolation,
                 code: ScriptDiagnosticCode::EnvelopeMismatch,
             });
@@ -730,7 +756,9 @@ impl TurnSession {
                     || step_seq != expected_seq
                     || request_id != expected_req_id
                 {
+                    let phase = self.active_turn_phase();
                     self.terminate_immediately(TerminationReason::ScriptFailure {
+                        phase,
                         kind: WorkerFailureKind::ProtocolViolation,
                         code: ScriptDiagnosticCode::EnvelopeMismatch,
                     });
@@ -738,7 +766,9 @@ impl TurnSession {
                 }
 
                 if request.validate(&self.limits).is_err() {
+                    let phase = self.active_turn_phase();
                     self.terminate_immediately(TerminationReason::ScriptFailure {
+                        phase,
                         kind: WorkerFailureKind::InvalidRequest,
                         code: ScriptDiagnosticCode::InvalidYieldRequest,
                     });
@@ -811,6 +841,7 @@ impl TurnSession {
                     || total_yields != self.telemetry.yield_count
                 {
                     self.terminate_immediately(TerminationReason::ScriptFailure {
+                        phase: DiagnosticPhase::TurnCompletion,
                         kind: WorkerFailureKind::ProtocolViolation,
                         code: ScriptDiagnosticCode::EnvelopeMismatch,
                     });
@@ -819,6 +850,7 @@ impl TurnSession {
 
                 if validate_value_bounds(&value, &self.limits).is_err() {
                     self.terminate_immediately(TerminationReason::ScriptFailure {
+                        phase: DiagnosticPhase::TurnCompletion,
                         kind: WorkerFailureKind::PayloadLimitExceeded,
                         code: ScriptDiagnosticCode::PayloadBoundsExceeded,
                     });
@@ -842,13 +874,16 @@ impl TurnSession {
                 ..
             } => {
                 self.telemetry.cumulative_js_us = cumulative_js_us;
-                self.terminate_immediately(TerminationReason::ScriptFailure { kind, code });
+                let phase = self.active_turn_phase();
+                self.terminate_immediately(TerminationReason::ScriptFailure { phase, kind, code });
             }
             WorkerToHostFrame::CandidateValid { .. }
             | WorkerToHostFrame::CandidateInvalid { .. } => {
+                let phase = self.active_turn_phase();
                 self.terminate_immediately(TerminationReason::ScriptFailure {
+                    phase,
                     kind: WorkerFailureKind::ProtocolViolation,
-                    code: ScriptDiagnosticCode::UnexpectedResumeFrame,
+                    code: ScriptDiagnosticCode::UnexpectedFrameInActiveTurn,
                 });
             }
         }
@@ -965,10 +1000,25 @@ impl ProgramHost {
                 request_id,
                 kind,
                 code,
-            } if request_id == req_id => Err(CandidateRejectError::InvalidProgram { kind, code }),
-            _ => Err(CandidateRejectError::InvalidProgram {
+            } if request_id == req_id => Err(CandidateRejectError::InvalidProgram {
+                phase: DiagnosticPhase::CandidateValidation,
+                kind,
+                code,
+            }),
+            WorkerToHostFrame::CandidateValid { .. }
+            | WorkerToHostFrame::CandidateInvalid { .. } => {
+                Err(CandidateRejectError::InvalidProgram {
+                    phase: DiagnosticPhase::CandidateValidation,
+                    kind: WorkerFailureKind::ProtocolViolation,
+                    code: ScriptDiagnosticCode::EnvelopeMismatch,
+                })
+            }
+            WorkerToHostFrame::Yielded { .. }
+            | WorkerToHostFrame::Completed { .. }
+            | WorkerToHostFrame::Failed { .. } => Err(CandidateRejectError::InvalidProgram {
+                phase: DiagnosticPhase::CandidateValidation,
                 kind: WorkerFailureKind::ProtocolViolation,
-                code: ScriptDiagnosticCode::EnvelopeMismatch,
+                code: ScriptDiagnosticCode::UnexpectedFrameInCandidateValidation,
             }),
         }
     }

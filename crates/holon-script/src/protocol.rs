@@ -1,8 +1,19 @@
 use crate::limits::ScriptLimits;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
+use std::fmt;
 use std::io::{self, Read, Write};
 use thiserror::Error;
+
+/// Fixed execution phase attached to protocol and script diagnostics.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticPhase {
+    CandidateValidation,
+    TurnBootstrap,
+    TurnStep,
+    TurnCompletion,
+}
 
 /// Controlled classification for invalid script-constructed requests (never echoes raw JS data).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -40,6 +51,8 @@ pub enum ScriptDiagnosticCode {
     TopLevelAwaitForbidden,
     UnexpectedInitialFrame,
     UnexpectedResumeFrame,
+    UnexpectedFrameInCandidateValidation,
+    UnexpectedFrameInActiveTurn,
     EnvelopeMismatch,
     MalformedWireFrame,
 }
@@ -172,7 +185,7 @@ pub enum WorkerFailureKind {
     BackgroundJobForbidden,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum HostToWorkerFrame {
     ValidateCandidate {
@@ -202,7 +215,48 @@ pub enum HostToWorkerFrame {
     Shutdown,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl fmt::Debug for HostToWorkerFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ValidateCandidate { source, .. } => f
+                .debug_struct("HostToWorkerFrame::ValidateCandidate")
+                .field("source_bytes", &source.len())
+                .finish(),
+            Self::StartTurn {
+                execution_id,
+                source,
+                ..
+            } => f
+                .debug_struct("HostToWorkerFrame::StartTurn")
+                .field("execution_id", execution_id)
+                .field("source_bytes", &source.len())
+                .finish(),
+            Self::ResumeValue {
+                execution_id,
+                step_seq,
+                ..
+            } => f
+                .debug_struct("HostToWorkerFrame::ResumeValue")
+                .field("execution_id", execution_id)
+                .field("step_seq", step_seq)
+                .finish(),
+            Self::ResumeThrow {
+                execution_id,
+                step_seq,
+                error,
+                ..
+            } => f
+                .debug_struct("HostToWorkerFrame::ResumeThrow")
+                .field("execution_id", execution_id)
+                .field("step_seq", step_seq)
+                .field("error_kind", &error.kind)
+                .finish(),
+            Self::Shutdown => f.write_str("HostToWorkerFrame::Shutdown"),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum WorkerToHostFrame {
     CandidateValid {
@@ -245,6 +299,58 @@ pub enum WorkerToHostFrame {
         code: ScriptDiagnosticCode,
         cumulative_js_us: u64,
     },
+}
+
+impl fmt::Debug for WorkerToHostFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CandidateValid {
+                worker_pid,
+                validate_js_us,
+                ..
+            } => f
+                .debug_struct("WorkerToHostFrame::CandidateValid")
+                .field("worker_pid", worker_pid)
+                .field("validate_js_us", validate_js_us)
+                .finish(),
+            Self::CandidateInvalid { kind, code, .. } => f
+                .debug_struct("WorkerToHostFrame::CandidateInvalid")
+                .field("kind", kind)
+                .field("code", code)
+                .finish(),
+            Self::Yielded {
+                worker_pid,
+                step_seq,
+                request,
+                ..
+            } => f
+                .debug_struct("WorkerToHostFrame::Yielded")
+                .field("worker_pid", worker_pid)
+                .field("step_seq", step_seq)
+                .field("request_kind", &request.kind_name())
+                .finish(),
+            Self::Completed {
+                worker_pid,
+                total_yields,
+                ..
+            } => f
+                .debug_struct("WorkerToHostFrame::Completed")
+                .field("worker_pid", worker_pid)
+                .field("total_yields", total_yields)
+                .finish(),
+            Self::Failed {
+                worker_pid,
+                kind,
+                code,
+                ..
+            } => f
+                .debug_struct("WorkerToHostFrame::Failed")
+                .field("worker_pid", worker_pid)
+                .field("kind", kind)
+                .field("code", code)
+                .finish(),
+        }
+    }
 }
 
 pub fn check_json_depth(val: &Value, max_depth: usize) -> Result<(), ProtocolError> {

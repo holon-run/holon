@@ -173,12 +173,41 @@ fn parse_kib_field(raw: &str) -> Option<u64> {
     raw.split_whitespace().next()?.parse::<u64>().ok()
 }
 
+/// Bounded scan ceiling (`262,144`) for the last-resort Unix `[3, rlim_max)` `fcntl` scan
+/// when neither Linux `close_range(..., CLOSE_RANGE_CLOEXEC)` nor `/proc/self/fd` (`SYS_getdents64`)
+/// is available. If the process's hard FD limit exceeds this ceiling without bulk/directory FD
+/// discovery, `WorkerSubprocess::spawn` fails closed and refuses to start rather than truncating at 1024.
+pub const MAX_FALLBACK_FD_SCAN: u64 = 262_144;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FdIsolationOptions {
+    pub allow_close_range: bool,
+    pub allow_proc_fd: bool,
+    pub max_fallback_scan: u64,
+}
+
+impl Default for FdIsolationOptions {
+    fn default() -> Self {
+        Self {
+            allow_close_range: true,
+            allow_proc_fd: true,
+            max_fallback_scan: MAX_FALLBACK_FD_SCAN,
+        }
+    }
+}
+
 /// Controlled transport errors (only numeric/enum fields; zero raw payloads or stderr text).
+///
+/// Platform support note: full inherited-FD `CLOEXEC` isolation is enforced on Linux (via
+/// `close_range(CLOSE_RANGE_CLOEXEC)` -> `/proc/self/fd` `SYS_getdents64` -> bounded full `RLIMIT_NOFILE`
+/// scan) and on other Unix targets whose hard `RLIMIT_NOFILE <= 262,144`. Targets where full FD
+/// isolation cannot be guaranteed fail closed with `FdIsolationUnsupported` or `SpawnFailed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerTransportError {
     SpawnFailed {
         kind: io::ErrorKind,
     },
+    FdIsolationUnsupported,
     Cancelled,
     StepWatchdogTimeout {
         timeout_ms: u64,
@@ -199,7 +228,7 @@ pub struct WorkerSubprocess {
     pid: u32,
     child: Child,
     stdin_pipe: Option<ChildStdin>,
-    frame_rx: Receiver<Result<WorkerToHostFrame, ProtocolError>>,
+    frame_rx: Option<Receiver<Result<WorkerToHostFrame, ProtocolError>>>,
     reader_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<()>>,
     reaped: bool,
@@ -212,6 +241,25 @@ impl WorkerSubprocess {
         executable: &WorkerExecutable,
         limits: &ScriptLimits,
     ) -> Result<Self, WorkerTransportError> {
+        Self::spawn_with_fd_options(executable, limits, FdIsolationOptions::default())
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn spawn_with_fd_options(
+        _executable: &WorkerExecutable,
+        _limits: &ScriptLimits,
+        _fd_options: FdIsolationOptions,
+    ) -> Result<Self, WorkerTransportError> {
+        // Fail closed on non-Unix targets where full inherited-FD / handle isolation is not implemented.
+        Err(WorkerTransportError::FdIsolationUnsupported)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn spawn_with_fd_options(
+        executable: &WorkerExecutable,
+        limits: &ScriptLimits,
+        fd_options: FdIsolationOptions,
+    ) -> Result<Self, WorkerTransportError> {
         let mut cmd = Command::new(&executable.program);
         cmd.args(&executable.args)
             .env_clear()
@@ -219,26 +267,23 @@ impl WorkerSubprocess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        #[cfg(unix)]
-        {
-            cmd.process_group(0);
-            let parent_pid = unsafe { libc::getpid() };
-            unsafe {
-                cmd.pre_exec(move || {
-                    #[cfg(target_os = "linux")]
-                    {
-                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                            return Err(io::Error::last_os_error());
-                        }
-                        if libc::getppid() != parent_pid {
-                            libc::_exit(137);
-                        }
+        cmd.process_group(0);
+        let parent_pid = unsafe { libc::getpid() };
+        unsafe {
+            cmd.pre_exec(move || {
+                #[cfg(target_os = "linux")]
+                {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(io::Error::last_os_error());
                     }
-                    let _ = parent_pid;
-                    mark_extra_fds_cloexec();
-                    Ok(())
-                });
-            }
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(137);
+                    }
+                }
+                let _ = parent_pid;
+                ensure_extra_fds_cloexec_os(fd_options)?;
+                Ok(())
+            });
         }
 
         let mut child = cmd
@@ -305,7 +350,7 @@ impl WorkerSubprocess {
             pid,
             child,
             stdin_pipe: Some(stdin),
-            frame_rx: rx,
+            frame_rx: Some(rx),
             reader_thread: Some(reader_thread),
             stderr_thread: Some(stderr_thread),
             reaped: false,
@@ -316,6 +361,16 @@ impl WorkerSubprocess {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// Returns `true` strictly after `wait` / `try_wait` has confirmed OS reaping of the child PID.
+    pub fn is_reaped(&self) -> bool {
+        self.reaped
+    }
+
+    #[cfg(test)]
+    pub(crate) fn io_threads_joined(&self) -> bool {
+        self.reader_thread.is_none() && self.stderr_thread.is_none()
     }
 
     /// Sends a frame over non-blocking `stdin` bounded strictly by `timeout` and `cancel`.
@@ -426,7 +481,11 @@ impl WorkerSubprocess {
             }
 
             let wait_slice = (deadline - now).min(poll_quantum);
-            match self.frame_rx.recv_timeout(wait_slice) {
+            let recv_res = match self.frame_rx.as_ref() {
+                Some(rx) => rx.recv_timeout(wait_slice),
+                None => Err(RecvTimeoutError::Disconnected),
+            };
+            match recv_res {
                 Ok(Ok(frame)) => return Ok(frame),
                 Ok(Err(proto_err)) => {
                     self.kill_and_reap();
@@ -464,37 +523,23 @@ impl WorkerSubprocess {
         self.kill_and_reap();
     }
 
-    /// Forcibly terminates the child (and its process group) via `SIGKILL` and reaps it with a bounded wait loop.
-    pub fn kill_and_reap(&mut self) {
+    /// Forcibly terminates the child (and its process group) via `SIGKILL`, disconnects the
+    /// bounded `stdout` channel BEFORE joining reader threads (preventing deadlock when
+    /// `sync_channel(2)` is full), and marks `reaped = true` ONLY when `try_wait()` succeeds.
+    pub fn kill_and_reap(&mut self) -> bool {
         self.stdin_pipe.take();
-        if !self.reaped {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                self.reaped = true;
-            } else {
-                #[cfg(unix)]
-                if self.pid > 1 {
-                    unsafe {
-                        let _ = libc::kill(-(self.pid as i32), libc::SIGKILL);
-                    }
-                }
-                let _ = self.child.kill();
-                let reap_deadline = Instant::now() + Duration::from_millis(500);
-                while Instant::now() < reap_deadline {
-                    if let Ok(Some(_)) = self.child.try_wait() {
-                        self.reaped = true;
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(1));
-                }
-                if !self.reaped {
-                    if let Ok(Some(_)) = self.child.try_wait() {
-                        self.reaped = true;
-                    }
-                }
-            }
-        }
+        // Disconnect receiver FIRST so a `reader_thread` blocked in `tx.send(...)` on a full
+        // 2-slot queue wakes immediately with `SendError` before `join()`.
+        self.frame_rx.take();
+
+        let mut target = RealChildProcess {
+            pid: self.pid,
+            child: &mut self.child,
+        };
+        let _ = reap_with_wait_target(&mut self.reaped, &mut target, Duration::from_millis(500));
+
         if self.reaped {
-            let join_deadline = Instant::now() + Duration::from_millis(25);
+            let join_deadline = Instant::now() + Duration::from_millis(50);
             while Instant::now() < join_deadline {
                 let r_done = self.reader_thread.as_ref().is_none_or(|h| h.is_finished());
                 let e_done = self.stderr_thread.as_ref().is_none_or(|h| h.is_finished());
@@ -518,6 +563,8 @@ impl WorkerSubprocess {
                 let _ = self.stderr_thread.take();
             }
         }
+
+        self.reaped
     }
 
     /// Polls `try_wait()` for up to `grace` after early pipe disconnect; if the child is still
@@ -560,8 +607,69 @@ impl WorkerSubprocess {
 
 impl Drop for WorkerSubprocess {
     fn drop(&mut self) {
-        self.kill_and_reap();
+        let _ = self.kill_and_reap();
     }
+}
+
+pub(crate) trait ChildWaitTarget {
+    fn try_wait_reap(&mut self) -> io::Result<bool>;
+    fn send_sigkill(&mut self);
+}
+
+struct RealChildProcess<'a> {
+    pid: u32,
+    child: &'a mut Child,
+}
+
+impl ChildWaitTarget for RealChildProcess<'_> {
+    fn try_wait_reap(&mut self) -> io::Result<bool> {
+        self.child.try_wait().map(|opt| opt.is_some())
+    }
+
+    fn send_sigkill(&mut self) {
+        #[cfg(unix)]
+        if self.pid > 1 {
+            unsafe {
+                let _ = libc::kill(-(self.pid as i32), libc::SIGKILL);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = self.pid;
+        let _ = self.child.kill();
+    }
+}
+
+/// Sets `*reaped = true` ONLY when `target.try_wait_reap()` returns `Ok(true)`.
+/// If `try_wait_reap` returns `Ok(false)` or `Err(_)` through `timeout`, `*reaped` stays `false`.
+pub(crate) fn reap_with_wait_target<T: ChildWaitTarget>(
+    reaped: &mut bool,
+    target: &mut T,
+    timeout: Duration,
+) -> bool {
+    if *reaped {
+        return true;
+    }
+    if matches!(target.try_wait_reap(), Ok(true)) {
+        *reaped = true;
+        return true;
+    }
+
+    target.send_sigkill();
+    let deadline = Instant::now() + timeout;
+    loop {
+        if matches!(target.try_wait_reap(), Ok(true)) {
+            *reaped = true;
+            return true;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    if matches!(target.try_wait_reap(), Ok(true)) {
+        *reaped = true;
+    }
+    *reaped
 }
 
 fn status_signal(status: &ExitStatus) -> Option<i32> {
@@ -602,33 +710,278 @@ fn poll_fd_writable(fd: libc::c_int, timeout: Duration) {
     }
 }
 
-/// Ensures every inherited file descriptor `>= 3` has `FD_CLOEXEC` set before `execve`.
+/// Abstraction over async-signal-safe FD isolation syscalls so degraded fallback and failure
+/// refusal paths can be unit-tested deterministically alongside real OS subprocess tests.
 #[cfg(unix)]
-unsafe fn mark_extra_fds_cloexec() {
-    #[cfg(target_os = "linux")]
-    {
-        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
-        let rc = libc::syscall(
-            libc::SYS_close_range,
-            3 as libc::c_uint,
-            libc::c_uint::MAX,
-            CLOSE_RANGE_CLOEXEC,
-        );
-        if rc == 0 {
-            return;
-        }
-    }
+pub(crate) trait FdSyscallOps {
+    /// Attempts kernel bulk `close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC)`.
+    /// Returns `Ok(true)` if supported and succeeded, `Ok(false)` if unavailable/rejected so
+    /// caller must fall back to full enumeration.
+    fn try_close_range_cloexec(&mut self) -> io::Result<bool>;
 
-    let max_fd = libc::sysconf(libc::_SC_OPEN_MAX);
-    let upper = if max_fd > 3 && max_fd <= 65_536 {
-        max_fd as libc::c_int
-    } else {
-        1024
-    };
-    for fd in 3..upper {
-        let flags = libc::fcntl(fd, libc::F_GETFD);
-        if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
-            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+    /// Attempts to enumerate every currently open FD `>= 3` (e.g., via Linux `/proc/self/fd`
+    /// `SYS_getdents64` using a stack buffer) and invoke `visit(fd)`.
+    /// Returns `Ok(true)` if full enumeration completed, `Ok(false)` if `/proc/self/fd` is not
+    /// mounted/supported on this target, or `Err(e)` on any `visit(fd)` or read error.
+    fn try_enumerate_open_fds(
+        &mut self,
+        visit: &mut dyn FnMut(&mut Self, libc::c_int) -> io::Result<()>,
+    ) -> io::Result<bool>;
+
+    /// Returns the process's hard FD ceiling (`RLIMIT_NOFILE.rlim_max`), or `None` if unbounded
+    /// (`RLIM_INFINITY`) / unknown.
+    fn query_hard_fd_ceiling(&mut self) -> io::Result<Option<u64>>;
+
+    fn fcntl_getfd(&mut self, fd: libc::c_int) -> io::Result<libc::c_int>;
+
+    fn fcntl_setfd(&mut self, fd: libc::c_int, flags: libc::c_int) -> io::Result<()>;
+}
+
+#[cfg(unix)]
+fn mark_single_fd_cloexec<O: FdSyscallOps>(
+    ops: &mut O,
+    fd: libc::c_int,
+    allow_ebadf: bool,
+) -> io::Result<()> {
+    match ops.fcntl_getfd(fd) {
+        Ok(flags) => {
+            if (flags & libc::FD_CLOEXEC) == 0 {
+                ops.fcntl_setfd(fd, flags | libc::FD_CLOEXEC)?;
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if allow_ebadf && e.raw_os_error() == Some(libc::EBADF) {
+                Ok(())
+            } else {
+                Err(e)
+            }
         }
     }
 }
+
+/// Fail-closed FD `CLOEXEC` isolation for all inherited descriptors `>= 3`.
+///
+/// - Never truncates scans at `1024`.
+/// - Never swallows `fcntl(F_GETFD / F_SETFD)` errors.
+/// - Refuses to start (`Err`) when neither `close_range` nor `/proc/self/fd` succeeds and the
+///   process's hard `RLIMIT_NOFILE` ceiling is unbounded or exceeds `options.max_fallback_scan`.
+#[cfg(unix)]
+pub(crate) fn apply_fd_isolation_with_ops<O: FdSyscallOps>(
+    options: FdIsolationOptions,
+    ops: &mut O,
+) -> io::Result<()> {
+    if options.allow_close_range && ops.try_close_range_cloexec()? {
+        return Ok(());
+    }
+
+    if options.allow_proc_fd {
+        let mut proc_err: Option<io::Error> = None;
+        let enumerated = {
+            let mut visit = |ops_inner: &mut O, fd: libc::c_int| -> io::Result<()> {
+                if fd >= 3 {
+                    // Every FD yielded by `/proc/self/fd` is live in this forked process;
+                    // any `fcntl` failure fails closed immediately.
+                    if let Err(e) = mark_single_fd_cloexec(ops_inner, fd, false) {
+                        proc_err = Some(io::Error::from_raw_os_error(
+                            e.raw_os_error().unwrap_or(libc::EIO),
+                        ));
+                        return Err(e);
+                    }
+                }
+                Ok(())
+            };
+            ops.try_enumerate_open_fds(&mut visit)
+        };
+        if let Some(err) = proc_err {
+            return Err(err);
+        }
+        if enumerated? {
+            return Ok(());
+        }
+    }
+
+    let Some(hard_max) = ops.query_hard_fd_ceiling()? else {
+        return Err(io::Error::from_raw_os_error(libc::EMFILE));
+    };
+    if hard_max <= 3 || hard_max > options.max_fallback_scan || hard_max > (libc::c_int::MAX as u64)
+    {
+        return Err(io::Error::from_raw_os_error(libc::EMFILE));
+    }
+
+    let upper = hard_max as libc::c_int;
+    for fd in 3..upper {
+        mark_single_fd_cloexec(ops, fd, true)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+struct RealUnixFdOps;
+
+#[cfg(unix)]
+impl FdSyscallOps for RealUnixFdOps {
+    fn try_close_range_cloexec(&mut self) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+            let rc = libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            );
+            if rc == 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn try_enumerate_open_fds(
+        &mut self,
+        visit: &mut dyn FnMut(&mut Self, libc::c_int) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            #[repr(align(8))]
+            struct AlignedDirentBuf([u8; 4096]);
+
+            let dir_fd = libc::open(
+                b"/proc/self/fd\0".as_ptr() as *const libc::c_char,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            );
+            if dir_fd < 0 {
+                return Ok(false);
+            }
+
+            let mut buf = AlignedDirentBuf([0u8; 4096]);
+            let mut seen_any = false;
+
+            loop {
+                let nread = libc::syscall(
+                    libc::SYS_getdents64,
+                    dir_fd,
+                    buf.0.as_mut_ptr(),
+                    buf.0.len(),
+                );
+                if nread < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    let _ = libc::close(dir_fd);
+                    return Err(err);
+                }
+                if nread == 0 {
+                    break;
+                }
+
+                let total = nread as usize;
+                let mut pos = 0usize;
+                while pos + 19 < total {
+                    let reclen = u16::from_ne_bytes([buf.0[pos + 16], buf.0[pos + 17]]) as usize;
+                    if reclen < 20 || pos + reclen > total {
+                        let _ = libc::close(dir_fd);
+                        return Err(io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    let name_area = &buf.0[pos + 19..pos + reclen];
+                    let nul = name_area
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(name_area.len());
+                    let name = &name_area[..nul];
+                    pos += reclen;
+
+                    if name == b"." || name == b".." {
+                        continue;
+                    }
+                    seen_any = true;
+                    if name.is_empty() {
+                        let _ = libc::close(dir_fd);
+                        return Err(io::Error::from_raw_os_error(libc::EIO));
+                    }
+
+                    let mut parsed: u64 = 0;
+                    for &b in name {
+                        if !b.is_ascii_digit() {
+                            let _ = libc::close(dir_fd);
+                            return Err(io::Error::from_raw_os_error(libc::EIO));
+                        }
+                        parsed = parsed
+                            .checked_mul(10)
+                            .and_then(|v| v.checked_add((b - b'0') as u64))
+                            .ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
+                    }
+                    if parsed > (libc::c_int::MAX as u64) {
+                        let _ = libc::close(dir_fd);
+                        return Err(io::Error::from_raw_os_error(libc::EIO));
+                    }
+
+                    let fd = parsed as libc::c_int;
+                    if fd >= 3 && fd != dir_fd {
+                        if let Err(e) = visit(self, fd) {
+                            let _ = libc::close(dir_fd);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+
+            let _ = libc::close(dir_fd);
+            return Ok(seen_any);
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = visit;
+            Ok(false)
+        }
+    }
+
+    fn query_hard_fd_ceiling(&mut self) -> io::Result<Option<u64>> {
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if rlim.rlim_max == libc::RLIM_INFINITY || rlim.rlim_cur == libc::RLIM_INFINITY {
+            return Ok(None);
+        }
+        let max_val = (rlim.rlim_max as u64).max(rlim.rlim_cur as u64);
+        if max_val == 0 {
+            return Ok(None);
+        }
+        Ok(Some(max_val))
+    }
+
+    fn fcntl_getfd(&mut self, fd: libc::c_int) -> io::Result<libc::c_int> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(flags)
+        }
+    }
+
+    fn fcntl_setfd(&mut self, fd: libc::c_int, flags: libc::c_int) -> io::Result<()> {
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, flags) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(unix)]
+unsafe fn ensure_extra_fds_cloexec_os(options: FdIsolationOptions) -> io::Result<()> {
+    let mut ops = RealUnixFdOps;
+    apply_fd_isolation_with_ops(options, &mut ops)
+}
+
+#[cfg(test)]
+mod tests;

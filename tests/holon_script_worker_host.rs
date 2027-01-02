@@ -3,9 +3,9 @@
 
 use holon_script::{
     measure_bounded_worker_costs, probe_pid_state, CancellationToken, CountingFakeDriver,
-    DriverDispatchOutcome, FakeStepRule, PermissionPolicy, PermissionTarget, ProcessAliveState,
-    ProgramHost, ProtocolError, ScriptLimits, TerminationReason, TurnBudget, TurnOutcome,
-    WorkerExecutable, WorkerFailureKind,
+    DiagnosticPhase, DriverDispatchOutcome, FakeStepRule, PermissionPolicy, PermissionTarget,
+    ProcessAliveState, ProgramHost, ProtocolError, ScriptDiagnosticCode, ScriptLimits,
+    TerminationReason, TurnBudget, TurnOutcome, WorkerExecutable, WorkerFailureKind,
 };
 use serde_json::json;
 use std::io::Write;
@@ -273,7 +273,53 @@ fn holon_binary_worker_enforces_review_regressions_end_to_end() {
             &mut CountingFakeDriver::new(),
         )
         .unwrap();
+    assert!(matches!(
+        err_marker,
+        TurnOutcome::Terminated {
+            reason: TerminationReason::ScriptFailure {
+                phase: DiagnosticPhase::TurnBootstrap,
+                kind: WorkerFailureKind::UncaughtException,
+                code: ScriptDiagnosticCode::UncaughtJsException,
+            },
+            ..
+        }
+    ));
     assert!(!format!("{:?}", err_marker).contains(MARKER));
+
+    // 5) High-numbered harmless `/dev/null` FD (>= 1500) is closed across `execve` in real `holon` worker.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let null_fd = libc::open(
+            b"/dev/null\0".as_ptr() as *const libc::c_char,
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        );
+        assert!(null_fd >= 0);
+        let high_fd = libc::fcntl(null_fd, libc::F_DUPFD, 1500);
+        let _ = libc::close(null_fd);
+        assert!(high_fd >= 1500);
+
+        let mut sess = host
+            .start_session(
+                json!({}),
+                Arc::new(RwLock::new(
+                    PermissionPolicy::default().with_mutating_tool("Save"),
+                )),
+                TurnBudget::default(),
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let pid = sess.worker_pid().unwrap();
+        let child_fd_path = format!("/proc/{}/fd/{}", pid, high_fd);
+        let leaked = std::path::Path::new(&child_fd_path).exists();
+        let _ = sess.terminate_immediately(TerminationReason::Cancelled);
+        let _ = libc::close(high_fd);
+        assert!(
+            !leaked,
+            "real holon worker must not inherit high FD {}",
+            high_fd
+        );
+        assert_reaped(pid);
+    }
 }
 
 #[test]
