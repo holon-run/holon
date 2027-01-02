@@ -40,7 +40,13 @@
 
 ## Authoritative Reference & Schemas
 
-- [CLI Reference](https://holon.run/reference/cli.md): Verified `holon` command-line tree and flags.
+- [CLI Reference](https://holon.run/reference/cli.md): Command tree and links to workflows and options.
+- [CLI: agents](https://holon.run/reference/cli-agents.md): Create, message, and observe agents.
+- [CLI: tasks](https://holon.run/reference/cli-tasks.md): Inspect queues, manage tasks and work items, and set timers.
+- [CLI: workspaces](https://holon.run/reference/cli-workspace.md): Attach workspaces and manage worktrees.
+- [CLI: connectors and Inbox](https://holon.run/reference/cli-connectors.md): Grant access, call tools, and subscribe to events.
+- [CLI: runtime](https://holon.run/reference/cli-runtime.md): Manage the daemon, serve HTTP, and connect to a remote runtime.
+- [CLI: models and configuration](https://holon.run/reference/cli-models.md): Configure providers and credentials, inspect settings, and search memory.
 - [Configuration Reference](https://holon.run/reference/configuration.md): `config.json` schema, credentials, and environment variables.
 - [HTTP Control Plane](https://holon.run/reference/http-control-plane.md): REST endpoints, auth tokens, and SSE/payload contracts.
 - [OpenAPI 3.1 Specification](https://holon.run/reference/openapi.json): Machine-readable HTTP control plane OpenAPI schema.

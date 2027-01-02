@@ -43,7 +43,31 @@ baselines are refreshed from source instead of edited here.
 <!-- INDEX:START -->
 
 - [CLI reference](./cli.md)
-  Holon's command-line interface — verified against holon --help (v0.61.0).
+  Find commands, flags, and examples by task. The command tree is based on v0.61.0.
+  <!-- mdorigin:index kind=article -->
+
+- [CLI: Agents](./cli-agents.md)
+  CLI commands and key flags for creating, discovering, running, observing, messaging, and managing Holon agents.
+  <!-- mdorigin:index kind=article -->
+
+- [CLI: Tasks, queues, and timers](./cli-tasks.md)
+  CLI commands for agent queues, background tasks, WorkItems, timers, and multi-turn runs.
+  <!-- mdorigin:index kind=article -->
+
+- [CLI: Workspaces and worktrees](./cli-workspace.md)
+  CLI commands for inspecting and switching agent workspaces and managing worktrees.
+  <!-- mdorigin:index kind=article -->
+
+- [CLI: Connectors, events, and inbox](./cli-connectors.md)
+  CLI commands for connector configuration and packages, runtime events, agent inbox operations, and connector tool calls.
+  <!-- mdorigin:index kind=article -->
+
+- [CLI: Runtime, daemon, and profiles](./cli-runtime.md)
+  CLI commands and key flags for connection profiles, remote CLI access, daemon management, the HTTP server, TUI, and debug utilities.
+  <!-- mdorigin:index kind=article -->
+
+- [CLI: Models, configuration, and memory](./cli-models.md)
+  CLI commands for model selection, providers, credentials, runtime configuration, onboarding, memory search, and offline manuals.
   <!-- mdorigin:index kind=article -->
 
 - [CLI contract inventory](./cli-contract-inventory.md)
