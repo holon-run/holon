@@ -40,6 +40,7 @@ pub(crate) use holon_storage::agent_message_delivery::{
     exhausted_chain_limit_tx, insert_delivery_tx,
 };
 
+mod provider_recovery_routes;
 mod remote;
 mod replies;
 #[cfg(test)]
@@ -61,24 +62,162 @@ pub(crate) struct ResolvedAgentMessageReplyContext {
 // A projection of canonical admission evidence, never a second routing ledger.
 struct ReplyRouteRegistry {
     remote: Vec<AgentMessageDeliveryRecord>,
+    inherited_remote_count: usize,
     activation_id: String,
     turn_id: String,
+    admitted_input_ids: BTreeSet<String>,
     routes: Vec<AgentMessageRoutingContext>,
     latest_input_routed: bool,
 }
 
 #[derive(serde::Deserialize)]
 struct ReplyRouteExecutionState {
+    status: AgentStatus,
     current_turn_id: Option<String>,
     current_execution_binding: Option<crate::types::WorkItemExecutionBinding>,
 }
 
-fn invalid_reply_context(reason: &str) -> anyhow::Error {
+fn invalid_reply_context_with_hint(reason: &str, hint: impl Into<String>) -> anyhow::Error {
     RuntimeError::policy("agent_reply_context_invalid", reason)
-        .with_recovery_hint(
-            "select a runtime-provided message ID admitted in the current live turn",
-        )
+        .with_recovery_hint(hint)
         .into()
+}
+
+fn invalid_reply_context(reason: &str) -> anyhow::Error {
+    invalid_reply_context_with_hint(
+        reason,
+        "select a runtime-provided message ID admitted in the current live turn",
+    )
+}
+
+fn invalid_reply_context_no_execution(reason: &str) -> anyhow::Error {
+    invalid_reply_context_with_hint(
+        reason,
+        "retry only from an active turn with a live canonical execution; no eligible local reply_context_id is available",
+    )
+}
+
+fn eligible_local_routes_recovery_hint(routes: &[AgentMessageRoutingContext]) -> String {
+    if routes.is_empty() {
+        "no eligible local reply_context_id in this turn".into()
+    } else {
+        let ids = routes
+            .iter()
+            .map(|route| route.message_id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("eligible local reply_context_id in this turn: {ids}")
+    }
+}
+
+pub(super) fn foreign_turn_bound_tx(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    turn_id: &str,
+) -> Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turn_records WHERE turn_id = ?1)
+             OR EXISTS(SELECT 1 FROM execution_protocol_attempts
+                       WHERE agent_id = ?2
+                         AND json_extract(payload_json, '$.turn_id') = ?1)",
+        params![turn_id, agent_id],
+        |row| row.get::<_, bool>(0),
+    )
+    .map_err(Into::into)
+}
+
+fn batch_ingress_admits_reply_source(
+    tx: &Transaction<'_>,
+    turn: &TurnRecord,
+    activation_id: &str,
+    message: &MessageEnvelope,
+    is_live_batch: bool,
+) -> Result<bool> {
+    let Some(ingress_turn_id) = message.turn_id.as_deref() else {
+        return Ok(true);
+    };
+    if ingress_turn_id == turn.turn_id {
+        return Ok(true);
+    }
+    // Enqueue assigns an ingress turn ID before execution. A batched follower
+    // still needs its real accepted delivery, not just a copied input ID.
+    let delivery = delivery_by_message_id_tx(tx, &message.id)?;
+    if delivery.is_none_or(|delivery| {
+        delivery.target_agent_id != message.agent_id
+            || delivery.message_id.as_deref() != Some(message.id.as_str())
+            || delivery.outcome != AgentMessageDeliveryOutcome::Accepted
+            || (is_live_batch && delivery.accepted_at.is_none())
+            || !((delivery.activation_id.is_none() && delivery.turn_id.is_none())
+                || (is_live_batch
+                    && delivery.activation_id.as_deref() == Some(activation_id)
+                    && delivery.turn_id.as_deref() == Some(turn.turn_id.as_str())))
+            || delivery.routing_context != message.routing_context
+    }) {
+        return Ok(false);
+    }
+    Ok(!foreign_turn_bound_tx(
+        tx,
+        &message.agent_id,
+        ingress_turn_id,
+    )?)
+}
+
+pub(super) fn idle_batch_admits_reply_source(
+    tx: &Transaction<'_>,
+    turn: &TurnRecord,
+    activation_id: &str,
+    anchor_id: &str,
+    message: &MessageEnvelope,
+    require_recovery_structure: bool,
+) -> Result<bool> {
+    if !turn.input_message_ids.contains(&message.id) {
+        return Ok(false);
+    }
+    let Some(batch) = turn.idle_input_batch.as_ref() else {
+        return Ok(false);
+    };
+    let structure_ok = if require_recovery_structure {
+        batch.activation_id.as_deref() == Some(activation_id)
+            && batch.anchor_message_id == anchor_id
+            && batch.items.first().map(|item| item.message_id.as_str()) == Some(anchor_id)
+    } else {
+        batch
+            .activation_id
+            .as_deref()
+            .is_none_or(|batch_activation| batch_activation == activation_id)
+            && batch.anchor_message_id == anchor_id
+            && batch.items.iter().any(|item| item.message_id == anchor_id)
+    };
+    if !structure_ok
+        || !batch.items.iter().any(|item| {
+            item.message_id == message.id && item.source_ref == format!("message:{}", message.id)
+        })
+    {
+        return Ok(false);
+    }
+    batch_ingress_admits_reply_source(tx, turn, activation_id, message, false)
+}
+
+pub(super) fn live_batch_admits_reply_source(
+    tx: &Transaction<'_>,
+    turn: &TurnRecord,
+    activation_id: &str,
+    message: &MessageEnvelope,
+) -> Result<bool> {
+    if !turn.input_message_ids.contains(&message.id) {
+        return Ok(false);
+    }
+    let admitted_in_batch = turn.live_input_batches.iter().any(|batch| {
+        batch.activation_id == activation_id
+            && batch.items.iter().any(|item| {
+                item.message_id == message.id
+                    && item.source_ref == format!("message:{}", message.id)
+            })
+    });
+    if !admitted_in_batch {
+        return Ok(false);
+    }
+    batch_ingress_admits_reply_source(tx, turn, activation_id, message, true)
 }
 
 fn batch_admits_reply_source(
@@ -87,55 +226,19 @@ fn batch_admits_reply_source(
     activation_id: &str,
     anchor_id: &str,
     message: &MessageEnvelope,
+    require_recovery_structure: bool,
 ) -> Result<bool> {
-    let idle_admitted = turn.idle_input_batch.as_ref().is_some_and(|batch| {
-        batch.anchor_message_id == anchor_id
-            && batch.items.iter().any(|item| item.message_id == anchor_id)
-            && batch.items.iter().any(|item| {
-                item.message_id == message.id
-                    && item.source_ref == format!("message:{}", message.id)
-            })
-    });
-    let live_admitted = turn.live_input_batches.iter().any(|batch| {
-        batch.activation_id == activation_id
-            && batch.items.iter().any(|item| {
-                item.message_id == message.id
-                    && item.source_ref == format!("message:{}", message.id)
-            })
-    });
-    if !turn.input_message_ids.contains(&message.id) || !(idle_admitted || live_admitted) {
-        return Ok(false);
-    }
-    let Some(ingress_turn_id) = message.turn_id.as_deref() else {
-        return Ok(true);
-    };
-    if ingress_turn_id == turn.turn_id {
+    if idle_batch_admits_reply_source(
+        tx,
+        turn,
+        activation_id,
+        anchor_id,
+        message,
+        require_recovery_structure,
+    )? {
         return Ok(true);
     }
-    // Enqueue assigns an ingress turn ID before execution. A live follower
-    // still needs its real accepted delivery, not just a copied input ID.
-    let delivery = delivery_by_message_id_tx(tx, &message.id)?;
-    if delivery.is_none_or(|delivery| {
-        delivery.target_agent_id != message.agent_id
-            || delivery.message_id.as_deref() != Some(message.id.as_str())
-            || delivery.outcome != AgentMessageDeliveryOutcome::Accepted
-            || (live_admitted && delivery.accepted_at.is_none())
-            || !((delivery.activation_id.is_none() && delivery.turn_id.is_none())
-                || (live_admitted
-                    && delivery.activation_id.as_deref() == Some(activation_id)
-                    && delivery.turn_id.as_deref() == Some(turn.turn_id.as_str())))
-            || delivery.routing_context != message.routing_context
-    }) {
-        return Ok(false);
-    }
-    let foreign_binding = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM turn_records WHERE turn_id = ?1)
-             OR EXISTS(SELECT 1 FROM execution_protocol_attempts
-                       WHERE json_extract(payload_json, '$.turn_id') = ?1)",
-        [ingress_turn_id],
-        |row| row.get::<_, bool>(0),
-    )?;
-    Ok(!foreign_binding)
+    live_batch_admits_reply_source(tx, turn, activation_id, message)
 }
 
 fn load_reply_routes_tx(
@@ -184,6 +287,24 @@ fn load_reply_routes_internal_tx(
     let Some(state) = state else {
         return Ok(None);
     };
+    if state.status == AgentStatus::Stopped {
+        return Ok(None);
+    }
+    let identity = tx
+        .query_row(
+            "SELECT payload_json FROM agent_identities WHERE agent_id = ?1",
+            [agent_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|payload| serde_json::from_str::<AgentIdentityRecord>(&payload))
+        .transpose()?;
+    if identity
+        .as_ref()
+        .is_none_or(|identity| identity.status != AgentRegistryStatus::Active)
+    {
+        return Ok(None);
+    }
     let Some(binding) = state.current_execution_binding.as_ref() else {
         return Ok(None);
     };
@@ -336,6 +457,9 @@ fn load_reply_routes_internal_tx(
                             }
                         })
                         && source.effective_owner() == turn.effective_owner()
+                        && source.terminal.as_ref().is_none_or(|terminal| {
+                            terminal.kind == crate::types::TurnTerminalKind::Interrupted
+                        })
                         && source
                             .input_message_ids
                             .contains(&binding.source_message_id)
@@ -346,8 +470,17 @@ fn load_reply_routes_internal_tx(
         } else {
             None
         };
+    let provider_source = provider_recovery_routes::resolve_verified_provider_recovery_tx(
+        tx,
+        agent_id,
+        &turn,
+        &attempt,
+        &binding.source_message_id,
+    )?;
+    let mut admitted_input_ids = BTreeSet::new();
     let mut routes = Vec::new();
     let mut remote = Vec::new();
+    let mut inherited_remote_count = 0usize;
     let mut latest_input_routed = false;
     for message_id in &turn.input_message_ids {
         let payload = tx
@@ -361,42 +494,58 @@ fn load_reply_routes_internal_tx(
                 invalid_reply_context("admitted input is missing its durable envelope")
             })?;
         let message: MessageEnvelope = serde_json::from_str(&payload)?;
+        if message.id != *message_id || message.agent_id != agent_id {
+            continue;
+        }
+        admitted_input_ids.insert(message_id.clone());
+        if holon_domain::message_has_provider_recovery_provenance(&message) {
+            continue;
+        }
         latest_input_routed = false;
-        // Copied replay evidence uses its predecessor. New live admissions
-        // after recovery are proved by the current canonical attachment.
-        let current_batch_source = (turn.replay.is_none()
-            && attempt.recovery_of_attempt_id.is_none())
-            || replay_source.as_ref().is_some_and(|source| {
-                !source.input_message_ids.contains(message_id)
-                    && turn.live_input_batches.iter().any(|batch| {
-                        batch.activation_id == attempt.attempt_id
-                            && batch
-                                .items
-                                .iter()
-                                .any(|item| &item.message_id == message_id)
-                    })
+        let in_provider_chain = provider_source
+            .as_ref()
+            .is_some_and(|source| source.contains_chain_input(message_id));
+        // Copied replay/provider evidence uses its predecessor. New live
+        // admissions after recovery are proved by the current canonical attachment.
+        let unrecovered_turn = turn.replay.is_none() && attempt.recovery_of_attempt_id.is_none();
+        let new_live_on_recovered_turn = !unrecovered_turn
+            && (replay_source.is_some() || provider_source.is_some())
+            && replay_source
+                .as_ref()
+                .is_none_or(|source| !source.input_message_ids.contains(message_id))
+            && turn.live_input_batches.iter().any(|batch| {
+                batch.activation_id == attempt.attempt_id
+                    && batch
+                        .items
+                        .iter()
+                        .any(|item| &item.message_id == message_id)
             });
-        let batch_source = (current_batch_source
-            && batch_admits_reply_source(
-                tx,
-                &turn,
-                &attempt.attempt_id,
-                &binding.source_message_id,
-                &message,
-            )?)
-            || match replay_source.as_ref() {
-                Some(source) => batch_admits_reply_source(
+        let batch_source = !in_provider_chain
+            && ((unrecovered_turn
+                && batch_admits_reply_source(
                     tx,
-                    source,
-                    attempt
-                        .recovery_of_attempt_id
-                        .as_deref()
-                        .unwrap_or_default(),
+                    &turn,
+                    &attempt.attempt_id,
                     &binding.source_message_id,
                     &message,
-                )?,
-                None => false,
-            };
+                    false,
+                )?)
+                || (new_live_on_recovered_turn
+                    && live_batch_admits_reply_source(tx, &turn, &attempt.attempt_id, &message)?)
+                || match replay_source.as_ref() {
+                    Some(source) => batch_admits_reply_source(
+                        tx,
+                        source,
+                        attempt
+                            .recovery_of_attempt_id
+                            .as_deref()
+                            .unwrap_or_default(),
+                        &binding.source_message_id,
+                        &message,
+                        true,
+                    )?,
+                    None => false,
+                });
         // Batched followers retain their ingress turn assignment. The existing
         // atomic queue claim + TurnRecord attachment proves admission instead.
         let attached_batch_source = batch_source
@@ -407,7 +556,8 @@ fn load_reply_routes_internal_tx(
                 |row| row.get::<_, bool>(0),
             )?;
         // Canonical anchor admission does not require an ingress turn stamp.
-        let canonical_anchor_source = message.id == binding.source_message_id
+        let canonical_anchor_source = !in_provider_chain
+            && message.id == binding.source_message_id
             && message.turn_id == attempt.turn_id
             && tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM queue_entries
@@ -415,16 +565,20 @@ fn load_reply_routes_internal_tx(
                 params![agent_id, message_id],
                 |row| row.get::<_, bool>(0),
             )?;
-        if message.id != *message_id
-            || message.agent_id != agent_id
-            || !(message.turn_id.as_deref() == Some(turn_id)
-                || canonical_anchor_source
-                || attached_batch_source
-                || replay_source.as_ref().is_some_and(|source| {
+        let direct_turn_stamped = !in_provider_chain
+            && turn.replay.is_none()
+            && attempt.recovery_of_attempt_id.is_none()
+            && message.turn_id.as_deref() == Some(turn_id);
+        let non_provider_admitted = direct_turn_stamped
+            || canonical_anchor_source
+            || attached_batch_source
+            || (!in_provider_chain
+                && replay_source.as_ref().is_some_and(|source| {
                     source.agent_id == agent_id
                         && message.turn_id.as_deref() == Some(source.turn_id.as_str())
                         && source.input_message_ids.contains(message_id)
-                }))
+                }));
+        if !(non_provider_admitted || in_provider_chain)
             || message.kind != MessageKind::InternalFollowup
             || message.admission_context != Some(AdmissionContext::RuntimeOwned)
             || message.delivery_surface != Some(MessageDeliverySurface::RuntimeSystem)
@@ -438,12 +592,25 @@ fn load_reply_routes_internal_tx(
         let Some(delivery) = delivery_by_message_id_tx(tx, &message.id)? else {
             continue;
         };
-        if remote::authenticates_invocation(&delivery, &message) {
-            remote.push(delivery);
-            continue;
-        }
-        if !delivery.authenticates_agent_message(&message) {
-            continue;
+        if non_provider_admitted {
+            if remote::authenticates_invocation(&delivery, &message) {
+                remote.push(delivery);
+                continue;
+            }
+            if !delivery.authenticates_agent_message(&message) {
+                continue;
+            }
+        } else {
+            let source = provider_source
+                .as_ref()
+                .expect("in_provider_chain implies provider_source");
+            if source.admits_remote_invocation_ambiguity_tx(tx, agent_id, &message, &delivery)? {
+                inherited_remote_count += 1;
+                continue;
+            }
+            if !source.admits_local_reply_source_tx(tx, agent_id, &message, &delivery)? {
+                continue;
+            }
         }
         if let Some(route) = message.routing_context {
             if route.message_id == message.id
@@ -461,8 +628,10 @@ fn load_reply_routes_internal_tx(
     }
     Ok(Some(ReplyRouteRegistry {
         remote,
+        inherited_remote_count,
         activation_id: attempt.attempt_id,
         turn_id: turn_id.to_string(),
+        admitted_input_ids,
         routes,
         latest_input_routed,
     }))
@@ -476,8 +645,8 @@ fn select_reply_route(
 ) -> Result<Option<ResolvedAgentMessageReplyContext>> {
     let Some(registry) = registry else {
         return if selector.is_some() || forward {
-            Err(invalid_reply_context(
-                "no live admitted agent-message route in this execution",
+            Err(invalid_reply_context_no_execution(
+                "no live canonical execution is available for agent-message reply routing",
             ))
         } else {
             Ok(None)
@@ -490,10 +659,18 @@ fn select_reply_route(
                 .iter()
                 .find(|route| route.message_id == selector)
                 .ok_or_else(|| {
-                    invalid_reply_context("unknown, stale, or foreign reply_context_id")
+                    let reason = if registry.admitted_input_ids.contains(selector) {
+                        "selected input is present in the current turn but has no eligible local agent-message reply route"
+                    } else {
+                        "reply_context_id is not in the current turn's admitted inputs"
+                    };
+                    invalid_reply_context_with_hint(
+                        reason,
+                        eligible_local_routes_recovery_hint(&registry.routes),
+                    )
                 })?,
         )
-    } else if registry.routes.len() + registry.remote.len() > 1
+    } else if registry.routes.len() + registry.remote.len() + registry.inherited_remote_count > 1
         && !registry.routes.is_empty()
         && (forward
             || registry.routes.iter().any(|route| {
@@ -530,8 +707,9 @@ fn select_reply_route(
             || route.reply_to_agent_id.as_deref() == Some(target_agent_id)
     });
     if forward && selected.is_none() {
-        return Err(invalid_reply_context(
+        return Err(invalid_reply_context_with_hint(
             "forward requires a unique or explicit admitted source",
+            eligible_local_routes_recovery_hint(&registry.routes),
         ));
     }
     Ok(selected.map(|route| ResolvedAgentMessageReplyContext {
@@ -683,26 +861,28 @@ pub(crate) fn prepare_delivery_admission_tx(
         }
     }
     if let Some(activation_id) = candidate.caller.routing_activation_id.as_deref() {
-        let caller_id = candidate
-            .caller
-            .caller_agent_id
-            .as_deref()
-            .ok_or_else(|| invalid_reply_context("selected route has no runtime caller"))?;
-        let turn_id = candidate
-            .caller
-            .current_turn_id
-            .as_deref()
-            .ok_or_else(|| invalid_reply_context("selected route has no runtime turn"))?;
-        let registry = load_reply_routes_tx(tx, caller_id, Some(turn_id))?
-            .ok_or_else(|| invalid_reply_context("selected route execution is no longer live"))?;
-        if registry.activation_id != activation_id
-            || !registry
-                .routes
-                .iter()
-                .any(|route| candidate.caller.inherited_routing_context.as_ref() == Some(route))
-        {
-            return Err(invalid_reply_context(
+        let caller_id = candidate.caller.caller_agent_id.as_deref().ok_or_else(|| {
+            invalid_reply_context_no_execution("selected route has no runtime caller")
+        })?;
+        let turn_id = candidate.caller.current_turn_id.as_deref().ok_or_else(|| {
+            invalid_reply_context_no_execution("selected route has no runtime turn")
+        })?;
+        let registry = load_reply_routes_tx(tx, caller_id, Some(turn_id))?.ok_or_else(|| {
+            invalid_reply_context_no_execution("selected route execution is no longer live")
+        })?;
+        if registry.activation_id != activation_id {
+            return Err(invalid_reply_context_no_execution(
                 "selected route activation or source changed before delivery",
+            ));
+        }
+        if !registry
+            .routes
+            .iter()
+            .any(|route| candidate.caller.inherited_routing_context.as_ref() == Some(route))
+        {
+            return Err(invalid_reply_context_with_hint(
+                "selected route activation or source changed before delivery",
+                eligible_local_routes_recovery_hint(&registry.routes),
             ));
         }
     }

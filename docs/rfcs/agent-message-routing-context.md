@@ -87,23 +87,59 @@ No independent routing ledger is maintained. Recovery of the same live
 execution reconstructs the same routes; unknown IDs, other turns, terminal
 executions, changed activation, control fences, or owner completion cannot reuse
 them. Selection is revalidated in the delivery admission transaction.
-For interrupted-execution replay, an original envelope may retain its source
-turn assignment. It must be admitted again in the live turn, with canonical
-recovery linkage and source-turn admission evidence; replay text alone is not
-enough to make a foreign-turn route eligible.
-The predecessor must be canonically `Interrupted` with the same agent, source,
-and execution binding. If its optional turn link was never persisted, the
-original source turn's batch activation, anchor, and trigger prove that admission
-instead; the recovery attempt's inherited turn link does not bind the predecessor.
+Two distinct recovery lineages may carry an original request into a successor
+live turn:
 
-One eligible route keeps implicit replies (an unrouted latest input still stops
-implicit inheritance). If multiple routes are eligible, replies or forwarding
-without a selector fail with the available IDs, including multiple correlations
-from the same sender. A proactive send to an unrelated third party remains a
-new direct route, even with a valid selector; `forward=true` requires a unique or
-explicitly selected source and preserves the relay/original-reply semantics.
-Pure task-result inputs do not create agent-message routes. Existing invocation
-durable-reply obligations remain unchanged.
+- **Interrupted-execution replay**: re-enters the same source message when the
+  predecessor attempt is canonically `Interrupted` (never a settled provider
+  failure) with the same agent, source, and execution binding, linked by
+  `TurnRecord.replay` and `recovery_of_attempt_id`. An original envelope may
+  retain its source turn assignment, and must be admitted again in the live
+  turn with source-turn admission evidence; replay text alone cannot make a
+  foreign-turn route eligible. If the predecessor's optional turn link was never
+  persisted, the original source turn's batch activation, anchor, and trigger
+  prove that admission instead; the recovery attempt's inherited turn link does
+  not bind the predecessor.
+- **Provider lineage recovery (`model_lineage_recovery`)**: opens a new
+  `RuntimeRecovery` execution triggered by a runtime-owned recovery directive
+  after a recoverable provider terminal (`DeferredToFallback` or
+  `ProviderFailedNeedsRecovery`) settled the unique same-owner, same-binding
+  predecessor attempt, without requiring `TurnRecord.replay` or a new idle
+  batch. The durable delivery record proves who sent the original request; the
+  live canonical execution and its verified `ProviderRecoverySource` chain
+  (`source_refs`, `causation_id`, recoverable terminal kind, settled
+  predecessor outcomes, and `recovery_of_attempt_id` lineage) prove whether the
+  current recovery turn may answer it—neither side suffices alone. Verified
+  recovery handoff durably attaches predecessor input IDs to the recovery turn
+  before tools can execute, and only local agent requests in the intersection
+  of the live turn's `input_message_ids` and requests proven by genuine
+  original-turn anchor or batch admission along that chain become eligible
+  routes (whole-turn history is not inherited). The infrastructure recovery
+  envelope itself is never a reply source and does not act as an unrouted
+  business input for single-route implicit replies. Already-consumed original
+  deliveries remain valid without re-consumption or ingress mutation, and newly
+  arriving live inputs in the recovery turn remain governed by normal
+  live-batch admission.
+
+One eligible route keeps implicit replies (an unrouted latest business input
+still stops implicit inheritance). If multiple routes are eligible, replies or
+forwarding without a selector fail with `agent_reply_context_ambiguous` and list
+the available local IDs, including multiple correlations from the same sender.
+An explicit invalid selector never silently degrades to an unlinked direct
+send: `agent_reply_context_invalid` distinguishes missing live canonical
+execution, a `reply_context_id` absent from the current turn's admitted inputs,
+and a current-turn input that has no eligible local agent-message route (the
+latter two classified solely from the current validated snapshot without
+probing historical IDs). Its `recovery_hint` lists only the current turn's
+verified eligible local original message IDs, or states explicitly that none
+exist, without leaking other executions, remote invocations, or ineligible IDs.
+A proactive send to an unrelated third party remains a new direct route, even
+with a valid selector; `forward=true` requires a unique or explicitly selected
+source and preserves the relay/original-reply semantics. Pure `task_result` and
+`operator_prompt` inputs—even as the turn anchor—do not create agent-message
+routes; when paired with a legitimate admitted agent request, only that
+request's own ID is selectable. Existing invocation durable-reply obligations
+remain unchanged.
 
 ## Projections
 

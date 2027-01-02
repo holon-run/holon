@@ -382,8 +382,10 @@ fn provider_reply_source_tx(
     Ok(Some((
         ReplyRouteRegistry {
             remote: Vec::new(),
+            inherited_remote_count: 0,
             activation_id: attempt.attempt_id.clone(),
             turn_id: turn.turn_id.clone(),
+            admitted_input_ids: turn.input_message_ids.iter().cloned().collect(),
             routes: vec![route],
             latest_input_routed: true,
         },
