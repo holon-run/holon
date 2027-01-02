@@ -131,6 +131,30 @@ class HolonVisualSnapshotTest {
     }
 
     @Test
+    fun composerWithAgentCompletionCandidates() {
+        paparazzi.snapshot {
+            PreviewFrame {
+                MessageComposer(
+                    draft = "请协助核对 @re",
+                    agents = sampleAgents(),
+                    attachments = emptyList(),
+                    sending = false,
+                    staging = false,
+                    canStop = false,
+                    stopping = false,
+                    onDraft = {},
+                    onSend = {},
+                    onStop = {},
+                    onRemove = {},
+                    onImage = {},
+                    onFile = {},
+                    onCamera = {},
+                )
+            }
+        }
+    }
+
+    @Test
     fun workInboxLight() {
         paparazzi.snapshot {
             PreviewFrame {
