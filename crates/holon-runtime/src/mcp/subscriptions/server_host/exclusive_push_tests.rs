@@ -43,6 +43,38 @@ use uxc_mcp::{
 
 #[tokio::test]
 async fn live_only_expiry_resumes_then_rebases_and_stops_on_cursorless_rejection() {
+    exercise_expiry(ExpiryCase::LiveOnly).await;
+}
+
+#[tokio::test]
+async fn telegram_resumes_rebases_and_notifies_via_local_wake_after_terminal_exit() {
+    exercise_expiry(ExpiryCase::Telegram).await;
+}
+
+#[tokio::test]
+async fn telegram_brief_active_then_eof_marks_recovery_degraded_and_notifies() {
+    exercise_expiry(ExpiryCase::TelegramEof).await;
+}
+
+#[tokio::test]
+async fn telegram_pause_while_pump_exits_survives_recovery_disconnect() {
+    exercise_expiry(ExpiryCase::TelegramPause).await;
+}
+
+#[tokio::test]
+async fn telegram_shutdown_drains_pending_recovery_notice() {
+    exercise_expiry(ExpiryCase::TelegramShutdown).await;
+}
+
+enum ExpiryCase {
+    LiveOnly,
+    Telegram,
+    TelegramEof,
+    TelegramPause,
+    TelegramShutdown,
+}
+
+async fn exercise_expiry(case: ExpiryCase) {
     use super::tests::{entry_count, persist_fixture};
     use crate::mcp::{McpSubscriptionReasonCode as Reason, McpSubscriptionRecovery as Recovery};
     use axum::{
@@ -50,9 +82,18 @@ async fn live_only_expiry_resumes_then_rebases_and_stops_on_cursorless_rejection
         Json, Router,
     };
 
-    const EVENT: &str = "feishu.mentions";
+    let telegram = !matches!(case, ExpiryCase::LiveOnly);
+    let event = if telegram {
+        "telegram.bot.updates"
+    } else {
+        "feishu.mentions"
+    };
     const WAIT: Duration = Duration::from_secs(8);
     let app = Router::new()
+        .route(
+            "/bot42:test/getMe",
+            post(|| async { Json(json!({"ok":true,"result":{"id":42,"is_bot":true}})) }),
+        )
         .route(
             "/open-apis/auth/v3/tenant_access_token/internal",
             post(|| async {
@@ -67,30 +108,39 @@ async fn live_only_expiry_resumes_then_rebases_and_stops_on_cursorless_rejection
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let tmp = TempDir::new().unwrap();
-    let mut connectors = push_test_connectors("fs", EVENT);
+    let mut connectors = push_test_connectors("fs", event);
     connectors["instances"]["fs"]["program"] = json!("agentinbox-feishu-mcp");
     connectors["instances"]["fs"]["env"] = json!({
         "FEISHU_APP_ID":"cli_test", "FEISHU_APP_SECRET":"test-secret",
         "FEISHU_API_BASE":format!("http://{addr}/open-apis")
     });
+    if telegram {
+        connectors["instances"]["fs"]["program"] = json!("agentinbox-telegram-mcp");
+        connectors["instances"]["fs"]["env"] = json!({
+            "TELEGRAM_BOT_TOKEN":"42:test", "TELEGRAM_API_BASE":format!("http://{addr}")
+        });
+    }
     write_config(tmp.path(), connectors);
     let host = build_host(tmp.path());
-    let state = FakeServerState::new(vec![descriptor(EVENT, &["push"], None)]);
+    let state = FakeServerState::new(vec![descriptor(event, &["push"], None)]);
     let hook = Arc::new(FailingGapHook {
         should_fail: AtomicBool::new(true),
         attempts: AtomicUsize::new(0),
     });
     let mut tuning = fast_tuning(8);
     tuning.initial_restart_backoff = Duration::from_millis(100);
-    tuning.max_restart_backoff = Duration::from_millis(400);
+    // The outage starts at rejection. The two forced persistence retries
+    // and the first reopen alone take 100 + 200 + 100 ms.
+    const WINDOW: Duration = Duration::from_secs(2);
+    tuning.max_restart_backoff = WINDOW;
     tuning.gap_persist_hook = Some(hook.clone());
     host.inner
         .mcp_host
         .server_host
         .configure_for_test(FakeMultiplexedFactory::new(state.clone()), tuning);
-    let config = PersistedMcpSubscriptionConfig {
+    let mut config = PersistedMcpSubscriptionConfig {
         connector_id: "fs".into(),
-        event_name: EVENT.into(),
+        event_name: event.into(),
         arguments: Map::new(),
         delivery_mode: "push".into(),
         retire_on_terminal: false,
@@ -110,7 +160,17 @@ async fn live_only_expiry_resumes_then_rebases_and_stops_on_cursorless_rejection
             pre_migration_stream_key: None,
         }),
     };
-    let id = holon_inbox::mcp_subscription_binding_id("default", "fs", EVENT, "{}");
+    if telegram {
+        let ex = config.exclusive.as_mut().unwrap();
+        ex.exclusive_host_key = format!(
+            "host:v1:telegram-mcp:127.0.0.1%3A{}:telegram_bot:42",
+            addr.port()
+        );
+        ex.trusted_provider_id = "telegram-mcp".into();
+        ex.stream_key = "push:v1:telegram-mcp:test".into();
+        ex.recovery_mode = "offset".into();
+    }
+    let id = holon_inbox::mcp_subscription_binding_id("default", "fs", event, "{}");
     let binding = persist_fixture(&host, "default", id.clone(), &config, Some("old-secret")).await;
     let spawn = |cancel| {
         tokio::spawn(super::run_hosted_stream_worker(
@@ -174,6 +234,11 @@ async fn live_only_expiry_resumes_then_rebases_and_stops_on_cursorless_rejection
         "{:?}",
         before.last_error
     );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    if matches!(case, ExpiryCase::TelegramPause) {
+        state.lock().unwrap().next_cancel_barrier = Some((entered.clone(), release.clone()));
+    }
     hook.should_fail.store(false, Ordering::SeqCst);
     let sid = opened(1usize).await;
     let after = get_binding(&host, "default", &id).await;
@@ -183,13 +248,82 @@ async fn live_only_expiry_resumes_then_rebases_and_stops_on_cursorless_rejection
     assert_eq!(diagnosis.reason_code, Reason::CursorExpired);
     assert_eq!(diagnosis.automatic_recovery, Recovery::Possible);
     assert!(!after.last_error.unwrap().contains("secret"));
+    let health = "local:mcp-health:default";
+    if matches!(case, ExpiryCase::TelegramShutdown) {
+        cancel.cancel();
+        worker.await.unwrap();
+        host.shutdown_mcp_host().await;
+        tokio::time::sleep(WINDOW).await;
+        assert_eq!(entry_count(&host, "default", health).await, 0);
+        server.abort();
+        return;
+    }
     active(sid, "new");
+    if matches!(case, ExpiryCase::TelegramPause) {
+        wait_until_async(WAIT, || async {
+            get_binding(&host, "default", &id).await.spec.status == BindingStatus::Active
+        })
+        .await;
+        send_frame(
+            &state,
+            sid,
+            FakeStreamFrame::Msg(EventStreamMessage::Terminated),
+        );
+        tokio::time::timeout(WAIT, entered.notified())
+            .await
+            .unwrap();
+        let bid = id.clone();
+        host.with_inbox(move |store| {
+            store.retire_mcp_subscription_binding(
+                holon_inbox::BindingScope {
+                    owner_agent_id: "default",
+                    binding_id: &bid,
+                    generation: binding.generation,
+                },
+                Some(holon_inbox::BindingStopReason::Expired),
+                None,
+                chrono::Utc::now(),
+            )
+        })
+        .await
+        .unwrap();
+        release.notify_one();
+        tokio::time::timeout(WAIT, worker).await.unwrap().unwrap();
+        let paused = get_binding(&host, "default", &id).await;
+        assert_eq!(paused.spec.status, BindingStatus::Paused);
+        assert_eq!(
+            paused.stop_reason,
+            Some(holon_inbox::BindingStopReason::Expired)
+        );
+        assert_eq!(paused.remote_checkpoint.as_deref(), Some("new"));
+        assert_eq!(entry_count(&host, "default", health).await, 0);
+        server.abort();
+        return;
+    }
+    if matches!(case, ExpiryCase::TelegramEof) {
+        // Leave the replacement stream waiting for /active: a brief handshake
+        // without business progress must not clear the outage.
+        send_frame(&state, sid, FakeStreamFrame::Eof);
+        opened(2).await;
+        let offline = get_binding(&host, "default", &id).await;
+        assert_eq!(offline.remote_checkpoint.as_deref(), Some("new"));
+        assert_eq!(offline.spec.status, BindingStatus::Degraded);
+        assert!(offline.gap_detected);
+        wait_until_async(WAIT, || async {
+            entry_count(&host, "default", health).await == 1
+        })
+        .await;
+        cancel.cancel();
+        worker.await.unwrap();
+        server.abort();
+        return;
+    }
     send_frame(
         &state,
         sid,
         FakeStreamFrame::Msg(EventStreamMessage::Event(make_event(
             "e1",
-            EVENT,
+            event,
             Some("next"),
         ))),
     );
@@ -202,6 +336,7 @@ async fn live_only_expiry_resumes_then_rebases_and_stops_on_cursorless_rejection
     assert_eq!(recovered.generation, binding.generation);
     assert_eq!(doctor().await.reason_code, Reason::Healthy);
     assert!(doctor().await.next_step.contains("gap"));
+    assert_eq!(entry_count(&host, "default", health).await, 0);
     cancel.cancel();
     worker.await.unwrap();
 
@@ -210,21 +345,53 @@ async fn live_only_expiry_resumes_then_rebases_and_stops_on_cursorless_rejection
     let cancel = CancellationToken::new();
     let worker = spawn(cancel.clone());
     let mut sid = opened(2).await;
+    let online_error = if telegram {
+        json!({"code":"CURSOR_EXPIRED","scope":"subscription","retryable":false})
+    } else {
+        data.clone()
+    };
     // A flapping stream that reaches /active but commits no events must
     // not reset the expiry backoff on every successful handshake.
     for (n, delay_ms) in [(3, 100), (4, 200), (5, 400)] {
         let started = Instant::now();
         active(sid, "online");
+        if telegram {
+            // Re-delivery at the /active cursor neither inserts a row nor
+            // advances progress. It must not reset the 100/200/400ms backoff.
+            send_frame(
+                &state,
+                sid,
+                FakeStreamFrame::Msg(EventStreamMessage::Event(make_event(
+                    "e1",
+                    event,
+                    Some("online"),
+                ))),
+            );
+        }
         send_frame(
             &state,
             sid,
-            FakeStreamFrame::Err(map_stream_rejected(-32000, None, Some(&data))),
+            FakeStreamFrame::Err(map_stream_rejected(-32000, None, Some(&online_error))),
         );
         sid = opened(n).await;
         assert!(started.elapsed() >= Duration::from_millis(delay_ms));
     }
     cancel.cancel();
     worker.await.unwrap();
+    if telegram {
+        // Simulate losing all in-process incident state between the durable
+        // gap commit and a terminal rejection on the next cursorless open.
+        host.inner
+            .mcp_host
+            .server_host
+            .inner
+            .recovery_notices
+            .progress(&super::recovery_notice::Key::new(
+                "default",
+                &id,
+                binding.generation,
+            ));
+    }
     state.lock().unwrap().next_open_errors.push_back(reject());
     tokio::time::timeout(WAIT, spawn(CancellationToken::new()))
         .await
@@ -247,6 +414,39 @@ async fn live_only_expiry_resumes_then_rebases_and_stops_on_cursorless_rejection
     assert_eq!(stopped.automatic_recovery, Recovery::NotPossible);
     assert!(stopped.next_step.contains("idempotent"));
     assert_eq!(entry_count(&host, "default", &id).await, 1);
+    if telegram {
+        wait_until_async(WAIT, || async {
+            entry_count(&host, "default", health).await == 1
+        })
+        .await;
+        let page = host
+            .with_inbox(|store| {
+                store.read_entries(
+                    "default",
+                    holon_inbox::ReadQuery::default(),
+                    chrono::Utc::now(),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.entries.len(), 2);
+        let alert = &page.entries[1].latest;
+        assert_eq!(alert.source, "holon.inbox");
+        assert!(alert.summary.contains(&id) && alert.summary.contains("holon inbox sub doctor"));
+        assert!(!format!("{alert:?}").contains("secret"));
+        let _owner = host.default_runtime().await.unwrap();
+        host.spawn_inbox_wake_bridge();
+        host.notify_inbox_wake();
+        wait_until_async(WAIT, || async {
+            host.with_inbox(|store| Ok(store.agent_status("default")?.discharged_position == 2))
+                .await
+                .unwrap()
+        })
+        .await;
+        host.shutdown_inbox_wake_bridge().await;
+    } else {
+        assert_eq!(entry_count(&host, "default", health).await, 0);
+    }
     server.abort();
 }
 

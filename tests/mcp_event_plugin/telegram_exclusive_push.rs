@@ -1295,50 +1295,24 @@ async fn telegram_push_ten_streams_two_bots_filtering_cancel_slow_commit_fail_al
     *slow_hook.stall_binding.lock().unwrap() = None;
     // Restore normal queue capacity so agent-9 can recover cleanly without
     // re-overflowing the 2-slot test queue. Allow any in-flight 250ms stall to
-    // finish and settle into Active or Degraded(gap_detected), then recover via
-    // explicit baseline re-establishment if the burst expired its cursor.
+    // finish. An expired cursor must recover without an explicit reset.
     let mut normal_tuning = host.mcp_server_host().tuning();
     normal_tuning.stream_queue_capacity = 32;
     host.mcp_server_host().set_tuning(normal_tuning);
     tokio::time::sleep(Duration::from_millis(300)).await;
     wait_for_cond(
-        "agent-9 settles to Active or Degraded(gap_detected) after unstall",
+        "agent-9 returns to Active after unstall",
         Duration::from_secs(10),
         || {
             let host = host.clone();
             let bid = added[9].binding_id.clone();
             async move {
                 let s = host.mcp_subscription_status("tg-agent-9", &bid).await?;
-                Ok(s.status == BindingStatus::Active
-                    || (s.status == BindingStatus::Degraded && s.gap_detected))
+                Ok(s.status == BindingStatus::Active)
             }
         },
     )
     .await?;
-    let s9 = host
-        .mcp_subscription_status("tg-agent-9", &added[9].binding_id)
-        .await?;
-    if s9.status == BindingStatus::Degraded {
-        assert!(
-            s9.gap_detected,
-            "slow consumer degraded on overflow/expiry must durably record gap_detected: {s9:?}"
-        );
-        host.mcp_reestablish_subscription_baseline("tg-agent-9", &added[9].binding_id)
-            .await?;
-        wait_for_cond(
-            "agent-9 active after explicit baseline reset",
-            Duration::from_secs(10),
-            || {
-                let host = host.clone();
-                let bid = added[9].binding_id.clone();
-                async move {
-                    let s = host.mcp_subscription_status("tg-agent-9", &bid).await?;
-                    Ok(s.status == BindingStatus::Active)
-                }
-            },
-        )
-        .await?;
-    }
     mock_a.enqueue(tg_push_message(
         5201,
         -1009,
@@ -1689,42 +1663,25 @@ async fn telegram_push_recovery_in_window_409_crash_window_gap_fail_invalid_curs
     host.mcp_resume_subscription("rec-1", &sub1.binding_id)
         .await?;
     wait_for_cond(
-        "rec-1 persists gap on CURSOR_EXPIRED",
+        "rec-1 automatically becomes active on a fresh baseline with a durable gap",
         Duration::from_secs(10),
         || {
             let host = host.clone();
             let bid = sub1.binding_id.clone();
             async move {
                 let s = host.mcp_subscription_status("rec-1", &bid).await?;
-                Ok(s.gap_detected && s.status == BindingStatus::Degraded)
+                Ok(s.gap_detected && s.status == BindingStatus::Active)
             }
         },
     )
     .await?;
-    let s1_before_reset = host
-        .mcp_subscription_status("rec-1", &sub1.binding_id)
-        .await?;
-    assert_eq!(
-        s1_before_reset.remote_checkpoint, s1_gap_fail.remote_checkpoint,
-        "CURSOR_EXPIRED must preserve old checkpoint until explicit baseline"
+    assert_ne!(
+        host.mcp_subscription_status("rec-1", &sub1.binding_id)
+            .await?
+            .remote_checkpoint,
+        s1_gap_fail.remote_checkpoint,
+        "CURSOR_EXPIRED must retire the rejected checkpoint"
     );
-
-    // Explicit baseline re-establishment now succeeds and receives 6005!
-    host.mcp_reestablish_subscription_baseline("rec-1", &sub1.binding_id)
-        .await?;
-    wait_for_cond(
-        "rec-1 active on fresh baseline",
-        Duration::from_secs(10),
-        || {
-            let host = host.clone();
-            let bid = sub1.binding_id.clone();
-            async move {
-                Ok(host.mcp_subscription_status("rec-1", &bid).await?.status
-                    == BindingStatus::Active)
-            }
-        },
-    )
-    .await?;
     mock.enqueue(tg_push_message(
         6005,
         -2001,
@@ -2476,7 +2433,7 @@ async fn telegram_push_legacy_rejection_explicit_migration_pending_drain_and_int
     .await?;
 
     // 8. Daemon restart interrupt recovery: cross-epoch CURSOR_EXPIRED -> durable gap ->
-    //    explicit baseline re-establishment -> continues delivering real events!
+    //    automatic re-establishment -> continues delivering real events!
     host.shutdown_mcp_host().await;
     drop(host);
 
@@ -2490,7 +2447,7 @@ async fn telegram_push_legacy_rejection_explicit_migration_pending_drain_and_int
     host.mount_inbox().await?;
     host.spawn_mcp_subscriptions();
     wait_for_cond(
-        "restarted daemon admits migrated Push binding and detects cross-epoch CURSOR_EXPIRED",
+        "restarted Push binding recovers automatically after cross-epoch expiry",
         Duration::from_secs(15),
         || {
             let host = host.clone();
@@ -2498,26 +2455,9 @@ async fn telegram_push_legacy_rejection_explicit_migration_pending_drain_and_int
             async move {
                 let s = host.mcp_subscription_status("default", &bid).await?;
                 Ok(host.mcp_server_host().snapshot().total_connects >= 1
-                    && s.status == BindingStatus::Degraded
+                    && s.status == BindingStatus::Active
                     && s.gap_detected
-                    && s.last_error
-                        .as_deref()
-                        .is_some_and(|e| e.contains("CURSOR_EXPIRED")))
-            }
-        },
-    )
-    .await?;
-    host.mcp_reestablish_subscription_baseline("default", &legacy_bid)
-        .await?;
-    wait_for_cond(
-        "restarted Push binding active after explicit baseline reset",
-        Duration::from_secs(15),
-        || {
-            let host = host.clone();
-            let bid = legacy_bid.clone();
-            async move {
-                let s = host.mcp_subscription_status("default", &bid).await?;
-                Ok(s.status == BindingStatus::Active && s.delivery_mode == "push")
+                    && s.delivery_mode == "push")
             }
         },
     )

@@ -214,6 +214,35 @@ impl InboxStore {
         finish_binding(tx, scope.binding_id)
     }
 
+    /// A pump can finish after a same-generation pause or a worker replacement.
+    pub fn record_mcp_disconnect_if_active(
+        &mut self,
+        scope: BindingScope<'_>,
+        config: &serde_json::Value,
+        still_live: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        let tx = self.write()?;
+        let binding = scoped_binding(&tx, scope)?;
+        if binding.spec.kind != BindingKind::McpSubscription
+            || binding.spec.status != BindingStatus::Active
+            || &binding.spec.config != config
+            || !still_live()
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE inbox_bindings SET status='degraded',last_error=?2,
+             mcp_failure_kind=NULL,updated_at=?3 WHERE binding_id=?1",
+            params![
+                scope.binding_id,
+                "MCP event stream disconnected during automatic recovery",
+                stamp(Utc::now())
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Compare against the stream's last committed progress, not a fresh read
     /// after termination. A stale worker must not even degrade its successor.
     pub fn record_mcp_cursor_expiry_if_current(

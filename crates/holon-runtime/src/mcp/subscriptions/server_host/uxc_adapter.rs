@@ -55,7 +55,8 @@ const ALL_KNOWN_STRUCTURED_CODES: &[&str] = &[
 fn map_code_str(raw: &str) -> StructuredStreamErrorCode {
     match raw {
         "INVALID_CURSOR" => StructuredStreamErrorCode::InvalidCursor,
-        "CURSOR_EXPIRED" | "OUT_OF_WINDOW" => StructuredStreamErrorCode::CursorExpired,
+        "CURSOR_EXPIRED" => StructuredStreamErrorCode::CursorExpired,
+        "OUT_OF_WINDOW" => StructuredStreamErrorCode::OutOfWindow,
         "GET_UPDATES_CONFLICT" => StructuredStreamErrorCode::GetUpdatesConflict,
         "AUTHENTICATION_FAILED" => StructuredStreamErrorCode::AuthenticationFailed,
         "PERMISSION_DENIED" => StructuredStreamErrorCode::PermissionDenied,
@@ -72,6 +73,7 @@ fn default_retryable_for_code(code: StructuredStreamErrorCode) -> bool {
     match code {
         StructuredStreamErrorCode::InvalidCursor
         | StructuredStreamErrorCode::CursorExpired
+        | StructuredStreamErrorCode::OutOfWindow
         | StructuredStreamErrorCode::InvalidArguments
         | StructuredStreamErrorCode::UnsupportedContractVersion
         | StructuredStreamErrorCode::AuthenticationFailed
@@ -196,7 +198,9 @@ fn failure_kind_for_code(
     fallback: Option<McpSubscriptionFailureKind>,
 ) -> Option<McpSubscriptionFailureKind> {
     match code {
-        StructuredStreamErrorCode::CursorExpired => Some(McpSubscriptionFailureKind::CursorExpired),
+        StructuredStreamErrorCode::CursorExpired | StructuredStreamErrorCode::OutOfWindow => {
+            Some(McpSubscriptionFailureKind::CursorExpired)
+        }
         StructuredStreamErrorCode::InvalidCursor
         | StructuredStreamErrorCode::InvalidArguments
         | StructuredStreamErrorCode::UnsupportedContractVersion => {
@@ -318,7 +322,10 @@ fn map_client_error(
     let kind = diagnosis::client_failure(&err, transport_kind);
     let termination = termination_from_mcp_error(&err);
     if let Some(term) = termination.as_ref() {
-        if term.code == StructuredStreamErrorCode::CursorExpired {
+        if matches!(
+            term.code,
+            StructuredStreamErrorCode::CursorExpired | StructuredStreamErrorCode::OutOfWindow
+        ) {
             return EventTransportError::CursorExpired {
                 summary: sanitized_termination_summary(op, term),
                 termination: Some(term.clone()),
@@ -417,10 +424,14 @@ pub(super) fn map_stream_rejected(
     data: Option<&Value>,
 ) -> StreamReadError {
     if let Some(term) = parse_structured_termination(Some(code), data, message) {
-        let cursor_expired = term.code == StructuredStreamErrorCode::CursorExpired;
+        let cursor_expired = matches!(
+            term.code,
+            StructuredStreamErrorCode::CursorExpired | StructuredStreamErrorCode::OutOfWindow
+        );
         let retryable = match term.code {
             StructuredStreamErrorCode::InvalidCursor
             | StructuredStreamErrorCode::CursorExpired
+            | StructuredStreamErrorCode::OutOfWindow
             | StructuredStreamErrorCode::InvalidArguments
             | StructuredStreamErrorCode::UnsupportedContractVersion => false,
             _ => term.retryable,

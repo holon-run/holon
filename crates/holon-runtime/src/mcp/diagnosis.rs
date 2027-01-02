@@ -129,7 +129,7 @@ pub(super) fn summarize(
             diagnosis.automatic_recovery = Recovery::Possible;
             diagnosis
                 .next_step
-                .insert_str(0, "The worker can open a fresh live baseline. ");
+                .insert_str(0, "Automatic baseline recovery is in progress. ");
         } else {
             diagnosis
                 .next_step
@@ -153,7 +153,7 @@ pub(super) fn summarize(
     }
 
     if reason == Reason::Healthy && gap_detected {
-        diagnosis.next_step = "Collection is healthy. A previous gap remains; check the upstream source for missed events.".into();
+        diagnosis.next_step = "Collection is healthy. A previous possible gap remains; historical continuity is unknown.".into();
     }
 
     McpSubscriptionDiagnosticItem {
@@ -172,7 +172,7 @@ fn guidance(reason: Reason, status: BindingStatus) -> McpSubscriptionDiagnosis {
         Reason::Healthy => (Recovery::NotNeeded, "No action needed.", false),
         Reason::CursorExpired => (
             Recovery::NotPossible,
-            "The stream cursor expired. Events in the gap may be missing; check upstream. Repeating sub add with the same arguments is idempotent. Assess the impact on history before any manual rebuild.",
+            "The stream cursor expired. Historical continuity is unknown. Repeating sub add with the same arguments is idempotent. Assess the impact on history before any manual rebuild.",
             false,
         ),
         Reason::Opening => (Recovery::Possible, "Wait for the existing worker to open the subscription, then check status again.", false),

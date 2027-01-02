@@ -16,24 +16,39 @@ pub(super) struct Expiry<'a> {
     pub checkpoint: Option<String>,
 }
 
+fn permits_rebase(
+    source: Option<ExclusivePushSourceKind>,
+    term: Option<&StructuredStreamTermination>,
+) -> bool {
+    use ExclusivePushSourceKind::{Feishu, Telegram};
+    use StructuredStreamErrorCode::{CursorExpired, OutOfWindow};
+    use StructuredStreamErrorScope::{Stream, Subscription};
+    matches!(
+        (source, term.map(|t| (t.code, t.scope))),
+        (
+            Some(Telegram),
+            Some((CursorExpired, Some(Stream | Subscription)))
+        ) | (
+            Some(Feishu),
+            Some((CursorExpired | OutOfWindow, Some(Stream)))
+        )
+    )
+}
+
+#[cfg(all(test, holon_lib_test_shard = "d"))]
+mod tests;
+
 impl Expiry<'_> {
-    /// Only a verified live-only stream may replace rejected progress. A
-    /// cursorless request rejected before /active is terminal, even on retry.
+    /// The fence is created only after identity, admission and descriptor
+    /// validation. Never infer eligibility from the plugin name or old gaps.
     pub async fn recover(
         &self,
         term: Option<&StructuredStreamTermination>,
         had_baseline: bool,
         restart: &mut Duration,
     ) -> bool {
-        let allow = had_baseline
-            && self
-                .fence
-                .exclusive_source
-                .is_some_and(ExclusivePushSourceKind::is_live_only)
-            && term.is_some_and(|t| {
-                t.code == StructuredStreamErrorCode::CursorExpired
-                    && t.scope == Some(StructuredStreamErrorScope::Stream)
-            });
+        let started = tokio::time::Instant::now();
+        let allow = had_baseline && permits_rebase(self.fence.exclusive_source, term);
         let mut delay = self.tuning.initial_restart_backoff;
         let expires_at = self.subscription.expires_at;
         let cancel = &self.fence.cancel;
@@ -81,7 +96,13 @@ impl Expiry<'_> {
             }
             delay = (delay * 2).min(self.tuning.max_restart_backoff);
         }
-        if !allow || sleep_or_cancel(*restart, expires_at, cancel).await {
+        if !allow {
+            return false;
+        }
+        if self.fence.exclusive_source == Some(ExclusivePushSourceKind::Telegram) {
+            recovery_notice::monitor(self, started);
+        }
+        if sleep_or_cancel(*restart, expires_at, cancel).await {
             return false;
         }
         *restart = (*restart * 2).min(self.tuning.max_restart_backoff);

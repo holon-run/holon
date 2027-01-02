@@ -937,12 +937,25 @@ State transitions across normal operation and failure/control boundaries:
      `last_gap_replayable = false` so the live stream does not stall forever on
      an unbufferable tail while surfacing the explicit non-replayable gap.
 4. **Upstream confirmation & non-replayable gap semantics**:
-   - **Telegram (`offset`)**: Upstream updates `<= last_update_id` are
+   - **Telegram (`offset`, legacy Collect only)**: Upstream updates `<= last_update_id` are
      confirmed strictly when the **next** `events/collect` sends the committed
      `cursor` after Tx #1 succeeds. If the committed cursor ages past Telegram's
      retention horizon, the plugin reports `gap.kind = "upstream_retention_exceeded"`
      (`replayable: false`), surfaced via `gap_detected = 1` rather than silent
      emptiness.
+   - **Telegram standard Push**: upstream acknowledgement does not wait for
+     Inbox commit. Resume the binding checkpoint first. Only verified stream-
+     or subscription-scoped `CURSOR_EXPIRED` on resume or after `/active`
+     permits atomically recording a possible gap and clearing that rejected
+     checkpoint before opening a fresh baseline. History remains uncertain;
+     the gap itself neither notifies nor wakes the owner.
+     If recovery is attempted and still unavailable after `max_restart_backoff`,
+     recheck the current generation and authorization, even after worker exit.
+     Deliver one local Inbox notice per continuous outage, separate from source
+     events and their exact waits. Respect `quiet`, retry backpressure with
+     bounded backoff and drop stale notices. Committed business progress or a
+     full window continuously online ends the outage, not a brief `/active`
+     or an ACK. Process restart may allow another notice.
    - **Feishu (`live_only`)**: At-least-once delivery starts at Tx #1 durable
      commit. Disconnects (`live_disconnect`), in-process buffer overflows
      (`buffer_overflow`), restarts (`process_restart`), and staging overflow

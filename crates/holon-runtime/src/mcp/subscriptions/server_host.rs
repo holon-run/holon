@@ -28,6 +28,7 @@
 
 mod cursor_expiry;
 pub mod keys;
+mod recovery_notice;
 pub mod uxc_adapter;
 
 #[cfg(all(test, holon_lib_test_shard = "d"))]
@@ -123,6 +124,7 @@ impl StructuredStreamErrorScope {
 pub enum StructuredStreamErrorCode {
     InvalidCursor,
     CursorExpired,
+    OutOfWindow,
     GetUpdatesConflict,
     AuthenticationFailed,
     PermissionDenied,
@@ -139,6 +141,7 @@ impl StructuredStreamErrorCode {
         match self {
             Self::InvalidCursor => "INVALID_CURSOR",
             Self::CursorExpired => "CURSOR_EXPIRED",
+            Self::OutOfWindow => "OUT_OF_WINDOW",
             Self::GetUpdatesConflict => "GET_UPDATES_CONFLICT",
             Self::AuthenticationFailed => "AUTHENTICATION_FAILED",
             Self::PermissionDenied => "PERMISSION_DENIED",
@@ -366,6 +369,7 @@ impl Default for McpServerHost {
 }
 
 struct ServerHostInner {
+    recovery_notices: recovery_notice::Outages,
     instances: StdMutex<HashMap<ServerInstanceKey, Arc<ManagedInstance>>>,
     /// Retired instances whose supervisor tasks have not yet confirmed exit.
     /// Entries stay registered here until `SupervisorExitGuard` runs on
@@ -400,6 +404,7 @@ impl McpServerHost {
     ) -> Self {
         Self {
             inner: Arc::new(ServerHostInner {
+                recovery_notices: Default::default(),
                 instances: StdMutex::new(HashMap::new()),
                 stopping: StdMutex::new(HashMap::new()),
                 exclusive_coordinator,
@@ -818,6 +823,7 @@ impl McpServerHost {
 
     /// Stop and cleanly close every managed instance owned by this host.
     pub(crate) async fn shutdown(&self) {
+        self.inner.recovery_notices.drain().await;
         let all: Vec<Arc<ManagedInstance>> = {
             let mut instances = self.inner.instances.lock().unwrap();
             let mut stopping = self.inner.stopping.lock().unwrap();
@@ -1670,6 +1676,8 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
     let mut outer_backoff = tuning.initial_restart_backoff;
     // A single /active or heartbeat is not evidence that epoch churn has stopped.
     let mut expiry_backoff = tuning.initial_restart_backoff;
+    let recovery = recovery_notice::Key::new(&owner_agent_id, &binding_id, generation);
+    let outages = &server_host.inner.recovery_notices;
     let mut was_ever_active = false;
     let mut saw_replay_cursor = false;
     let mut pending_non_replayable_gap = false;
@@ -2194,6 +2202,18 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                 checkpoint: current.remote_checkpoint.clone(),
             };
             let resumed = stream_params.cursor.is_some();
+            if !resumed
+                && current.gap_detected
+                && current.spec.status == BindingStatus::Degraded
+                && is_admitted_exclusive_push == Some(ExclusivePushSourceKind::Telegram)
+                && recovery_notice::resume(&expiry).await.is_err()
+            {
+                if sleep_or_cancel(stream_backoff, sub_cfg.expires_at, &cancel).await {
+                    break 'instance_loop HostLoopAction::Stop;
+                }
+                stream_backoff = (stream_backoff * 2).min(tuning.max_restart_backoff);
+                continue 'instance_loop;
+            }
             let mut active_since = None;
             let open_res = tokio::select! {
                 biased;
@@ -2246,7 +2266,9 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                 | Err(EventTransportError::StreamRejected {
                     termination:
                         termination @ Some(StructuredStreamTermination {
-                            code: StructuredStreamErrorCode::CursorExpired,
+                            code:
+                                StructuredStreamErrorCode::CursorExpired
+                                | StructuredStreamErrorCode::OutOfWindow,
                             ..
                         }),
                     ..
@@ -2413,6 +2435,7 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                                 pending_non_replayable_gap = false;
                                 expiry.checkpoint = cursor.or(expiry.checkpoint);
                                 active_since = Some(tokio::time::Instant::now());
+                                outages.online(&recovery);
                                 reestablish_baseline = false;
                                 stream_backoff = tuning.initial_restart_backoff;
                                 lease.mark_epoch_healthy(connected.conn_epoch);
@@ -2480,8 +2503,13 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                                 pending_non_replayable_gap = false;
                                 stream_backoff = tuning.initial_restart_backoff;
                                 lease.mark_epoch_healthy(connected.conn_epoch);
+                                if outcome.inserted > 0
+                                    || (cursor.is_some() && cursor != expiry.checkpoint)
+                                {
+                                    expiry_backoff = tuning.initial_restart_backoff;
+                                    outages.progress(&recovery);
+                                }
                                 expiry.checkpoint = cursor.or(expiry.checkpoint);
-                                expiry_backoff = tuning.initial_restart_backoff;
                                 if outcome.inserted > 0 {
                                     host.notify_inbox_wake();
                                 }
@@ -2594,10 +2622,28 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
 
             // Stop the pump and wait for reader.cancel() to finish cleanly
             // before re-opening or releasing the instance lease.
+            let flapping = outages.disconnected(&recovery, tuning.max_restart_backoff);
             stream_cancel.cancel();
             drop(rx);
             let _ = pump_handle.await;
 
+            // Replayable streams normally just resume after an EOF/epoch
+            // change. During a short-lived recovery, don't leave the last
+            // /active looking healthy while the worker is offline.
+            if flapping
+                && matches!(
+                    stream_outcome,
+                    StreamLoopOutcome::StreamEnded
+                        | StreamLoopOutcome::EpochLost
+                        | StreamLoopOutcome::RetryStream
+                        | StreamLoopOutcome::Rebind
+                )
+            {
+                recovery_notice::mark_disconnected(&expiry).await;
+            }
+            if flapping {
+                outages.recheck(&recovery);
+            }
             match stream_outcome {
                 StreamLoopOutcome::Stop => {
                     break 'instance_loop HostLoopAction::Stop;
@@ -2710,9 +2756,13 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                         .as_ref()
                         .is_some_and(|t| t.code == StructuredStreamErrorCode::InvalidCursor);
                     let is_cursor_expired = cursor_expired
-                        || termination
-                            .as_ref()
-                            .is_some_and(|t| t.code == StructuredStreamErrorCode::CursorExpired);
+                        || termination.as_ref().is_some_and(|t| {
+                            matches!(
+                                t.code,
+                                StructuredStreamErrorCode::CursorExpired
+                                    | StructuredStreamErrorCode::OutOfWindow
+                            )
+                        });
                     let is_host_scope = termination
                         .as_ref()
                         .is_some_and(|t| t.scope == Some(StructuredStreamErrorScope::Host));

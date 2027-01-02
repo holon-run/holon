@@ -1257,10 +1257,12 @@ values: `"host"`, `"stream"`, `"subscription"`, `"protocol"`.
   before the stream becomes active: the termination of the still-opening
   binding records the sanitized snippet under the same rules, so an upstream
   open-phase rejection is not reduced to a code-only summary.
-- `CURSOR_EXPIRED` on a verified `exclusive` `standard_push`/`live_only` stream
-  is the only case where Holon automatically replaces rejected cursor progress.
-  Either the stream open or an in-progress stream terminating with an explicit
-  stream-scoped `CURSOR_EXPIRED` triggers one guarded recovery transaction: it
+- Holon first resumes each binding's own committed checkpoint, including after
+  upgrade or a historical gap. Automatic replacement requires a verified,
+  admitted exclusive `standard_push` stream and explicit `CURSOR_EXPIRED` on
+  a resumed request or after `/active`. Feishu (`live_only`) accepts stream
+  scope; Telegram (`offset`) accepts stream or subscription scope, affecting
+  only that binding. This is not a general offset reset. The transaction
   re-checks owner/binding/generation, authorization/lease/instance ownership,
   and that the rejected checkpoint is unchanged, then records a sanitized
   `degraded` + `CURSOR_EXPIRED` (`gap_detected=1`) state and clears only that
@@ -1270,12 +1272,14 @@ values: `"host"`, `"stream"`, `"subscription"`, `"protocol"`.
   stream. A committed `/active` installs its baseline and clears the current
   failure, but leaves the generation's historical gap visible. The gap alone
   never suppresses resume with a newer checkpoint. `INVALID_CURSOR`,
-  authentication/argument failures, unstructured errors, and non-`live_only`
+  authentication/argument failures, unstructured errors, and other
   sources keep their prior stop and progress-preservation behavior. A cursorless
   stream rejected with `CURSOR_EXPIRED` before `/active` stops instead of looping.
   Doctor reports `cursor_expired` with automatic recovery `possible` only
   for eligible recovery, otherwise `not_possible`. Recovery cannot replay
-  events missed in the gap; check upstream even after health returns to normal.
+  events missed in the gap. Unlike legacy Collect, Telegram standard Push
+  confirms upstream independently of Holon persistence. Replay is limited to
+  the plugin cache; no upstream offset reset or acknowledgement is implied.
   `retryable=false` never retries the old cursor; restart backoff reuses
   `initial_restart_backoff`..`max_restart_backoff` and is only reset by stable
   operation or a committed event, not by a single `/active`.
