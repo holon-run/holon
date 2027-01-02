@@ -54,7 +54,14 @@
 - [Connector configuration](https://holon.run/reference/configuration-connectors.md): Instances, access grants, and legacy bindings.
 - [Runtime configuration](https://holon.run/reference/configuration-runtime.md): Storage, retention, diagnostics, web search, and Inbox limits.
 - [Agent configuration](https://holon.run/reference/configuration-agents.md): Scheduling, advisory decisions, templates, supervised agents, and ACP.
-- [HTTP Control Plane](https://holon.run/reference/http-control-plane.md): REST endpoints, auth tokens, and SSE/payload contracts.
+- [HTTP control plane](https://holon.run/reference/http-control-plane.md): Authentication, discovery, trust boundaries, and the OpenAPI schema.
+- [HTTP: agents](https://holon.run/reference/http-control-plane-agents.md): Inspect, create, repair, and delete agents.
+- [HTTP: messages](https://holon.run/reference/http-control-plane-messages.md): Submit prompts, invoke agents, and manage queues and operator bindings.
+- [HTTP: tasks](https://holon.run/reference/http-control-plane-tasks.md): Command tasks, work items, and timers.
+- [HTTP: Inbox](https://holon.run/reference/http-control-plane-inbox.md): Inbox entries, subscriptions, webhooks, and callbacks.
+- [HTTP: connectors](https://holon.run/reference/http-control-plane-connectors.md): Connector instances, access grants, and tool calls.
+- [HTTP: workspaces](https://holon.run/reference/http-control-plane-workspace.md): Workspace attachments, worktrees, and desktop integration.
+- [HTTP: runtime](https://holon.run/reference/http-control-plane-runtime.md): Runtime management, model selection, ACP interactions, and Local Apps.
 - [OpenAPI 3.1 Specification](https://holon.run/reference/openapi.json): Machine-readable HTTP control plane OpenAPI schema.
 - [Agent Templates Catalog (JSON)](https://holon.run/assets/agent-templates.json): Official pre-built role templates and skill references.
 - [Supported Models](https://holon.run/reference/models.md): Built-in model and provider catalog.
