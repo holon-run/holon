@@ -207,7 +207,8 @@ fn quotas_cap_parts_characters_and_directory_inspection() -> Result<()> {
     let file = dir.join("self.md");
     fs::write(&file, "a".repeat(256_001))?;
     let docs = agent_memory_documents(&storage)?;
-    assert_eq!(docs.len(), 64);
+    // The FTS title is charged alongside each 4,000-character body.
+    assert_eq!(docs.len(), 63);
     assert_eq!(docs[0].metadata["quota_reason"], "total_indexed_chars");
     fs::write(
         &file,
@@ -223,5 +224,32 @@ fn quotas_cap_parts_characters_and_directory_inspection() -> Result<()> {
     let docs = agent_memory_documents(&storage)?;
     assert_eq!(docs.len(), 1);
     assert_eq!(docs[0].metadata["quota_reason"], "directory_entries");
+    Ok(())
+}
+
+#[test]
+fn oversized_heading_is_bounded_without_shortening_live_identity() -> Result<()> {
+    let (_dir, storage, dir) = fixture();
+    let file = dir.join("self.md");
+    let heading = "界".repeat(1_000_000);
+    fs::write(&file, format!("## {heading}A\n"))?;
+    let docs = agent_memory_documents(&storage)?;
+    assert!(docs.len() > 1);
+    let mut indexed_chars = 0;
+    for doc in &docs {
+        indexed_chars += doc.title.chars().count() + doc.body.chars().count();
+        assert_eq!(doc.metadata["heading"], "界".repeat(128));
+        assert_eq!(doc.metadata["heading_truncated"], true);
+        assert_eq!(doc.metadata["quota_truncated"], true);
+        assert_eq!(doc.metadata["quota_reason"], "total_indexed_chars");
+    }
+    assert!(indexed_chars <= 256_000);
+    let part = &docs[1];
+    let live = get_memory(&storage, &part.source_ref, None, None)?.unwrap();
+    assert_eq!(live.content, part.body);
+    assert_eq!(live.metadata, part.metadata);
+    // A change beyond the display prefix still invalidates the old ref.
+    fs::write(file, format!("## {heading}B\n"))?;
+    assert!(get_memory(&storage, &part.source_ref, None, None).is_err());
     Ok(())
 }

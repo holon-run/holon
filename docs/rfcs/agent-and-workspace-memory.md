@@ -225,8 +225,11 @@ scan, up to 32 files. It splits on top-level `## ` headings outside backtick
 and tilde fences, preserving a nonempty preamble (excluding a leading title)
 or a headingless body. Parts contain at most 4,000 Unicode characters, preferring
 boundaries outside fences, then lines, then scalar boundaries for long lines.
-There is no duplicate whole-file search row. At 128 parts or 256,000 indexed
-characters per agent, indexing stops before the next over-budget part.
+There is no duplicate whole-file search row. The title and `metadata.heading`
+use at most the first 128 Unicode characters of the normalized heading, with
+`heading_truncated: true` when shortened. The full heading determines identity.
+At 128 parts or 256,000 indexed characters (titles plus bodies) per agent,
+indexing stops before the next over-budget part.
 These are index limits, not write limits: `quota_truncated` and `quota_reason`
 on result metadata indicate partial coverage, not transient `stale_reasons`.
 

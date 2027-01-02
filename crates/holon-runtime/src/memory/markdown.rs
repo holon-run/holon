@@ -20,6 +20,7 @@ use sections::{blocks, Block, Part};
 const MAX_MEMORY_TOPIC_FILES: usize = 32;
 const MAX_MEMORY_TOTAL_CHUNKS: usize = 128;
 const MAX_MEMORY_TOTAL_INDEXED_CHARS: usize = 256_000;
+const MAX_MEMORY_DISPLAY_HEADING_CHARS: usize = 128;
 
 struct Topic<'a> {
     agent_id: &'a str,
@@ -57,8 +58,17 @@ impl Topic<'_> {
         doc.source_ref.push(':');
         doc.source_ref.push_str(&block.id);
         if let Some(heading) = &block.heading {
+            // Only the display copy is abbreviated; block.id uses the full heading.
+            let heading = match heading.char_indices().nth(MAX_MEMORY_DISPLAY_HEADING_CHARS) {
+                Some((end, _)) => {
+                    doc.metadata["heading_truncated"] = json!(true);
+                    &heading[..end]
+                }
+                None => heading.as_str(),
+            };
             doc.metadata["heading"] = json!(heading);
-            doc.title.push_str(&format!(": {heading}"));
+            doc.title.push_str(": ");
+            doc.title.push_str(heading);
         }
         doc.metadata["start_line"] = json!(part.start_line);
         doc.metadata["end_line"] = json!(part.end_line);
@@ -114,17 +124,17 @@ impl Projection {
             }
             let parts = block.parts();
             for (i, part) in parts.iter().enumerate() {
-                let chars = part.text.chars().count();
                 if self.documents.len() == MAX_MEMORY_TOTAL_CHUNKS {
                     self.quota = Some("total_chunks");
                     return false;
                 }
+                let doc = topic.chunk(&block, part, i + 1, parts.len());
+                let chars = doc.title.chars().count() + doc.body.chars().count();
                 if self.chars + chars > MAX_MEMORY_TOTAL_INDEXED_CHARS {
                     self.quota = Some("total_indexed_chars");
                     return false;
                 }
-                self.documents
-                    .push(topic.chunk(&block, part, i + 1, parts.len()));
+                self.documents.push(doc);
                 self.chars += chars;
             }
         }
