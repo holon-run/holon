@@ -8,7 +8,7 @@ order: 20
 
 这些页面阐述 Holon 核心对象的含义、它们之间的协作方式，以及你可以明确依赖的系统行为。建议先阅读运行时模型，再根据工作需要查阅对应的概念页面。
 
-第一组页面涵盖 Agent 及其运行环境：指引体系、模板、Skill 与工作区。随后的内容跟踪持续推进的工作：目标、任务、事件、协作、记忆与上下文。其余页面解释模型路由、Local App、交付结果以及信任与访问边界。
+第一组页面介绍 Agent 及其运行环境：指引、模板、Skill、连接器与工作区。随后介绍 Agent 如何通过目标、任务、事件、协作、记忆和上下文持续推进工作。其余页面解释模型路由、Local App、交付结果以及信任与访问边界。
 
 如果你想快速跑通第一个请求，请参阅[入门指南](../getting-started/)；如果需要完成特定目标的具体步骤，请参阅[指南](../guides/)。精确的参数与 Schema 归属于[参考](../reference/)；内部状态机与维护者细节则归属于[运行时规格](../spec/)。
 
@@ -30,6 +30,10 @@ order: 20
   可复用工作流与工具能力、Skill 管理以及已加载 Agent 指引之间的关系。
   <!-- mdorigin:index kind=article -->
 
+- [连接器与访问控制](./connectors-and-access.md)
+  连接器包、实例和凭据如何配合，以及为什么授权后还需要单独订阅事件。
+  <!-- mdorigin:index kind=article -->
+
 - [工作区与工作目录](./workspaces.md)
   Agent Home、项目工作区、执行根以及 worktree，以及工作区隔离的边界。
   <!-- mdorigin:index kind=article -->
@@ -39,7 +43,7 @@ order: 20
   <!-- mdorigin:index kind=article -->
 
 - [事件、等待与唤醒](./events-and-waits.md)
-  消息、任务结果、定时器与外部事件如何让 Agent 暂停并恢复已授权的工作。
+  消息、任务结果、定时器、Inbox 事件与等待如何让 Agent 暂停并恢复已授权的工作。
   <!-- mdorigin:index kind=article -->
 
 - [多 Agent 协作](./multi-agent-collaboration.md)

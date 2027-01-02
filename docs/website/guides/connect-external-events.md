@@ -1,23 +1,22 @@
 ---
 title: "Connect external events: Webhooks from GitHub to incident alerts"
-summary: Configure external Webhook callbacks in natural dialogue, suspend tasks with zero token consumption, and resume securely on external events.
+summary: Send a webhook to the built-in Inbox, verify delivery, acknowledge one entry, and rotate or revoke the URL.
 order: 100
 ---
 
 # Connect external events: Webhooks from GitHub to incident alerts
 
-In continuous integration (CI), code reviews, production alerts, and incident responses, keeping an agent continuously polling an external API burns tokens and wastes host system resources.
+Use a built-in Inbox webhook when a CI server or alerting service can send an HTTP POST to Holon. This example follows a GitHub Actions run. You’ll test delivery before trusting a wake to resume work.
 
-In Holon, you can connect external Webhook callbacks to an agent so it parks long-running work in a **zero-token suspended state** and wakes up when GitHub Actions finishes, GitLab pipelines change, or incident bots (Slack, Teams, PagerDuty, Alertmanager) send an HTTP notification. When resumed, the agent checks authoritative external state before continuing.
+If Holon needs to poll the source, see [MCP event subscriptions](connect-mcp-event-sources.md). To query an API from the agent, see [HTTP connectors](connect-http-connectors.md). [Connectors and access](../concepts/connectors-and-access.md) explains which permissions each path needs.
 
 ## Prerequisites
 
-- A running Holon runtime and [Web GUI](./use-web-gui.md) (default at `http://localhost:8080`) or CLI session.
-- An active long-lived agent (such as `builder` or `main`).
-- Network reachability from the external sender (GitHub, CI server, or monitoring service) to the Holon HTTP port (use Cloudflare Tunnel or Tailscale for local development).
-- No manual JSON payload construction required: obtain the callback URL via `holon agent trigger url` (or an authorized agent with the `ExternalTrigger` capability), then drive waits and verification in conversation.
+- A running Holon runtime, a test agent, and permission to manage its webhooks (`ExternalTrigger`).
+- A private Bash session with `holon`, `jq`, and `curl`.
+- A callback URL reachable by the sender. For public senders use HTTPS, expose only the webhook route, and redact paths from request logs.
 
-> **Need webhook buffering, deduplication, or quiet-window coalescing?** Use `holon inbox webhook url` and `holon inbox read` / `ack` instead of `holon agent trigger url`; see [Events and timers](/reference/events-and-timers.md#inbox-webhooks-and-consumption) and [Unify external notifications with Agent Inbox](connect-event-inbox.md).
+For full HTTP routes, headers, limits, and filter rules, see [Events and timers](../reference/events-and-timers.md#inbox-webhooks-and-consumption).
 
 ---
 
@@ -25,124 +24,164 @@ In Holon, you can connect external Webhook callbacks to an agent so it parks lon
 
 ### 1. Understand the Wake-Hint mechanism and trust boundaries
 
-Holon's event-driven architecture is built on two core security principles:
+Check delivery and resumption separately. A `202 Accepted` receipt tells you how Holon handled the request. An `inserted` entry is durable, but a wake may come later or be suppressed by policy.
 
-1. **Wake-Hint Delivery**: An incoming Webhook POST request serves purely as a **wake signal** to the scheduler. During the wait, the agent process is completely parked: no model inference runs, and zero tokens are consumed.
-2. **Strict Trust Boundaries**: External Webhooks originate from **untrusted input sources**. Anyone on the internet with network access could forge a request. Therefore, in Holon, **a Webhook wake never equals operator authorization or proof of task completion**. When awakened, the agent must use its own verified, read-only tools (such as querying GitHub's API for the recorded Commit SHA and check-run status) to inspect external reality before proceeding.
+Anyone with the URL can post a payload. Treat it as a hint: read the entry, then check the source with a trusted read-only tool. A wake notifies the agent without clearing a work item’s `WaitFor(wake="external")`.
 
 ---
 
 ### 2. Provision a Webhook callback URL
 
-Holon provisions each agent's default `wake_hint` callback URL on demand rather than injecting it into model context. Run `holon agent trigger url --agent <agent_id>` in an authorized terminal—or ask an agent that holds the `ExternalTrigger` capability to obtain it—and inspect the returned `trigger_url`:
+Replace `builder` with your test agent ID. Put `--agent` before the webhook subcommand. Start with a read-only check:
 
 ```bash
-holon agent trigger url --agent <agent_id>
+AGENT=builder
+holon inbox webhook --agent "$AGENT" list
 ```
 
-To check whether a trigger is already active or whether `callback_base_url` is loopback-only without exposing any secret, run:
+The output is sanitized: it reports each binding's `webhook_name`, `status`, `token_fingerprint`, wake policy, and `callback_base_url_is_loopback` without exposing the capability token. If `callback_base_url_is_loopback` is `true`, external cloud senders will not be able to reach the generated URL until you configure a reachable public or tunnel `callback_base_url`.
+
+Choose an unused name. Capture the URL without printing it:
 
 ```bash
-holon agent trigger status --agent <agent_id>
+set +x
+WEBHOOK_URL=$(holon inbox webhook --agent "$AGENT" url --name github-ci \
+  --policy coalesced --quiet-window-ms 5000 --max-hold-ms 30000 \
+  --json | jq -er '.webhook_url')
 ```
 
-Configure your GitHub repository webhook with the returned `trigger_url`:
+`url` changes settings. For an active name it reuses the token but applies the supplied policy and filters. Omitting filters clears them. Use `list` for inspection.
 
-- **Webhook URL**: `https://your-holon-host.example.com/api/callbacks/wake/cb_xxxxxx...`
-- **HTTP Method**: `POST`
-- **Content-Type**: `application/json` (or empty body)
-- **GitHub Configuration Steps**:
-  1. Open your GitHub repository -> **Settings** -> **Webhooks** -> **Add webhook**.
-  2. Paste `trigger_url` into **Payload URL**.
-  3. Select `application/json` as the Content type.
-  4. Under **Which events would you like to trigger this webhook?**, check **Workflow runs**.
-
-> **Security Note**: This URL contains a capability secret. Anyone with access to the URL can wake the agent. Never commit it to public repositories or paste it into shared chat rooms.
+The URL contains a secret (`iwh_…`). Keep it out of chats, issues, shared logs, and source control. After the test below, transfer it privately to the sender’s webhook configuration. For GitHub, select **Workflow runs** and send JSON by `POST`.
 
 ---
 
 ### 3. Instruct the agent to start the task and park for completion
 
-Once the Webhook is configured, describe the goal to your agent in natural language. The agent records the tracked objective into a WorkItem and registers an external wait:
+For a live run, give the agent a condition it can verify:
 
-**Example operator prompt**:
-> "We pushed a major refactoring commit to PR #42. Trigger CI, park your execution, and wake up when CI finishes. If the build fails, extract the failed test logs; if it succeeds, report a verified completion summary."
+> Track CI for the current head commit of PR #42. When notified, compare the run’s commit with the PR head and check the required jobs. If they’re still running, keep waiting. Report failures without retrying the jobs.
 
-**Agent execution sequence**:
-1. The agent creates a dedicated WorkItem to track PR #42 verification;
-2. It registers an external wait on `github:owner/repo#run/42` with an automatic 30-minute fallback deadline;
-3. The agent yields the turn with a brief waiting summary and enters a **suspended state**, waiting for the incoming Webhook.
+The agent can park with `WaitFor(wake="external", …)` and set `recheck_after_ms` as a fallback. This does not configure the sender. Once the agent verifies the condition, it can resume the work item with `PickWorkItem(work_item_id=…, clear_blocker=true, reason=…)`.
 
 ---
 
 ### 4. Send a test wake and verify end-to-end resumption
 
-Before relying on real CI runs, you can send a dry-run test wake from a remote host or local terminal:
-
-**Simulate a test wake**:
+Run this in the same private shell. Pass the URL over stdin so it stays out of the `curl` argument list:
 
 ```bash
-curl -X POST "https://your-holon-host.example.com/api/callbacks/wake/cb_xxxxxx..."
+printf 'url = "%s"\n' "${WEBHOOK_URL:?}" | curl -q --config - -i -X POST \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: test-delivery-001" \
+  -H "X-Holon-Event: workflow_run" \
+  -H "X-Holon-Subject: PR #42 CI dry-run" \
+  -d '{"repo":"owner/repo","pr":42,"status":"in_progress"}'
 ```
 
-**Observe the agent's behavior**:
-1. The Holon endpoint returns `200 OK` immediately;
-2. The scheduler wakes the parked WorkItem;
-3. The agent resumes execution and immediately queries GitHub API to check the actual state of PR #42;
-4. If the build is still running (e.g., in a premature test wake), the agent recognizes the in-progress state and re-registers the wait;
-5. When the build has actually finished, the agent parses the logs and delivers a clean completion brief in the Web GUI.
+Expect `202 Accepted`. The actual position and IDs will vary:
+
+```json
+{
+  "ok": true,
+  "binding_id": "webhook:<agent_id>:github-ci",
+  "disposition": "inserted",
+  "entry_id": "<entry_id>",
+  "position": 1
+}
+```
+
+Sending the exact same request again with `Idempotency-Key: test-delivery-001` returns `202 Accepted` with `"disposition": "duplicate"` and the same `entry_id` and `position` (reusing the same deduplication ID with a **different** payload returns `409 external_event_id_conflict`). Built-in ingress maps `Idempotency-Key`, `Webhook-Id`, `X-GitHub-Delivery`, and `X-Request-Id` automatically for deduplication.
+
+Set `ENTRY_ID` to the `entry_id` in the receipt. Read the test entry even if the agent has already acknowledged it:
+
+```bash
+ENTRY_ID='replace-with-entry-id'
+holon inbox status --agent "$AGENT"
+holon inbox read --agent "$AGENT" --binding "webhook:$AGENT:github-ci" --limit 10
+holon inbox read "$ENTRY_ID" --agent "$AGENT"
+```
+
+Review the payload, then acknowledge just that entry. Avoid `--through`: it also acknowledges other bindings’ entries up to that position.
+
+```bash
+holon inbox ack --agent "$AGENT" --id "$ENTRY_ID"
+```
+
+The test payload cannot prove that CI finished. After connecting the real sender, check that the agent verifies the right commit and resumes only when the condition holds.
 
 ---
 
 ### 5. Common Integration Patterns
 
-| External Service | Trigger Scenario | Recommended Webhook Configuration |
+| External Service | Trigger Scenario | Recommended Inbox Webhook Configuration |
 |---|---|---|
-| **GitHub Actions** | CI build completion for PR reviews and merges | Repository Webhook subscribing to `Workflow runs`. The agent verifies Commit SHA and check-runs upon wake. |
-| **GitLab CI/CD** | Pipeline success or failure notifications | Project Webhook subscribing to `Pipeline events`. |
-| **Monitoring Alerts (Alertmanager / Sentry)** | Incident alerts waking an on-call diagnostic agent | Webhook receiver configured to wake the agent, which inspects cluster metrics and logs. |
-| **Team Chatbots (Slack / Teams / Lark)** | Operator or team members pinging an agent bot | Bot webhook events wake the agent to create and resolve tracked WorkItems. |
+| **GitHub Actions** | CI build completion for PR reviews and merges | Repository webhook subscribing to `Workflow runs`. Holon reads `X-GitHub-Delivery` for deduplication and `X-GitHub-Event` as the event name; set a short `--quiet-window-ms` to coalesce multi-job fan-out, and have the agent verify Commit SHA and check-runs on wake. |
+| **GitLab CI/CD** | Pipeline success or failure notifications | Project webhook subscribing to `Pipeline events`. Send `X-Holon-Event` or use a dedicated `--name gitlab-ci` binding; the agent queries GitLab state before resuming work. |
+| **Monitoring Alerts (Alertmanager / Sentry)** | Incident alerts waking an on-call diagnostic agent | Configure a named webhook (for example `--name alerts --policy coalesced --quiet-window-ms 5000 --max-hold-ms 30000`) to absorb alert storms; the agent reads the entry, inspects cluster metrics and logs via read-only tools, and acks each triaged alert. |
+| **Team Chatbots (Slack / Teams / Lark)** | Outbound bot webhook events notifying an agent | Configure the bot callback to post to a dedicated `--name chat-events` binding; if you need bidirectional structured event feeds and bound tools instead of raw webhooks, see [Connect MCP event sources and tools](connect-mcp-event-sources.md). |
 
 ---
 
 ## Production Security and Capability Lifecycle
 
 ### 1. Capability Rotation
-If a Webhook URL is accidentally committed to a repository or exposed in application logs, rotate it immediately from the CLI (or ask an authorized agent with the `ExternalTrigger` capability):
+
+If the URL leaks, rotate it immediately. Replace the sender’s stored URL with the new one:
 
 ```bash
-holon agent trigger rotate --agent <agent_id>
+set +x
+WEBHOOK_URL=$(holon inbox webhook --agent "$AGENT" rotate --name github-ci --json | jq -er '.webhook_url')
 ```
 
-Rotating revokes the compromised URL and issues a replacement; requests to the old URL return `404`/`401`. To disable callbacks without creating a replacement, run:
+Rotating bumps the binding's `generation`, immediately invalidates the old capability token, and returns a new `webhook_url` (`Cache-Control: no-store`). Requests to the old URL fail immediately with `403 Forbidden`.
+
+To disable a webhook binding without issuing a replacement, revoke it:
 
 ```bash
-holon agent trigger revoke --agent <agent_id>
+holon inbox webhook --agent "$AGENT" revoke --name github-ci
+unset WEBHOOK_URL
 ```
 
-Keep returned URLs out of shared chat logs, issue comments, and version control.
+Calling `url` again for a revoked name creates a new token and reactivates the binding.
 
 ### 2. Automatic Cleanup on Agent Deletion
-When an ephemeral subagent completes its project and is cleaned up, Holon automatically deletes all registered external triggers and revokes associated callback capabilities, preventing dangling endpoints.
+
+Stopping an agent does **not** revoke built-in webhooks. The stopped agent ignores wakes. Revoke the webhook explicitly to stop deliveries. Deleting the agent removes its Inbox entries, bindings, and tokens.
+
+### 3. Migrating from deprecated `holon agent trigger` and legacy wake routes
+
+`holon agent trigger`, `holon agent reset-callback`, and `/api/callbacks/wake/:callback_token` are deprecated. Create a named Inbox webhook, switch the sender to the new URL, and verify the receipt and entry. Then revoke the old trigger with `holon agent trigger revoke --agent "$AGENT" --id <trigger_id>`. Without `--id`, this revokes the default trigger.
+
+See [Deprecated callback compatibility routes](../reference/events-and-timers.md#deprecated-callback-compatibility-routes) for the full compatibility table.
 
 ---
 
 ## Troubleshooting
 
 ### The external service sent a Webhook, but the agent did not resume
-- **Verify network ingress**: If Holon runs on `127.0.0.1`, public cloud services cannot reach it without an ingress proxy or tunnel (such as Cloudflare Tunnel).
-- **Check agent execution queue**: If the agent is actively executing a foreground command, the wake event is queued and will resume the task as soon as the current turn yields.
-- **Verify credential freshness**: If the callback was rotated recently, ensure the sender updated its payload URL.
+
+- **Verify network ingress and `callback_base_url`**: Run `holon inbox webhook --agent <agent_id> list` and check `callback_base_url_is_loopback`. If Holon listens only on `127.0.0.1`, public services cannot reach it without a reverse proxy or tunnel.
+- **Check the HTTP response code**:
+  - `403 Forbidden`: Check for an invalid, rotated, or revoked URL. Do not run `url` just to check status.
+  - `409 external_event_id_conflict`: The sender reused a deduplication header (`Idempotency-Key`, `Webhook-Id`, `X-GitHub-Delivery`, or `X-Request-Id`) with a different payload.
+  - `413 payload_too_large`: The request body exceeded the inbox payload limit (default 256 KB).
+  - `429 inbox_backpressure`: The agent's unread inbox reached its quota (10,000 entries or 64 MiB); inspect and acknowledge backlog with `holon inbox read` and `holon inbox ack`.
+- For `202`, check `disposition` first. `filtered` means no entry was saved. A retained entry can still be silent: check `--policy quiet`, `--wake-filter`, `X-Holon-Wake-Class: record_only`, and whether the agent is running.
 
 ### Why doesn't the agent trust the payload content directly?
-- This is an intentional security design. Payloads can be spoofed or manipulated. Holon treats webhooks strictly as wake signals; the agent must always inspect authoritative state via trusted tools to prevent prompt injection and unauthorized execution.
+
+- This is an intentional security boundary. Webhook payloads are stored as untrusted external evidence because anyone with the URL could spoof or manipulate the body. Holon treats inbound webhooks as wake and evidence signals; the agent must verify authoritative state via trusted read-only tools before taking action, preventing prompt injection and unauthorized execution.
 
 ---
 
 ## Related links
 
-- [Events, Waits, and Resumption](/concepts/events-and-waits.md) — Event-driven kernel architecture
-- [Unify external notifications and async events with Agent Inbox](connect-event-inbox.md) — Shared multi-source subscriptions, filtering, and batch triage
-- [Schedule Periodic Agent Work](schedule-agent-work.md) — Cron-like timers and recurring patrols
-- [Wake Agents on Web Page Diffs with changedetection.io](changedetection-webhook-setup.md) — Monitoring web pages with Webhook wakeups
-- [Trust Boundaries and Authorization](/concepts/trust-boundaries.md) — Safe handling of untrusted inputs
+- [Connectors and access control](../concepts/connectors-and-access.md) — How webhooks, MCP event sources, HTTP connectors, and access boundaries fit together
+- [Events, waits, and wakeups](../concepts/events-and-waits.md) — Event-driven kernel architecture and explicit `WaitFor` semantics
+- [Events and timers reference](../reference/events-and-timers.md#inbox-webhooks-and-consumption) — Full HTTP routes, headers, limits, and CLI contracts
+- [Connect MCP event sources and tools](connect-mcp-event-sources.md) — Stream or poll structured external events into the built-in Inbox with scoped credentials
+- [Connect HTTP APIs as agent tools](connect-http-connectors.md) — Bind OpenAPI, GraphQL, or JSON-RPC APIs so woken agents can verify external state safely
+- [Schedule Periodic Agent Work](schedule-agent-work.md) — One-shot, interval, and calendar timers
+- [Wake Agents on Web Page Diffs with changedetection.io](changedetection-webhook-setup.md) — Monitoring web pages with webhook wakeups
+- [Trust Boundaries and Authorization](../concepts/trust-boundaries.md) — Safe handling of untrusted inputs

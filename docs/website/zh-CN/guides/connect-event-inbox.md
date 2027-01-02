@@ -1,31 +1,34 @@
 ---
 title: "用外部 Agent Inbox 服务收口通知与异步事件（旧版）"
-summary: 针对外部 @holon-run/agentinbox 服务的旧版集成说明；新配置请优先使用 Holon 内置 Inbox 与已绑定的 MCP 事件连接器。
+summary: 维护已部署的独立 @holon-run/agentinbox 服务。新部署请通过 MCP 连接器或 Webhook 将事件接入 Holon 内置 Inbox。
 order: 125
 ---
 
 # 用 Agent Inbox 统一收口外部通知与异步事件
 
-> **遗留（legacy）外部服务指南：** 本页介绍与外部 `@holon-run/agentinbox` 服务的既有集成。新的事件订阅默认使用 Holon 运行时内置 Inbox 加已绑定的 MCP connector；参见[连接 MCP 事件源与工具](./connect-mcp-event-sources.md)。
+> **遗留（legacy）外部服务指南（仅限已有部署）：** 本页仅保留给需要维护或迁移**已有**独立 `@holon-run/agentinbox` 部署的操作者。**新配置请勿安装 `@holon-run/agentinbox`。**
 
-当你的 Agent 需要持续关注多来源、高频率或突发性外部通知——例如 GitHub PR 评论与 CI 状态、群聊 `@` 提及或邮箱来信——同时又不想把原始推送直接灌满对话队列，或在每个 Agent 里重复造一遍连接器时，可以按本指南接入 **Agent Inbox**（`agentinbox`）。
+对于新接入的需求，请直接按数据源选择对应的 Holon 内置路径：
 
-在[为 Agent 配置外部事件 Webhook](connect-external-events.md) 中介绍的直连 Webhook 适合“一个外部回调唤醒一个挂起任务”的点对点场景；而当多个 Agent 需要复用同一套仓库或邮箱监听源，或事件本身需要过滤、合并摘要、分批确认与归档时，更适合由 **Agent Inbox** 作为共享的本地事件收口层。
-
-> **内置单 Agent 收件箱 Webhook：** 如果你只需要为单个 Holon Agent 提供持久化 Webhook 缓冲、投递 ID 去重、静默窗口合并唤醒与 `read`/`ack` 游标管理，而不想额外部署 Node.js `agentinbox` 服务，可以直接使用 Holon 内置的 `holon inbox webhook` 与 `holon inbox status|read|ack`。详情见[事件与定时器参考](/zh-CN/reference/events-and-timers.md#收件箱-webhook-与消费契约)。
+- **MCP 事件源接入 Holon 内置 Inbox（默认）：** 对于 GitHub、Email、Telegram、飞书、企业微信、Gitea 等 MCP 事件源，请从[官方连接器目录](/zh-CN/connectors/)安装官方包或注册手动 MCP 服务器，并直接订阅到 Holon 内置 Inbox。参见[接入 MCP 事件源与工具](connect-mcp-event-sources.md)。
+- **仅需 HTTP API 工具：** 如果只需按需调用 OpenAPI、GraphQL 或 JSON-RPC 接口而不需要入站事件订阅，参见[将 HTTP API 接入为 Agent 工具](connect-http-connectors.md)。
+- **HTTP 推送：** 使用[内置 Inbox Webhook](connect-external-events.md)，无需额外部署 Node.js 服务。
+- **运行时核心概念：** 参见[连接器与访问控制](../concepts/connectors-and-access.md)与[事件、等待与唤醒](../concepts/events-and-waits.md)。
 
 ## 适用场景
 
-- 常驻代码审查或文档维护 Agent 需要长期关注仓库协作动态，同时针对单个 PR 挂载临时评审/CI 订阅并在合入后自动清理。
-- 多个本地 Agent 需要共享同一个 GitHub 仓库、飞书机器人连接或邮箱信箱，但各自只订阅自己关心的过滤子集。
-- 外部消息存在突发潮汐或营销噪音（如一次 Push 触发多个 CI Workflow、自动化引导邮件等），需要以轻量 `wake_hint` 唤醒、按需拉取有限批次，并严格受限于 `AGENTS.md` 审批门禁。
+仅在以下旧部署场景中参考本指南：
+
+- 你已在宿主机运行独立的 `@holon-run/agentinbox` 守护进程并与 Holon 对接，需要查看、重绑或排查既有的 Agent 目标与订阅。
+- 你正在盘点旧版 `agentinbox` 事件源、摘要策略或 `AGENTS.md` 分拣边界，以迁移到 Holon 内置 Inbox + MCP 连接器（[接入 MCP 事件源与工具](connect-mcp-event-sources.md)）或内置收件箱 Webhook（[事件与定时器：收件箱 Webhook 与消费契约](../reference/events-and-timers.md#收件箱-webhook-与消费契约)）。
+- **不适用于新部署：** 如果你是首次接入 GitHub、邮箱、飞书或 Webhook 通知（无论单 Agent 还是多 Agent），请勿安装 `@holon-run/agentinbox`，直接从[接入 MCP 事件源与工具](connect-mcp-event-sources.md)或[为 Agent 配置外部事件 Webhook](connect-external-events.md)开始。
 
 ## 前置条件
 
 - 已启动 Holon 运行时与 [Web GUI](use-web-gui.md)（默认地址 `http://127.0.0.1:7878/`），并配置好可用模型路由（参见[配置与切换大模型](configure-models.md)）。
-- 宿主机已安装 Node.js（22.23.4+、24.22.1+ 或 26.12.1+）与 `@holon-run/agentinbox`（`npm install -g @holon-run/agentinbox`）。
-- 如需接入 GitHub、飞书或邮箱适配器，宿主机已安装 `uxc` 并完成对应凭据授权（例如本机 `gh` 已登录后导入 `uxc`）。
-- 一个长生命周期 Agent：既可以从已内置 `agentinbox` 技能的角色模板创建（如 `code-reviewer`、`docs-steward`、`issue-triager`、`email-assistant`），也可以在现有 Agent 对话中启用 `agentinbox` Skill。
+- 宿主机上**已存在**的旧版部署环境：已运行 Node.js（22.23.4+、24.22.1+ 或 26.12.1+）且此前已安装 `@holon-run/agentinbox`（新部署请勿安装，改用 Holon 内置 Inbox 与 MCP 连接器）。
+- 如已有 GitHub、飞书或邮箱适配器：宿主机已安装 `uxc` 并完成对应凭据授权（例如本机 `gh` 已登录后导入 `uxc`）。
+- 一个已配置旧版 `agentinbox` Skill 的既有长生命周期 Agent。
 
 ---
 
@@ -95,15 +98,15 @@ Agent Inbox 将**共享事件源**（按仓库、邮箱或群连接托管一次�
 
 ## Agent Inbox 与直连 Webhook 的分工对比
 
-| 对比维度 | 直连 Webhook（`holon agent trigger`） | 内置收件箱 Webhook（`holon inbox webhook`） | 外部 Agent Inbox（`@holon-run/agentinbox`） |
-|---|---|---|---|
-| **最适用场景** | 无状态单点对单点唤醒（单个 CI 回调、changedetection.io、GlitchTip） | 无需额外服务的单 Agent Webhook 缓冲、去重与合并唤醒 | 多来源、需过滤、需复用或高突发通知（GitHub、邮箱、飞书） |
-| **连接器托管** | 外部服务直接向 Holon 回调 URL 发 POST | 外部服务直接向 `/api/inbox/webhooks/:token` 发 POST | 本地 `agentinbox` 守护进程通过 `uxc` 统一托管共享源 |
-| **多 Agent 复用** | 每个 Agent 各自暴露并维护回调地址 | 每个 Agent 独立维护自己的收件箱账本与 Webhook 绑定 | 一个共享仓库/邮箱源可同时服务多个 Agent，各自订阅不同子集 |
-| **突发与降噪能力** | 每次 POST 立即触发一次唤醒 | 按投递 ID 去重、按静默窗口合并唤醒，支持有界 `read` / `ack` | 支持结构化过滤、摘要线程聚合、有限批次拉取与 `--through` 确认 |
-| **回复与出站能力** | Agent 自行调用外部 CLI 或 API | Agent 自行调用外部 CLI 或 API | 随条目附带受控 `DeliveryHandle` / 线程元数据（受 `AGENTS.md` 门禁约束） |
+| 对比维度 | 已弃用的直连回调 | 内置收件箱 Webhook（`holon inbox webhook`） | 内置 MCP + Inbox（`holon inbox sub` / `follow`） | 外部 Agent Inbox（`@holon-run/agentinbox`，旧版） |
+|---|---|---|---|---|
+| **最适用场景** | 仅兼容已有回调 | 需要持久化缓冲、去重与合并唤醒的推送型 Webhook（无需额外服务） | **新部署默认路径** — 长期或任务级事件流与工具（GitHub、邮箱、Telegram、飞书、企业微信、Gitea 等 MCP 源） | **仅限已有独立部署**（不推荐新用户安装） |
+| **连接器托管** | 外部服务直接向 Holon 回调 URL 发 POST | 外部服务直接向 `/api/inbox/webhooks/:token` 发 POST | Holon runtime 宿主统一托管 MCP 连接器（`stdio` 或 `streamable_http`）与宿主侧凭据 | 独立的本地 `agentinbox` Node.js 守护进程通过 `uxc` 托管共享源 |
+| **多 Agent 复用** | 每个 Agent 各自暴露并维护回调地址 | 每个 Agent 独立维护自己的收件箱账本与 Webhook 绑定 | 单个连接器实例可通过 `connectors.access` 授权多个 Agent 共享，各 Agent 独立订阅（核验后的 GitHub 源还自动归并可重放事件流） | 旧版共享守护进程以各自订阅过滤服务多个 Agent |
+| **突发与降噪能力** | 经 Inbox 异步处理 | 按投递 ID 去重、按静默窗口合并唤醒，支持有界 `read` / `ack` | 持久化收件箱账本、`--receive-filter` / `--wake-filter`、合并或静默策略、`--retire-on-terminal`、`--ttl` 与有界 `read` / `ack` | 结构化过滤、摘要线程聚合、有限批次拉取与 `--through` 确认 |
+| **出站工具与回复能力** | Agent 自行调用外部 CLI 或 API | Agent 自行调用外部 CLI 或 API | 宿主代为转发 `holon connector call`，Agent 的 shell 不接触原始密钥 | 随条目附带受控 `DeliveryHandle` / 线程元数据（受 `AGENTS.md` 门禁约束） |
 
-两条路径底层都复用 Holon 的 `wake_hint` 唤醒机制，并遵守同一条安全红线：外部事件载荷永远不等于操作者授权。
+所有路径都遵守 Holon 同一条信任边界：外部事件载荷与唤醒信号永远不等于操作者授权。新部署请按需选择内置 MCP + Inbox（[接入 MCP 事件源与工具](connect-mcp-event-sources.md)）、内置收件箱 Webhook（[事件与定时器：收件箱 Webhook 与消费契约](../reference/events-and-timers.md#收件箱-webhook-与消费契约)）或直连 Webhook（[为 Agent 配置外部事件 Webhook](connect-external-events.md)）；底层模型见[连接器与访问控制](../concepts/connectors-and-access.md)与[事件、等待与唤醒](../concepts/events-and-waits.md)。
 
 ---
 
@@ -167,9 +170,14 @@ agentinbox subscription remove <subscriptionId>
 
 ## 另见
 
-- [为 Agent 配置外部事件 Webhook：从 GitHub 到即时通讯通知响应](connect-external-events.md) — 点对点直连 Webhook 唤醒指南
-- [发现、启用与核验 Agent Skill](use-skills.md) — 在对话中按需安装并启用 `agentinbox` 等 Skill
+- [接入 MCP 事件源与工具](connect-mcp-event-sources.md) — 将 MCP 事件源订阅到 Holon 内置 Inbox 的默认推荐路径
+- [官方连接器目录](/zh-CN/connectors/) — 官方 MCP 与 HTTP 连接器包目录
+- [将 HTTP API 接入为 Agent 工具](connect-http-connectors.md) — 按需调用 OpenAPI、GraphQL 与 JSON-RPC 接口
+- [为 Agent 配置外部事件 Webhook：从 GitHub 到即时通讯通知响应](connect-external-events.md)
+- [事件与定时器：收件箱 Webhook 与消费契约](../reference/events-and-timers.md#收件箱-webhook-与消费契约) — 无需额外服务的内置收件箱 Webhook（`holon inbox webhook`）
+- [连接器与访问控制](../concepts/connectors-and-access.md) — 连接器实例、`connectors.access` 与内置 Inbox 订阅模型
+- [事件、等待与唤醒](../concepts/events-and-waits.md) — Holon 事件驱动内核与唤醒机制
+- [信任边界与权限治理](../concepts/trust-boundaries.md) — 外部不可信输入的安全隔离原则
+- [发现、启用与核验 Agent Skill](use-skills.md) — 在对话中按需安装并启用 Agent Skill
 - [让 Agent 执行定时巡检与周期性任务](schedule-agent-work.md) — 基于定时器的周期巡检与提醒
 - [排查卡住或无响应的 Agent 任务](troubleshooting.md) — 定位任务静默、唤醒丢失与阻塞状态
-- [事件、等待与唤醒核心概念](/zh-CN/concepts/events-and-waits.md) — Holon 事件驱动内核与唤醒机制
-- [信任边界与权限治理](/zh-CN/concepts/trust-boundaries.md) — 外部不可信输入的安全隔离原则

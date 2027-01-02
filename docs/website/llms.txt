@@ -15,7 +15,8 @@
 
 - [Runtime Model](https://holon.run/concepts/runtime-model.md): How the daemon, clients, agents, work items, tasks, and workspaces fit together.
 - [Work Items and Tasks](https://holon.run/concepts/work-items-and-tasks.md): Durable multi-turn objectives (`WorkItem`) vs. supervised execution handles (`Task`).
-- [Events, Waits, and Wakeups](https://holon.run/concepts/events-and-waits.md): Zero-token suspension on `WaitFor` conditions and event-driven resumption.
+- [Connectors and Access](https://holon.run/concepts/connectors-and-access.md): How packages, instances, credentials, and agent bindings control tool calls and event subscriptions.
+- [Events, Waits, and Wakeups](https://holon.run/concepts/events-and-waits.md): How subscriptions and webhooks deliver events, when an agent wakes, and what `WaitFor` records.
 - [Workspaces and Worktrees](https://holon.run/concepts/workspaces.md): Separating `agent_home` from project workspaces and isolating parallel edits with `git worktree`.
 - [Trust Boundaries](https://holon.run/concepts/trust-boundaries.md): Separating operator authority, agent guidance, tool results, and untrusted external wakes.
 - [Architecture Comparison](https://holon.run/concepts/architecture-comparison.md): Self-owned Rust agent runtime vs. CLI orchestration shells and hosted cloud bots.
@@ -24,10 +25,10 @@
 
 - [Run a Long-Lived Task](https://holon.run/guides/run-long-lived-task.md): Track progress across sessions and survive daemon restarts.
 - [Build a Local PR Code Reviewer](https://holon.run/guides/build-code-reviewer.md): Continuous event-driven PR review with `code-reviewer`.
-- [Connect External Events](https://holon.run/guides/connect-external-events.md): Webhook ingress and `wake_hint` verification.
-- [Connect MCP Event Sources and Tools](https://holon.run/guides/connect-mcp-event-sources.md): Register an MCP connector, bind scoped tools and events to an agent, stream or poll events into the inbox, and call bound tools through the host.
+- [Connect External Events](https://holon.run/guides/connect-external-events.md): Receive HTTP webhooks in the built-in Inbox and verify delivery.
+- [Connect MCP Event Sources and Tools](https://holon.run/guides/connect-mcp-event-sources.md): Grant connector-wide access, subscribe to selected events, and call tools through the host.
 - [Build an AgentInbox plugin](https://holon.run/guides/develop-agentinbox-plugin.md): Implement a local MCP polling server in Python and verify delivery to an agent's inbox.
-- [Connect HTTP APIs as Agent Tools](https://holon.run/guides/connect-http-connectors.md): Register an OpenAPI, GraphQL, or JSON-RPC service, sync its schema, bind operations to an agent, and call them without exposing credentials.
+- [Connect HTTP APIs as Agent Tools](https://holon.run/guides/connect-http-connectors.md): Register an OpenAPI, GraphQL, or JSON-RPC service, sync its schema, and grant an agent access to the connector.
 - [Automate Holon over HTTP](https://holon.run/guides/automate-over-http.md): Submit and monitor work through the HTTP control plane.
 - [Configure and Switch Models](https://holon.run/guides/configure-models.md): Local Ollama/vLLM setup, cloud providers, and failover chains.
 
