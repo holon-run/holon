@@ -86,7 +86,7 @@ Select an agent from the Dashboard to open its conversation page:
   it easier to debug agent behavior.
 - **Live conversation updates** — watch new turns, tool activity, and completion
   briefs update in real time.
-- **Waiting & scheduler indicators** — clearly displays explicit wait states when agents invoke `WaitFor` (waiting on background tasks, external callbacks, or operator input), including delivery modes (`final` vs `silent`).
+- **Waiting & scheduler indicators** — clearly displays explicit wait states when agents invoke `WaitFor` (waiting on background tasks, external events, or operator input), including delivery modes (`final` vs `silent`).
 
 ## Delete a turn's content
 
@@ -196,7 +196,7 @@ When viewing an agent or the Dashboard, the right panel shows:
   the manager warns that external senders cannot reach it until a public base
   URL is configured. See
   [Inbox webhooks and consumption](/reference/events-and-timers.md#inbox-webhooks-and-consumption)
-  and [Connect Event Inbox](connect-event-inbox.md).
+  and [Set up and test a webhook](connect-external-events.md).
 - **Tool latency** — per-tool call count and total duration.
 
 The inspector refreshes while it is open and stops background reads when the

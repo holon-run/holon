@@ -9,7 +9,7 @@ order: 88
 This guide shows how to set up a long-lived GitHub Pull Request reviewer from the `code-reviewer` template. After creating the agent in the Web GUI, you do most of the setup in plain conversation: ask the agent to attach the repository, record its review and merge boundaries, connect event subscriptions, and re-verify PRs as new commits and CI results arrive.
 
 - For a one-shot command-line review of a single PR, see [Run a GitHub task with `holon solve`](./run-github-task.md).
-- For the real production case behind this workflow (including how `holon-reviewer` handled multi-round fixes on PR #2854 and reviewed 95% of merged PRs over three months), read [Beyond a one-time review: build a reviewer that follows PRs with Holon](../blog/one-pr-one-work-item.md).
+- See [how the reviewer followed PR #2854](../blog/one-pr-one-work-item.md) through several rounds of fixes.
 
 ## Before you start
 
@@ -101,7 +101,7 @@ Follow https://github.com/owner/repo/pull/123 using your github-pr-inbox skill f
   - `github.pr.checks_settled` (`poll` delivery, `coalesced` policy, retire on terminal) for settled CI results;
 - Reads pending inbox entries on wake, verifies current GitHub state before acting, acknowledges each handled entry by ID, and retires or removes its temporary subscriptions once the PR merges or closes.
 
-> **Scope**: `github-pr-inbox` follows one PR at a time and does not discover newly opened PRs across a repository. Assign new PRs individually in chat, or wire up a separately authorized external event source if you need repository-wide new-PR discovery.
+**Want the reviewer to find new PRs?** `follow-pr` needs a PR number. You can assign each PR in chat or authorize `github.repo.events` on the GitHub connector and [create a separate subscription](./connect-mcp-event-sources.md) for the repository. For `owner/repo`, use `{"repo":"owner/repo","eventTypes":["PullRequestEvent"]}`. Ask the reviewer to check which PRs have just opened and reuse the work item for any PR it already tracks.
 
 ### 5. Verify automatic re-review and merge cleanup
 
@@ -118,7 +118,7 @@ Let a real PR go through an update cycle without sending `"please continue"` mes
 When something looks off, ask `reviewer` to diagnose it in conversation first:
 
 - **A followed PR got new comments or CI results, but the reviewer did not wake up**:
-  Ask in chat: `"Run holon inbox status, check connector access and this PR's github.pr.activity and github.pr.checks_settled subscriptions, and report any missing connector access or paused subscription."` (Connector access alone does not deliver events, and the built-in `github-pr-inbox` path is per-PR only; newly opened PRs must be assigned individually or routed through a separately authorized external event source.)
+  Ask in chat: `"Run holon inbox status, check connector access and this PR's github.pr.activity and github.pr.checks_settled subscriptions, and report any missing access or paused subscription."`
 - **The author pushed a new commit, but the agent cited old CI results**:
   Ask in chat: `"Re-check the latest head SHA on this PR and verify the CI status for that specific commit."`
 - **You want to tighten review rules or switch to manual merging**:

@@ -19,7 +19,7 @@ order: 32
 `email-assistant` 负责对传入邮件进行分诊、标记待办事项、草拟回复供操作者审批，并持续跟踪沟通闭环。
 
 - **分诊与草稿优先，绝不自动发送**：协助整理收件箱信息流、提取行动项并拟定回复草案。未经操作者显式授权，绝不擅自发送邮件或变更外部邮件服务配置。
-- **预装工作流技能**：内置 `email-workflow`（包含处理规范、典型场景与草稿拟定规则）、`uxc` 与 `sview`。
+- **预装工作流技能**：预装 `email-workflow`（包含处理规范、典型场景与草稿拟定规则）、`uxc` 与 `sview`。
 - **严格边界**：所有外发邮件必须经操作者确认。引用的发件人原文与建议草稿需严格区分。邮件凭证与认证令牌不得进入会话记录。
 
 ## 视频制作
@@ -78,7 +78,7 @@ Agent 会明确报告缺失能力，不把未验证的渲染当成交付。无�
   docs-only PR。发版后对用户文档做缺口对账。
 - **写作工具，不是 writer 角色。** 模板从上游 GitHub 预装 `humanizer`、
   `humanizer-zh` 和 `writing-clearly-and-concisely`，以及 `ghx`、`sview` 和固定 ref 的 `mermaid-diagrams`。先核对事实，再润色或改图。该
-  skill 只覆盖 Mermaid 语法，不描述 Mermaid API。单 PR 的授权跟进使用运行时内置 Inbox 与已绑定的 GitHub MCP connector（[`github-pr-inbox`](https://github.com/holon-run/holon/blob/main/skills/github-pr-inbox/SKILL.md) 工作流，不是本模板预装 skill）。
+  skill 只覆盖 Mermaid 语法，不描述 Mermaid API。单 PR 的授权跟进使用运行时内置的 [Event Inbox](/zh-CN/guides/connect-event-inbox.md) 与已绑定的 GitHub MCP connector（[`github-pr-inbox`](https://github.com/holon-run/holon/blob/main/skills/github-pr-inbox/SKILL.md) 工作流，不是本模板预装 skill）。
 - **先校对再写。** 对照代码、CLI help 和生成页修正事实，再润色。若仓库有 locale：
   先英文，再去 AI 腔，再翻译，再对目标语言去 AI 腔。逐篇处理。生成页登记同步，
   不手译。
@@ -202,8 +202,8 @@ operator 明确批准，不发布内容、不发送外联、不访问营销账�
 
 `community-steward` 维护贡献者入门、社区证据、重复主题、升级队列和周期性健康
 brief，可处理仓库材料及经过授权的渠道导出。它默认只读、草案优先；Discord 和
-Telegram 可以通过 `uxc` 或绑定 connector 接入内置 Inbox 作为限定范围的事件适配器，但发消息、
-moderation 和渠道设置变更都需要单独明确授权。
+Telegram 可通过已授权的 `uxc` 接口（从 `holon-run/uxc` 预装）或已绑定的连接器配合 [Event Inbox](/zh-CN/guides/connect-event-inbox.md) 订阅接入，但发消息、
+社区治理和渠道设置变更都需要单独明确授权。
 
 ## 依赖更新
 
@@ -446,8 +446,8 @@ path = "/absolute/path/to/custom-skill"
 GitHub 托管的 skill 用同样的方式引用，例如 `repo = "holon-run/holon"` 和
 `path = "skills/ghx"`。
 
-Holon 的内置 Inbox 是运行时能力，因此模板不会在 `skills.toml` 中声明它。
-对于已授权的单 PR 跟进，Holon 提供 [`github-pr-inbox`](https://github.com/holon-run/holon/blob/main/skills/github-pr-inbox/SKILL.md)
+Holon 内置的 [Event Inbox](/zh-CN/guides/connect-event-inbox.md) 是运行时能力，因此模板不会在 `skills.toml` 中声明它。
+对于通过已绑定 GitHub MCP 连接器进行的已授权单 PR 跟进，Holon 提供 [`github-pr-inbox`](https://github.com/holon-run/holon/blob/main/skills/github-pr-inbox/SKILL.md)
 skill，由 `code-reviewer`、`github-solver` 和 `software-developer` 模板预装。
 
 ## 创建自定义模板

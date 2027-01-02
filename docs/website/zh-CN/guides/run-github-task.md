@@ -38,7 +38,7 @@ Agent 会自动挂载工作区、核验 GitHub 登录状态、调用 `CreateWork
 
 本地测试通过并批准发布 PR 后：
 
-- **跨轮次等待 CI 与 Review**：让 Agent 通过[长生命周期工作项](run-long-lived-task.md)或[用 Agent Inbox 统一收口外部事件](connect-event-inbox.md)订阅仓库变更，仅在 CI 或新评论到达时唤醒处理。
+- **跟进评审和 CI**：绑定 GitHub MCP 连接器后，请 Agent 用 `holon inbox follow-pr` 在 [Event Inbox](connect-event-inbox.md) 中订阅这条 PR 的讨论和 CI 结果，并在[工作项](run-long-lived-task.md)中记录每轮进度。
 - **验收交付物**：对照输出中的 PR 链接、最新 Commit SHA 与实测命令输出进行核验，不以口头摘要代替实证。
 - **合并后清理**：PR 合入后，让 Agent 核实合并状态并安全清理临时 worktree（`RemoveWorktree`）与分支。
 
@@ -158,7 +158,7 @@ fi
 
 - [搭建持续跟进 PR 的本地 Code Reviewer](build-code-reviewer.md)
 - [在项目工作区或 Git worktree 中工作](work-with-workspaces.md)
-- [用 Agent Inbox 统一收口外部通知与异步事件](connect-event-inbox.md)
+- [通过 Event Inbox 接收外部事件](connect-event-inbox.md)
 - [运行长生命周期任务](run-long-lived-task.md)
 - [CLI 参考](../reference/cli.md)
 - [故障排查](troubleshooting.md)
