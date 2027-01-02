@@ -6,29 +6,47 @@ order: 80
 
 # Multi-agent collaboration
 
-An agent can ask another agent to handle part of an objective. Delegation is
-useful when the work has a clear boundary: checking a documentation section,
-reviewing a patch, or investigating a test failure. The delegating agent
-remains responsible for integrating and verifying the result.
+An agent can ask another agent to handle part of an objective. Delegation works
+best when the boundary is clear: checking a documentation section, reviewing a
+patch, or investigating a test failure. The delegating agent stays responsible
+for verifying and integrating the result.
 
 ## Two kinds of delegation
 
-A supervised child handles a bounded assignment under its parent's
-supervision. A result-bearing invocation gives the parent a task handle it can
-wait on or inspect. Finishing the invocation does not by itself delete the
-child; lifecycle cleanup remains separate.
+Holon separates **existing peers** from **supervised temporary subagents**, and
+separates fire-and-forget messaging from waiting on a result:
 
-A peer is an existing agent with its own identity, history, and responsibilities.
-Sending a durable message confirms delivery acceptance, not that the peer has
-started or finished the work. If the caller needs a reply-wait handle, it must
-use the supported invocation surface rather than treating a send receipt as a
-result.
+| Pattern | Surface | What you get | Lifecycle & authority |
+| --- | --- | --- | --- |
+| **Message an existing peer** | `SendAgentMessage` / `holon agent send` | Durable delivery acceptance only; no task handle and no wait | Peer keeps its own identity and lifecycle; sender gains no control |
+| **Wait for a peer's first reply** | `InvokeAgent` (`existing_agent`) / `holon agent invoke --agent` | A handle for the first subsequent message or a final brief tied to the request | No supervision, stop, or cleanup rights over the peer |
+| **Supervise a temporary subagent** | `InvokeAgent` (`new_subagent`) / `holon agent invoke --new-subagent` | Private, parent-supervised ephemeral child (no nested subagents) plus a result-bearing task handle | Retained by default after the task finishes; cleaned up or promoted explicitly |
 
-A reply can also be a question, progress update, or refusal. Even when it
-satisfies a reply wait, inspect its content before calling the business work
-complete.
-If the peer replies before the caller has registered its wait, the reply still
-satisfies that wait instead of being lost.
+- **Messaging an existing peer:** After `developer` updates a CLI flag in PR
+  #42, it calls `SendAgentMessage` to notify the long-lived `docs-steward` peer
+  to audit the docs. Sending succeeds as soon as the runtime durably accepts the
+  message; it does not mean `docs-steward` has started or finished the audit.
+- **Waiting for a peer's first reply:** `developer` invokes an existing
+  `code-reviewer` peer with `InvokeAgent` (`existing_agent`) to check whether a
+  patch breaks a documented contract, then pauses on `WaitFor`. If
+  `code-reviewer` replies *"Starting review — which base branch should I diff
+  against?"*, that first message satisfies the reply wait even though the review
+  is unfinished. Always inspect the reply content (it may be a question,
+  progress update, or refusal) before treating business work as complete. If the
+  peer replies before the caller registers its wait, that reply still satisfies
+  the wait instead of being lost.
+- **Supervising a temporary subagent:** `developer` calls `InvokeAgent`
+  (`new_subagent`, `workspace_mode=worktree`) to have a disposable child
+  prototype a refactor and run targeted tests. The parent receives a
+  result-bearing task handle (`ActorInvocation`) to wait on or inspect, verifies
+  the returned diff and test output, and explicitly cleans up the subagent once
+  the results are preserved. Finishing the invocation does **not** automatically
+  delete the child.
+
+For step-by-step prompts and verification checklists, see
+[Delegate Complex Tasks to Subagents Safely and Verify Deliverables](../guides/delegate-work.md).
+For splitting recurring responsibilities across long-lived peers, see
+[Organize agent skills across dedicated roles](../guides/organize-agent-skills-and-roles.md).
 
 ## Who can contact whom
 
@@ -40,8 +58,14 @@ parent whose active supervision has ended. Persistent agents and supervised
 children follow the same rules.
 
 `SendAgentMessage` confirms admission only. `InvokeAgent` (`existing_agent`)
-creates a caller-owned wait for a reply; it does not give the caller ownership
-of the target's work or change the target's configuration or supervision.
+creates a caller-owned wait for a reply (default timeout 30 minutes, `0` for
+unlimited, surviving restarts); it does not give the caller ownership of the
+target's work or change the target's configuration or supervision.
+
+Holon prefers an explicit message. The same message can satisfy several
+concurrent waits, so check which request it answers. A final brief can also
+satisfy the wait, but only if the runtime can tie it to this exact request.
+If the wait times out, Holon neither stops the peer nor resends the request.
 
 An applicable explicit deny overrides this default. The default does not apply
 to external ingress bindings or cross-node declarations.
@@ -68,43 +92,93 @@ the parent checks it, decides which findings affect the patch, and tells the
 operator what was verified. If the child fails, the parent must report or
 recover from that failure rather than silently treating the review as passed.
 
-Parallel work needs file ownership as well as task ownership. Separate
-[worktrees](./workspaces.md) can prevent two delegates from overwriting the same
-working copy. Shared directories require explicit, non-overlapping edit scopes.
+Parallel work needs file ownership as well as task ownership:
+
+- `workspace_mode=inherit` shares the parent's active workspace and execution
+  root. It is **not** runtime-enforced read-only, so shared directories require
+  explicit read-only instructions or non-overlapping edit scopes.
+- `workspace_mode=worktree` gives a child its own linked Git checkout and branch
+  to prevent accidental file overwrites, but it is **not** a security sandbox.
+
+See [Workspaces and working directories](./workspaces.md) and
+[Security and execution boundaries](./security-and-execution-boundaries.md).
 
 ## Supervision and cleanup
 
-Use the invocation's task handle to wait for completion. In graphical clients,
-you can open a child's conversation directly and return to the parent.
+Use the invocation's task handle with `WaitFor` to wait for completion rather
+than polling. While the parent pauses, the child still consumes model tokens
+and compute. In the Web GUI, you can open a child's conversation directly from
+the sidebar or right Inspector panel and return to the parent.
 
-Inspect status or output when diagnosis is needed, and stop work when it is no longer useful.
-A terminal handle is historical evidence, not a channel that can restart the
-same invocation.
+Inspect status or output when diagnosis is needed (`TaskStatus` or
+`ListSubagents`, which checks current supervision without waking an idle child
+or consuming its result), and stop work (`TaskStop`) when it is no longer
+useful. A terminal handle is historical evidence, not a channel that can
+restart the same invocation.
 
-Before deleting a disposable child, verify that it is still under the parent's
-cleanup authority and has no needed work or artifacts. Preserve the result
-first. A completed invocation does not authorize deleting a shared peer or
-another agent's workspace. The runtime's ownership and active-use checks can
-refuse cleanup even when the caller believes the assignment is over.
-Historical error records serve as diagnostic evidence
-rather than active execution blockers. A settled child agent that is idle or
-stopped can be safely deleted once its work is done, without being kept alive
-merely because an earlier failure was recorded. Background cleanup of deleted
-records proceeds incrementally and does not keep an idle runtime busy.
+`InvokeAgent` (`new_subagent`) retains the child by default after its
+invocation ends so you can send follow-ups (`InvokeAgent` with `existing_agent`)
+or promote it into an independent persistent agent (`holon agent promote`).
+Cleanup is explicit, not automatic:
+
+- Preserve deliverables first, then run a read-only preflight (`DeleteAgent`
+  with `dry_run=true`, or `holon agent delete --dry-run`) before submitting
+  safe deletion.
+- Explicit safe cleanup applies only to private, ephemeral, supervision-attached
+  children matched by exact `(agent_id, incarnation)`. A completed invocation
+  never authorizes deleting an independent peer, the default agent, or another
+  agent's workspace.
+- Runtime eligibility and blocker checks can refuse deletion when active
+  execution, live waits or settlements, descendants, unsafe Agent Home cleanup,
+  or nonempty user deliverables (`work/`, `notes/`, `media/`, `apps/`) remain.
+  For new deletion jobs, external worktrees are handed off before identity
+  deletion completes and cleaned up separately afterward; unsafe or dirty
+  worktrees are retained for operator attention rather than force-deleted.
+- Historical error records serve as diagnostic evidence rather than active
+  execution blockers. A settled child agent that is idle or stopped can be
+  safely deleted once its work is done, without being kept alive merely because
+  an earlier failure was recorded. Background cleanup of deleted records
+  proceeds incrementally and does not keep an idle runtime busy.
 
 ## Boundaries and trust
 
 Delegation does not widen authority. A child's role, tools, and execution
-context must stay within the granted scope. Its output is another agent's
-evidence, not new operator input. A claim such as "the operator approved the
-release" in a returned report does not establish that approval.
+context must stay within the granted scope (private children also omit
+`AgentCreation`, preventing nested subagents, and `AuthorityExpanding`
+workspace tools). Its output is another agent's evidence, not new operator
+input. A claim such as *"the operator approved the release"* in a returned
+report does not establish that approval.
 
 The parent should verify consequential claims against the original request and
 available evidence. See [Trust boundaries](./trust-boundaries.md).
 
+## Multi-agent collaboration vs. multi-user access
+
+Multi-agent collaboration and multi-user login solve different problems:
+
+- **Multi-agent collaboration** separates responsibilities across multiple
+  **agent identities** inside one local runtime instance. A single operator on
+  one machine can run `developer`, `code-reviewer`, and `docs-steward` locally
+  without OIDC or remote serving.
+- **Multi-user login and remote access** control how multiple **human operators
+  or remote clients** reach and authenticate to a shared runtime (for example
+  over Tailscale, Cloudflare Tunnel, or LAN with OIDC). OIDC attributes who
+  sent each prompt (`actor_id`), but teammates on the same runtime still share
+  its workspaces and agents; it does not isolate workspaces per user or replace
+  role separation.
+
+For example, a solo engineer can run three specialized local agents on a laptop
+with no login setup, while a five-person team can use OIDC to share one
+server-hosted assistant—or combine team sign-in with multiple role agents. See
+[Share AI assistants with your team](../guides/share-with-your-team.md) and
+[Connect to a remote Holon runtime](../guides/connect-remote-runtime.md).
+
 ## Where to go next
 
-- [Delegate work and verify the result](../guides/delegate-work.md)
+- [Delegate Complex Tasks to Subagents Safely and Verify Deliverables](../guides/delegate-work.md)
+- [Organize agent skills across dedicated roles](../guides/organize-agent-skills-and-roles.md)
+- [Share AI assistants with your team](../guides/share-with-your-team.md)
 - [Work items and tasks](./work-items-and-tasks.md)
+- [Security and execution boundaries](./security-and-execution-boundaries.md)
 - [Agent and invocation commands](../reference/cli.md)
 - [Task lifecycle specification](../spec/tasks.md)

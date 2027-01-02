@@ -6,18 +6,9 @@ order: 65
 
 # Run an always-on AI assistant on your own computer
 
-You already run a local model—Ollama, vLLM, or another OpenAI-compatible
-endpoint—and chat with it in a terminal or chat window. This guide covers the
-step after that: what is still missing before the model can act as an
-assistant that keeps working while you are away, and how to close the gap with
-Holon without giving up the local model.
+Use your existing Ollama, vLLM, or other OpenAI-compatible endpoint to run a scheduled check. Close the chat window, leave the host and Holon running, then reconnect to verify the result in the same WorkItem.
 
-The gap is not the model. It is everything around it: a place where a task
-outlives the chat window, a way for the agent to wake on a schedule instead of
-only when you press Enter, and a way to check results from another device
-after you leave the desk. The sections below cover prerequisites, the concrete
-differences, what the phone client can and cannot do, and an acceptance test
-you run yourself.
+If the host restarts, [set up automatic startup](./run-at-boot-systemd-launchd.md). To check results from a phone, [connect to the runtime remotely](./connect-remote-runtime.md). Only set up [team login](./share-with-your-team.md) if others need their own accounts.
 
 ## Before you start
 
@@ -165,7 +156,9 @@ When it does not pass, it is almost always one of three layers:
 
 ## See also
 
-- [Keep it running after a reboot](./run-at-boot-systemd-launchd.md) — systemd and launchd units that start the runtime at boot and restart it after a failure.
+- [Keep it running after a reboot](./run-at-boot-systemd-launchd.md) — systemd and launchd units that start the runtime at boot or login and restart it after a failure.
+- [Connect to a remote runtime](./connect-remote-runtime.md) — Tailscale Serve, tunnels, CLI profiles, and phone pairing for client network connectivity.
+- [Share AI assistants with your team](./share-with-your-team.md) — shared server and OIDC team login when multiple people use the same runtime.
 - [Run long-lived tasks](./run-long-lived-task.md) — the full unattended workflow, including recovery after interruptions.
 - [Run private agents offline](./run-offline-private-agent.md) — locking models, network, and tools to local-only.
 - [Schedule recurring agent work](./schedule-agent-work.md) — timers and calendar wakeups.

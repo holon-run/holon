@@ -48,24 +48,30 @@ include several model and tool turns.
 
 ## After your first agent responds
 
-- **[Build your own AI team](/guides/organize-agent-skills-and-roles)** — give one agent responsibility for feedback and another for documentation. You don’t need team login.
-- **[Share an agent with coworkers](/guides/share-with-your-team)** — set up a shared server and team login so several people can work with the same agent.
+| What do you want to try? | Start here | Check the result |
+| --- | --- | --- |
+| Run a scheduled check | [Keep the assistant running](../guides/run-always-on-local-assistant.md) and [set a timer](../guides/schedule-agent-work.md). | Close the client, leave the runtime running, then reconnect after the timer fires. Look for the check in the task history. |
+| Call an external service | Choose a [connector](/connectors/), [grant access](../concepts/connectors-and-access.md), then try a read-only [MCP](../guides/connect-mcp-event-sources.md) or [HTTP](../guides/connect-http-connectors.md) tool. | Compare the returned data with the service. |
+| Track a GitHub pull request | [Subscribe with `holon inbox follow-pr`](../guides/connect-mcp-event-sources.md) and [ask the reviewer to wait](../guides/build-code-reviewer.md). | After a new comment, compare the reviewer's wake report with the PR and its current head SHA. |
+| Hand off a review | [Create agents from templates](../guides/create-agent.md), [assign roles](../guides/organize-agent-skills-and-roles.md), then [delegate a check](../guides/delegate-work.md). | Ask for a file and line number. Verify the finding against the same revision. |
+
+You can run several agents on your own. To give coworkers separate logins to the same server, see [Share an agent with coworkers](../guides/share-with-your-team.md).
 
 ## Explore other workflows
 
-- **[Run a long-lived task](/guides/run-long-lived-task)** — track progress, wait for events, and verify completion
-- **[Delegate work to another agent](/guides/delegate-work)** — hand a scoped task to a child agent
-- **[Automate Holon over HTTP](/guides/automate-over-http)** — drive Holon from code
-- **[Concepts](/concepts/)** — agents, reusable roles, workspaces, and continuing work
-- **[CLI reference](/reference/cli.md)** — full command surface
-- **[Troubleshoot a Holon task](/guides/troubleshooting)** — diagnose common setup problems
+- **[Run a long-lived task](../guides/run-long-lived-task.md)** — track progress, wait for events, and verify completion
+- **[Delegate work to another agent](../guides/delegate-work.md)** — hand a scoped task to a child agent
+- **[Automate Holon over HTTP](../guides/automate-over-http.md)** — drive Holon from code
+- **[Concepts](../concepts/)** — agents, reusable roles, workspaces, and continuing work
+- **[CLI reference](../reference/cli.md)** — full command surface
+- **[Troubleshoot a Holon task](../guides/troubleshooting.md)** — diagnose common setup problems
 
 ## Contribute or develop?
 
 If you plan to modify or contribute to Holon itself:
 
-- **[Run Holon locally](/maintainers/local-runtime)** — conservative development workflow
-- **[Documentation workflow](/maintainers/documentation-workflow)** — how to build and preview this site
+- **[Run Holon locally](../maintainers/local-runtime.md)** — conservative development workflow
+- **[Documentation workflow](../maintainers/documentation-workflow.md)** — how to build and preview this site
 - Repository `docs/` directory — RFCs, implementation decisions, and architecture notes
 
 ## Requirements
@@ -81,7 +87,7 @@ If you plan to modify or contribute to Holon itself:
 
 ## Looking for contributor specifications?
 
-If you are contributing to the Holon runtime engine or need internal lifecycle state machine contracts, consult the [Runtime specs](/spec/) and repository development guidelines.
+If you are contributing to the Holon runtime engine or need internal lifecycle state machine contracts, consult the [Runtime specs](../spec/) and repository development guidelines.
 
 <!-- INDEX:START -->
 

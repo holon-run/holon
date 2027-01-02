@@ -6,11 +6,9 @@ order: 160
 
 # Connect to a remote Holon runtime
 
-Run Holon on a server or host machine and connect from your laptop, desktop, or
-mobile device. Whether you want mobile access to your personal assistant or
-are deploying a shared assistant for your team on a central server (see
-[Share AI assistants with your team](./share-with-your-team.md)), Holon lets
-the runtime stay active remotely while you interact from any client.
+Connect a laptop or phone to a running Holon server. Choose how to reach the host, then verify access with a CLI profile or pair your phone.
+
+If you still need to [keep tasks running after you close the client](./run-always-on-local-assistant.md) or [start Holon after a reboot or login](./run-at-boot-systemd-launchd.md), configure the host first. For a shared server, [give coworkers individual logins](./share-with-your-team.md) instead of sharing a control token.
 
 ## Reach your agent from your phone without opening router ports
 
@@ -296,7 +294,7 @@ resends or cancels the invocation. A `replied` result means the agent answered,
 not that the requested work is finished. If you need an explicit
 agent-to-agent sender, pass `--from <ID>`; on a remote profile, `--from self`,
 `--new-subagent`, and `--reply-timeout-ms` without `--from` are invalid. See
-the [CLI reference](/reference/cli.md#connection-profiles-and-remote-cli) for
+the [CLI reference](../reference/cli.md#connection-profiles-and-remote-cli) for
 the full remote targeting rules.
 
 Manage profiles offline and sign out when finished:
@@ -336,7 +334,7 @@ preserving shared credentials in `credentials.json`.
   socket or local config. Single-agent remote commands require an explicit
   target, and commands with no remote equivalent are rejected locally with
   exit code `2`. See the
-  [CLI reference](/reference/cli.md#connection-profiles-and-remote-cli) for
+  [CLI reference](../reference/cli.md#connection-profiles-and-remote-cli) for
   details.
 
 ## Connecting Remotely
@@ -382,7 +380,7 @@ curl -H "Authorization: Bearer your-token" \
   https://your-server:8787/api/agents/list
 ```
 
-See the [HTTP Control Plane reference](/reference/http-control-plane.md) for
+See the [HTTP Control Plane reference](../reference/http-control-plane.md) for
 the full API surface.
 
 ## Token Management
@@ -427,8 +425,8 @@ holon tui --connect https://home:8787 --token-profile home
 You can also connect to remote runtimes from a mobile phone or tablet using
 native Holon mobile clients. Provide your remote HTTPS base URL and token or QR
 code pairing to start an encrypted session:
-- [Connect with the Android client](/guides/connect-android-client.md) — install the APK or build from source
-- [Connect with the iOS client](/guides/connect-ios-client.md) — connect from iPhone or iPad
+- [Connect with the Android client](./connect-android-client.md) — install the APK or build from source
+- [Connect with the iOS client](./connect-ios-client.md) — connect from iPhone or iPad
 
 
 ## Daemon Management
@@ -493,7 +491,7 @@ holon daemon stop
   (agent state, events, tasks) still require a valid token for remote access.
 - **Team deployments**: For shared multi-user deployments, switch to OIDC
   authentication (`auth.mode = "oidc"`). This replaces the shared control token
-  with individual SSO logins. See [Configure OIDC authentication](/guides/configure-oidc-authentication.md).
+  with individual SSO logins. See [Configure OIDC authentication](./configure-oidc-authentication.md).
 
 Remote authentication controls entry to the runtime. It does not sandbox agent
 commands or create filesystem isolation between users. Read
@@ -502,10 +500,13 @@ before exposing a host with sensitive files.
 
 ## See Also
 
-- [TUI reference](/reference/tui.md) — navigation, slash commands, and remote connect
-- [HTTP control plane](/reference/http-control-plane.md) — API reference for programmatic access
-- [Troubleshoot a Holon task](/guides/troubleshooting.md) — connection problems
-- [Automate Holon over HTTP](/guides/automate-over-http.md) — drive Holon from code
-- [Connect with the Android client](/guides/connect-android-client.md) — manage agents from mobile devices
-- [Connect with the iOS client](/guides/connect-ios-client.md) — inspect tasks from iOS devices
-- [Configure OIDC authentication](/guides/configure-oidc-authentication.md) — single sign-on and audit trails
+- [Run an always-on AI assistant on your own computer](./run-always-on-local-assistant.md) — continuous work in durable WorkItems after closing the chat window
+- [Keep your always-on agent coming back after a reboot](./run-at-boot-systemd-launchd.md) — auto-start on boot (systemd) or login (launchd)
+- [Share AI assistants with your team](./share-with-your-team.md) — shared server setup and team login
+- [TUI reference](../reference/tui.md) — navigation, slash commands, and remote connect
+- [HTTP control plane](../reference/http-control-plane.md) — API reference for programmatic access
+- [Troubleshoot a Holon task](./troubleshooting.md) — connection problems
+- [Automate Holon over HTTP](./automate-over-http.md) — drive Holon from code
+- [Connect with the Android client](./connect-android-client.md) — manage agents from mobile devices
+- [Connect with the iOS client](./connect-ios-client.md) — inspect tasks from iOS devices
+- [Configure OIDC authentication](./configure-oidc-authentication.md) — single sign-on and audit trails

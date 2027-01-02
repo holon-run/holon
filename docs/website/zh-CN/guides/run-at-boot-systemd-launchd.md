@@ -6,13 +6,9 @@ order: 66
 
 # 重启后让常驻助手自己回来：systemd / launchd
 
-本指南让 Holon 在机器开机时自动启动，并在崩溃后自动重启。内容覆盖 Linux
-的 systemd 与 macOS 的 launchd，前提是你已经完成[在自己的电脑上运行常驻 AI
-助手](./run-always-on-local-assistant.md)：运行时可用、模型路由已配置、宿主机
-保持开机。
+先在本机[跑通常驻助手](./run-always-on-local-assistant.md)。在 Linux 上启用 lingering 后，systemd 可以在开机时启动 `holon serve`，无需登录。在 macOS 上，launchd 的 LaunchAgent 要等你登录桌面后才会启动。两种配置都能在服务崩溃后重启服务。
 
-如果你会从手机访问运行时，服务定义里的监听地址、端口和 `HOLON_HOME` 目录要
-与当前保持一致。这样重启后，已配对的客户端无需重新配对即可连回来。
+如果已连接[远程客户端](./connect-remote-runtime.md)，请沿用原来的监听地址、端口、`HOLON_HOME` 和令牌文件。多人共用服务器时，另行[配置团队登录](./share-with-your-team.md)。
 
 ## 先确定服务管理器该守哪个进程
 
@@ -256,5 +252,7 @@ WorkItem 本身会跨重启存续，但进程停止时正在执行的 shell 命�
   配置，以及常开宿主机的验收方法。
 - [连接远程运行时](./connect-remote-runtime.md)：控制 Token、访问模式、
   Tailscale Serve 与手机配对。
+- [与团队共用 AI 助手](./share-with-your-team.md)：共享服务器部署与多人
+  OIDC 团队登录。
 - [故障排查](./troubleshooting.md)：套接字错误、日志查看与常见的运行时恢复
   步骤。
