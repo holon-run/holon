@@ -1,0 +1,29 @@
+[package]
+name = "holon-script"
+version = "0.1.0"
+edition = "2021"
+description = "Bounded single-turn QuickJS Generator host and bidirectional worker protocol for Holon"
+license = "Apache-2.0"
+repository = "https://github.com/holon-run/holon"
+publish = false
+
+[lib]
+name = "holon_script"
+path = "src/lib.rs"
+
+[[bin]]
+name = "holon-script-worker"
+path = "src/bin/holon_script_worker.rs"
+
+[dependencies]
+rquickjs = { version = "0.9", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.14"

@@ -124,6 +124,12 @@ impl std::fmt::Display for CliDiagnosticReported {
 impl std::error::Error for CliDiagnosticReported {}
 
 fn main() -> std::process::ExitCode {
+    // Internal isolated QuickJS worker subcommand (`holon __holon-script-worker`).
+    // Intercepted before daemon stdio capture, tracing, clap, or Tokio startup.
+    if let Some(code) = holon_script::maybe_run_internal_worker_from_env() {
+        return code;
+    }
+
     // Capture managed stdio before tracing, startup diagnostics or Tokio.
     let logs = match holon::daemon::logging::ManagedDaemonLog::from_env() {
         Ok(logs) => logs,
