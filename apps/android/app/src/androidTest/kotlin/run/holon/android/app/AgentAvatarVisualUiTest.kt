@@ -37,7 +37,7 @@ class AgentAvatarVisualUiTest {
         var stops = 0
         withContent({
             MessageComposer(
-                "Review these changes.", emptyList(), false, false, true, false,
+                "Review these changes.", emptyList(), emptyList(), false, false, true, false,
                 {}, { sends++ }, { stops++ }, {}, {}, { files++ }, {},
                 modelLabel = "provider@endpoint/a-very-long-model-with-reasoning",
                 onModel = { models++ },
