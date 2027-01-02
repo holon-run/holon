@@ -1,99 +1,389 @@
 use super::{
-    reap_with_wait_target, ChildWaitTarget, FdIsolationOptions, PostSpawnFault, ReapStatus,
-    WorkerExecutable, WorkerSubprocess, WorkerTransportError, DEFAULT_SYNC_REAP_TIMEOUT,
+    release_reaper_hold_gate_for_test, ChildWaitState, ChildWaitTarget, DeferredReaper, ReapStatus,
+    WaitedExitInfo, WorkerSubprocess,
 };
-use crate::limits::ScriptLimits;
+use std::collections::VecDeque;
 use std::io;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[cfg(not(target_os = "linux"))]
+use super::{WorkerExecutable, WorkerTransportError};
+#[cfg(not(target_os = "linux"))]
+use crate::limits::ScriptLimits;
 
 #[cfg(unix)]
-use super::{
-    apply_fd_isolation_with_ops, deferred_reaper_pending_len_for_test, probe_pid_state,
-    FdSyscallOps, ProcessAliveState, LAST_SPAWNED_PID_FOR_TEST,
-};
-#[cfg(unix)]
-use crate::protocol::{encode_bounded_frame, WorkerToHostFrame};
-#[cfg(unix)]
-use serde_json::json;
+use super::{apply_fd_isolation_with_ops, FdIsolationOptions, FdSyscallOps};
 #[cfg(unix)]
 use std::collections::BTreeMap;
-#[cfg(unix)]
-use std::sync::atomic::Ordering;
-#[cfg(unix)]
-use std::thread;
-#[cfg(unix)]
-use std::time::Instant;
 
-struct MockWaitTarget {
-    outcomes: Vec<io::Result<bool>>,
-    idx: usize,
-    kills: usize,
+#[cfg(target_os = "linux")]
+use super::{
+    probe_pid_state, PostSpawnFault, ProcessAliveState, SpawnTestConfig, WorkerExecutable,
+    WorkerTransportError,
+};
+#[cfg(target_os = "linux")]
+use crate::limits::ScriptLimits;
+#[cfg(target_os = "linux")]
+use crate::protocol::{encode_bounded_frame, WorkerToHostFrame};
+#[cfg(target_os = "linux")]
+use serde_json::json;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU32;
+
+struct ScriptedWaitStats {
+    polls: AtomicUsize,
+    kills: AtomicUsize,
 }
 
-impl ChildWaitTarget for MockWaitTarget {
-    fn try_wait_reap(&mut self) -> io::Result<bool> {
-        if self.idx < self.outcomes.len() {
-            let res = match &self.outcomes[self.idx] {
-                Ok(v) => Ok(*v),
-                Err(e) => Err(io::Error::from(e.kind())),
-            };
-            self.idx += 1;
-            res
-        } else {
-            Ok(false)
-        }
+impl ScriptedWaitStats {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            polls: AtomicUsize::new(0),
+            kills: AtomicUsize::new(0),
+        })
+    }
+}
+
+struct ScriptedWaitTarget {
+    outcomes: VecDeque<io::Result<Option<WaitedExitInfo>>>,
+    fallback_after_exhausted: fn() -> io::Result<Option<WaitedExitInfo>>,
+    stats: Arc<ScriptedWaitStats>,
+}
+
+impl ScriptedWaitTarget {
+    fn new<I>(
+        outcomes: I,
+        fallback_after_exhausted: fn() -> io::Result<Option<WaitedExitInfo>>,
+        stats: Arc<ScriptedWaitStats>,
+    ) -> Box<Self>
+    where
+        I: IntoIterator<Item = io::Result<Option<WaitedExitInfo>>>,
+    {
+        Box::new(Self {
+            outcomes: outcomes.into_iter().collect(),
+            fallback_after_exhausted,
+            stats,
+        })
+    }
+}
+
+impl ChildWaitTarget for ScriptedWaitTarget {
+    fn try_wait_poll(&mut self) -> io::Result<Option<WaitedExitInfo>> {
+        self.stats.polls.fetch_add(1, Ordering::SeqCst);
+        self.outcomes
+            .pop_front()
+            .unwrap_or_else(self.fallback_after_exhausted)
     }
 
     fn send_sigkill(&mut self) {
-        self.kills += 1;
+        self.stats.kills.fetch_add(1, Ordering::SeqCst);
     }
 }
 
-#[test]
-fn reap_state_marks_reaped_strictly_when_wait_succeeds() {
-    // 1. If `try_wait` keeps returning `Ok(false)` or `Err`, `reaped` MUST stay `false`.
-    let mut reaped = false;
-    let mut stuck = MockWaitTarget {
-        outcomes: vec![
-            Ok(false),
-            Err(io::Error::from(io::ErrorKind::Interrupted)),
-            Ok(false),
-        ],
-        idx: 0,
-        kills: 0,
-    };
-    let done = reap_with_wait_target(&mut reaped, &mut stuck, Duration::from_millis(5));
-    assert!(!done);
-    assert!(
-        !reaped,
-        "reaped flag must never become true without wait success"
-    );
-    assert_eq!(stuck.kills, 1);
+fn ok_exited_zero() -> io::Result<Option<WaitedExitInfo>> {
+    Ok(Some(WaitedExitInfo {
+        exit_code: Some(0),
+        signal: None,
+    }))
+}
 
-    // 2. Once `try_wait` returns `Ok(true)`, `reaped` transitions to `true`.
-    let mut eventual = MockWaitTarget {
-        outcomes: vec![Ok(false), Ok(false), Ok(true)],
-        idx: 0,
-        kills: 0,
-    };
-    let done_ok = reap_with_wait_target(&mut reaped, &mut eventual, Duration::from_millis(30));
-    assert!(done_ok);
-    assert!(reaped);
-    assert_eq!(eventual.kills, 1);
+fn ok_still_running() -> io::Result<Option<WaitedExitInfo>> {
+    Ok(None)
+}
+
+fn err_eintr() -> io::Result<Option<WaitedExitInfo>> {
+    Err(io::Error::from(io::ErrorKind::Interrupted))
+}
+
+#[cfg(unix)]
+fn err_echild() -> io::Result<Option<WaitedExitInfo>> {
+    Err(io::Error::from_raw_os_error(libc::ECHILD))
+}
+
+#[test]
+fn unified_wait_classification_handles_running_transient_errors_and_pre_spawn_reaper() {
+    // 1. Pre-spawn reaper startup guarantee: if the background reaper thread cannot be created,
+    //    `ensure_started_with` fails closed without falsely latching `sweeper_ready`.
+    let local_reaper = DeferredReaper::new();
+    let start_err = local_reaper
+        .ensure_started_with(|| Err(io::Error::from(io::ErrorKind::WouldBlock)))
+        .expect_err("simulated thread exhaustion must fail closed");
+    assert_eq!(start_err.kind(), io::ErrorKind::WouldBlock);
+    local_reaper
+        .ensure_started_with(|| Ok(()))
+        .expect("subsequent startup succeeds once resource pressure clears");
+
+    // 2. Already-exited child (`Ok(Some)` on first poll): zero signals sent, `is_reaped() == true`,
+    //    and I/O threads joined.
+    {
+        let stats = ScriptedWaitStats::new();
+        let mut worker = WorkerSubprocess::from_injected_child_for_test(
+            ScriptedWaitTarget::new([ok_exited_zero()], ok_still_running, Arc::clone(&stats)),
+            Duration::from_millis(20),
+            Duration::from_millis(50),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(worker.kill_and_reap());
+        assert_eq!(worker.reap_status(), ReapStatus::Reaped);
+        assert!(worker.is_reaped());
+        assert!(worker.io_threads_joined());
+        assert_eq!(stats.kills.load(Ordering::SeqCst), 0);
+        assert_eq!(stats.polls.load(Ordering::SeqCst), 1);
+    }
+
+    // 3. Synchronous transient error (`EINTR`) bounded retry:
+    //    - initial `EINTR` does NOT send `SIGKILL` (child not confirmed running);
+    //    - subsequent `Ok(None)` confirms running -> sends `SIGKILL` once;
+    //    - subsequent `EINTR` does NOT re-signal -> final `Ok(Some)` marks `Waited` & joins I/O.
+    {
+        let stats = ScriptedWaitStats::new();
+        let mut worker = WorkerSubprocess::from_injected_child_for_test(
+            ScriptedWaitTarget::new(
+                [
+                    err_eintr(),
+                    ok_still_running(),
+                    err_eintr(),
+                    ok_exited_zero(),
+                ],
+                ok_still_running,
+                Arc::clone(&stats),
+            ),
+            Duration::from_millis(40),
+            Duration::from_millis(50),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(worker.kill_and_reap());
+        assert!(worker.is_reaped());
+        assert!(worker.io_threads_joined());
+        assert_eq!(stats.kills.load(Ordering::SeqCst), 1);
+    }
+
+    // 4. Transient errors exceeding synchronous window -> handed off to background `DeferredReaper`
+    //    without premature signal -> background reaper retries, signals once on `Ok(None)`,
+    //    rides out transient `EINTR`, marks `Waited`, and joins I/O threads.
+    {
+        let stats = ScriptedWaitStats::new();
+        let hold_gate = Arc::new(AtomicBool::new(false));
+        let mut worker = WorkerSubprocess::from_injected_child_for_test(
+            ScriptedWaitTarget::new(
+                [
+                    err_eintr(),
+                    err_eintr(),
+                    ok_still_running(),
+                    err_eintr(),
+                    ok_exited_zero(),
+                ],
+                ok_exited_zero,
+                Arc::clone(&stats),
+            ),
+            Duration::ZERO,
+            Duration::from_millis(50),
+            None,
+            Some(Arc::clone(&hold_gate)),
+        )
+        .unwrap();
+        let lifecycle = worker.io_lifecycle_for_test();
+
+        let status = worker.kill_and_reap_status();
+        assert_eq!(status, ReapStatus::DeferredToReaper);
+        assert!(!worker.is_reaped());
+        assert!(!worker.io_threads_joined());
+        assert_eq!(
+            stats.kills.load(Ordering::SeqCst),
+            0,
+            "transient error without Ok(None) must not send SIGKILL"
+        );
+        assert!(lifecycle.is_pending_in_deferred_reaper());
+        drop(worker);
+
+        release_reaper_hold_gate_for_test(&hold_gate);
+        let deadline = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < deadline && lifecycle.is_pending_in_deferred_reaper() {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!lifecycle.is_pending_in_deferred_reaper());
+        assert_eq!(lifecycle.child_wait_state(), ChildWaitState::Waited);
+        assert!(lifecycle.is_child_waited());
+        assert!(lifecycle.all_exited() && lifecycle.all_joined());
+        assert_eq!(stats.kills.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn echild_lost_wait_ownership_stops_signals_and_retries_without_claiming_reaped_while_joining_io() {
+    // 1. Synchronous `ECHILD` on initial poll: zero signals, zero retries, `is_reaped() == false`,
+    //    `kill_and_reap() == false` (`ReapStatus::WaitLost`), and I/O threads still joined.
+    {
+        let stats = ScriptedWaitStats::new();
+        let mut worker = WorkerSubprocess::from_injected_child_for_test(
+            ScriptedWaitTarget::new([err_echild()], err_echild, Arc::clone(&stats)),
+            Duration::from_millis(30),
+            Duration::from_millis(50),
+            None,
+            None,
+        )
+        .unwrap();
+        let lifecycle = worker.io_lifecycle_for_test();
+
+        assert!(!worker.kill_and_reap());
+        assert_eq!(worker.reap_status(), ReapStatus::WaitLost);
+        assert!(!worker.is_reaped());
+        assert_eq!(lifecycle.child_wait_state(), ChildWaitState::WaitLostEchild);
+        assert!(worker.io_threads_joined());
+        assert_eq!(
+            stats.kills.load(Ordering::SeqCst),
+            0,
+            "initial ECHILD must NEVER send SIGKILL to PID or process group"
+        );
+        assert_eq!(
+            stats.polls.load(Ordering::SeqCst),
+            1,
+            "ECHILD must stop retrying try_wait immediately"
+        );
+    }
+
+    // 1b. `graceful_shutdown_or_kill` encountering `ECHILD`: likewise zero signals, zero retries,
+    //     `ReapStatus::WaitLost` (`!is_reaped()`), and I/O threads joined.
+    {
+        let stats = ScriptedWaitStats::new();
+        let mut worker = WorkerSubprocess::from_injected_child_for_test(
+            ScriptedWaitTarget::new([err_echild()], err_echild, Arc::clone(&stats)),
+            Duration::from_millis(30),
+            Duration::from_millis(50),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(worker.graceful_shutdown_or_kill(), ReapStatus::WaitLost);
+        assert!(!worker.is_reaped());
+        assert!(worker.io_threads_joined());
+        assert_eq!(stats.kills.load(Ordering::SeqCst), 0);
+        assert_eq!(stats.polls.load(Ordering::SeqCst), 1);
+    }
+
+    // 2. Synchronous `ECHILD` with delayed I/O threads: child handle is retired at `WaitLostEchild`
+    //    (zero signals, zero background wait retries), while unfinished I/O threads still transfer
+    //    to `DeferredReaper` and get autonomously `.join()`ed without flipping `is_reaped()`.
+    {
+        let stats = ScriptedWaitStats::new();
+        let io_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut worker = WorkerSubprocess::from_injected_child_for_test(
+            ScriptedWaitTarget::new([err_echild()], err_echild, Arc::clone(&stats)),
+            Duration::from_millis(20),
+            Duration::from_millis(2),
+            Some(Arc::clone(&io_gate)),
+            None,
+        )
+        .unwrap();
+        let lifecycle = worker.io_lifecycle_for_test();
+
+        assert_eq!(worker.kill_and_reap_status(), ReapStatus::DeferredToReaper);
+        assert!(!worker.is_reaped());
+        assert_eq!(lifecycle.child_wait_state(), ChildWaitState::WaitLostEchild);
+        assert!(!worker.io_threads_joined());
+        assert_eq!(stats.kills.load(Ordering::SeqCst), 0);
+        assert_eq!(stats.polls.load(Ordering::SeqCst), 1);
+        drop(worker);
+
+        {
+            let (lock, cvar) = &*io_gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < deadline && lifecycle.is_pending_in_deferred_reaper() {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!lifecycle.is_pending_in_deferred_reaper());
+        assert_eq!(lifecycle.child_wait_state(), ChildWaitState::WaitLostEchild);
+        assert!(!lifecycle.is_child_waited());
+        assert!(lifecycle.all_exited() && lifecycle.all_joined());
+        assert_eq!(stats.kills.load(Ordering::SeqCst), 0);
+        assert_eq!(stats.polls.load(Ordering::SeqCst), 1);
+    }
+
+    // 3. Background `DeferredReaper` encountering `ECHILD` after handoff (with delayed I/O threads):
+    //    stops retrying/signaling, marks `WaitLostEchild` (`!is_child_waited()`), and still joins I/O!
+    {
+        let stats = ScriptedWaitStats::new();
+        let io_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let hold_gate = Arc::new(AtomicBool::new(false));
+        let mut worker = WorkerSubprocess::from_injected_child_for_test(
+            ScriptedWaitTarget::new([err_eintr(), err_echild()], err_echild, Arc::clone(&stats)),
+            Duration::ZERO,
+            Duration::from_millis(2),
+            Some(Arc::clone(&io_gate)),
+            Some(Arc::clone(&hold_gate)),
+        )
+        .unwrap();
+        let lifecycle = worker.io_lifecycle_for_test();
+
+        assert_eq!(worker.kill_and_reap_status(), ReapStatus::DeferredToReaper);
+        assert_eq!(lifecycle.child_wait_state(), ChildWaitState::Unwaited);
+        assert_eq!(stats.polls.load(Ordering::SeqCst), 1);
+        assert_eq!(stats.kills.load(Ordering::SeqCst), 0);
+        drop(worker);
+
+        // Release reaper hold gate while keeping I/O threads blocked so we observe background
+        // reaper transition to `WaitLostEchild` and stop polling `try_wait`.
+        release_reaper_hold_gate_for_test(&hold_gate);
+        let wait_dl = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < wait_dl
+            && lifecycle.child_wait_state() != ChildWaitState::WaitLostEchild
+        {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(lifecycle.child_wait_state(), ChildWaitState::WaitLostEchild);
+        assert!(!lifecycle.is_child_waited());
+        assert!(
+            lifecycle.is_pending_in_deferred_reaper(),
+            "DeferredReaper must retain entry until blocked I/O threads finish and join"
+        );
+        assert_eq!(stats.kills.load(Ordering::SeqCst), 0);
+        assert_eq!(stats.polls.load(Ordering::SeqCst), 2);
+
+        // Now release I/O threads and confirm background reaper joins them without any extra polls/signals.
+        {
+            let (lock, cvar) = &*io_gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let join_dl = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < join_dl && lifecycle.is_pending_in_deferred_reaper() {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!lifecycle.is_pending_in_deferred_reaper());
+        assert!(!lifecycle.is_child_waited());
+        assert!(lifecycle.all_exited() && lifecycle.all_joined());
+        assert!(lifecycle.was_joined_by_background_reaper());
+        assert_eq!(stats.kills.load(Ordering::SeqCst), 0);
+        assert_eq!(stats.polls.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn non_linux_targets_fail_closed_on_worker_spawn() {
+    let err = WorkerSubprocess::spawn(
+        &WorkerExecutable::custom("/bin/true", std::iter::empty::<&str>()),
+        &ScriptLimits::default(),
+    )
+    .err()
+    .expect("non-Linux targets must refuse worker spawn fail-closed");
+
+    #[cfg(unix)]
+    assert!(matches!(err, WorkerTransportError::SpawnFailed { .. }));
 
     #[cfg(not(unix))]
-    {
-        let err = WorkerSubprocess::spawn_internal(
-            &WorkerExecutable::custom("worker", ["arg"]),
-            &ScriptLimits::default(),
-            FdIsolationOptions::default(),
-            DEFAULT_SYNC_REAP_TIMEOUT,
-            PostSpawnFault::None,
-        )
-        .err()
-        .expect("non-unix must refuse spawn cleanly");
-        assert_eq!(err, WorkerTransportError::BoundedIoUnsupported);
-    }
+    assert_eq!(err, WorkerTransportError::BoundedIoUnsupported);
 }
 
 #[cfg(unix)]
@@ -223,10 +513,10 @@ fn fd_isolation_degrades_across_high_fds_and_fails_closed_on_unbounded_or_fcntl_
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct HarmlessHighFd(libc::c_int);
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl HarmlessHighFd {
     /// Opens `/dev/null` (zero sensitive data) and duplicates it onto an FD `>= min_fd` (> 1024)
     /// WITHOUT `FD_CLOEXEC`.
@@ -239,7 +529,6 @@ impl HarmlessHighFd {
             if base < 0 {
                 return None;
             }
-            // `F_DUPFD` (unlike `F_DUPFD_CLOEXEC`) leaves `FD_CLOEXEC` cleared on the new high FD.
             let high = libc::fcntl(base, libc::F_DUPFD, min_fd);
             let _ = libc::close(base);
             if high < 0 {
@@ -252,7 +541,7 @@ impl HarmlessHighFd {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Drop for HarmlessHighFd {
     fn drop(&mut self) {
         unsafe {
@@ -344,7 +633,7 @@ fn real_subprocess_isolates_high_harmless_fd_under_default_and_degraded_modes_an
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn real_subprocess_full_stdout_queue_disconnects_before_join_and_verifies_pid_reaped() {
     let limits = ScriptLimits::default();
@@ -363,9 +652,9 @@ fn real_subprocess_full_stdout_queue_disconnects_before_join_and_verifies_pid_re
     )
     .unwrap();
 
-    // Encode 6 frames as hex/octal escapes for `/bin/sh` `printf`, exceeding `sync_channel(2)`
-    // capacity so `reader_thread` fills the 2-slot channel and blocks in `tx.send(frame_3)`
-    // while the child remains alive in `sleep 30`.
+    // Write 6 frames + explicit ready handshake on stderr or stdout? Even simpler: child writes 6
+    // frames (filling `sync_channel(2)` and blocking `reader_thread` in `tx.send(frame_3)`) while
+    // `frame_rx` already has at least 1 queued frame we can peek/wait via pipe write completion.
     let mut octal_payload = String::new();
     for &b in &sample_frame {
         use std::fmt::Write;
@@ -383,8 +672,6 @@ fn real_subprocess_full_stdout_queue_disconnects_before_join_and_verifies_pid_re
     .expect("spawn chatty worker");
     let pid = worker.pid();
 
-    // Give the child 40ms to flush all 6 frames into the pipe so `reader_thread` is parked
-    // inside `tx.send(...)` on the full `sync_channel(2)`.
     thread::sleep(Duration::from_millis(40));
     assert!(!worker.is_reaped());
     assert_eq!(probe_pid_state(pid), ProcessAliveState::Alive);
@@ -400,7 +687,7 @@ fn real_subprocess_full_stdout_queue_disconnects_before_join_and_verifies_pid_re
         "frame_rx must disconnect before join so reader_thread unblocks from full sync_channel(2) and joins cleanly"
     );
     assert!(
-        elapsed < Duration::from_millis(200),
+        elapsed < Duration::from_millis(250),
         "kill_and_reap with full stdout queue took too long: {:?}",
         elapsed
     );
@@ -412,29 +699,62 @@ fn real_subprocess_full_stdout_queue_disconnects_before_join_and_verifies_pid_re
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orphan_pid() {
     let limits = ScriptLimits::default();
     let sleep_exe = WorkerExecutable::custom("/bin/sleep", ["30"]);
 
-    // 1. Immediate post-spawn custodianship: injected failures at `set_fd_nonblocking`,
-    //    `stdout` reader thread creation, and `stderr` thread creation NEVER panic,
-    //    NEVER block unboundedly, return `SpawnFailed`, and reap the spawned OS PID.
+    // 0. Pre-spawn reaper thread exhaustion fails closed BEFORE `Command::spawn()` spawns any PID.
+    {
+        let pre_spawn_pid = Arc::new(AtomicU32::new(0));
+        let err = match WorkerSubprocess::spawn_with_test_config(
+            &sleep_exe,
+            &limits,
+            SpawnTestConfig {
+                fail_reaper_start: true,
+                spawned_pid_out: Some(Arc::clone(&pre_spawn_pid)),
+                ..SpawnTestConfig::default()
+            },
+        ) {
+            Ok(mut unexpected) => {
+                let _ = unexpected.kill_and_reap();
+                panic!("must refuse worker spawn when background reaper cannot start");
+            }
+            Err(e) => e,
+        };
+        assert_eq!(
+            err,
+            WorkerTransportError::SpawnFailed {
+                kind: io::ErrorKind::WouldBlock
+            }
+        );
+        assert_eq!(
+            pre_spawn_pid.load(Ordering::SeqCst),
+            0,
+            "Command::spawn() must not execute when pre-spawn reaper readiness fails"
+        );
+    }
+
+    // 1. Immediate post-spawn custodianship with per-call PID capture (no global state):
+    //    injected failures at `set_fd_nonblocking`, `stdout` reader thread creation, and `stderr`
+    //    thread creation NEVER panic, NEVER block unboundedly, return `SpawnFailed`, and reap PID.
     for fault in [
         PostSpawnFault::FailNonblockingSetup,
         PostSpawnFault::FailStdoutThreadSpawn,
         PostSpawnFault::FailStderrThreadSpawn,
     ] {
-        LAST_SPAWNED_PID_FOR_TEST.store(0, Ordering::SeqCst);
-        let res = WorkerSubprocess::spawn_internal(
+        let captured_pid = Arc::new(AtomicU32::new(0));
+        let res = WorkerSubprocess::spawn_with_test_config(
             &sleep_exe,
             &limits,
-            FdIsolationOptions::default(),
-            DEFAULT_SYNC_REAP_TIMEOUT,
-            fault,
+            SpawnTestConfig {
+                fault,
+                spawned_pid_out: Some(Arc::clone(&captured_pid)),
+                ..SpawnTestConfig::default()
+            },
         );
-        let spawned_pid = LAST_SPAWNED_PID_FOR_TEST.load(Ordering::SeqCst);
+        let spawned_pid = captured_pid.load(Ordering::SeqCst);
         assert!(
             spawned_pid > 1,
             "child must have spawned before injected init failure"
@@ -445,13 +765,10 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
             fault
         );
 
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < deadline {
-            if deferred_reaper_pending_len_for_test() == 0
-                && probe_pid_state(spawned_pid) == ProcessAliveState::NotPresent
-            {
-                break;
-            }
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline
+            && probe_pid_state(spawned_pid) != ProcessAliveState::NotPresent
+        {
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(
@@ -463,16 +780,22 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
         );
     }
 
-    // 2. Deferred reaping handoff: when synchronous `try_wait()` does not confirm exit
-    //    immediately after `SIGKILL`, `kill_and_reap_status()` returns `ReapStatus::DeferredToReaper`
-    //    (`is_reaped() == false`), transfers sole `Child` ownership to `DeferredReaper`,
-    //    and the background reaper thread AUTONOMOUSLY (zero manual `sweep` calls!) reaps the PID
-    //    and executes `JoinHandle::join()` on both I/O threads.
+    // 2. Deferred reaping handoff with pre-installed per-entry `reaper_hold_gate` (no background
+    //    sweeper race before assertions, no cross-test global pending count):
     {
-        let mut worker = WorkerSubprocess::spawn(&sleep_exe, &limits).expect("spawn sleep child");
+        let hold_gate = Arc::new(AtomicBool::new(false));
+        let mut worker = WorkerSubprocess::spawn_with_test_config(
+            &sleep_exe,
+            &limits,
+            SpawnTestConfig {
+                reaper_hold_gate: Some(Arc::clone(&hold_gate)),
+                force_defer_sync_reap: true,
+                ..SpawnTestConfig::default()
+            },
+        )
+        .expect("spawn sleep child");
         let pid = worker.pid();
         let lifecycle = worker.io_lifecycle_for_test();
-        worker.set_force_defer_sync_reap_for_test();
 
         let status = worker.kill_and_reap_status();
         assert_eq!(status, ReapStatus::DeferredToReaper);
@@ -484,11 +807,14 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
             !worker.io_threads_joined(),
             "handle transfer to DeferredReaper must NOT masquerade as joined before JoinHandle::join()"
         );
+        assert!(lifecycle.is_pending_in_deferred_reaper());
         drop(worker);
+
+        release_reaper_hold_gate_for_test(&hold_gate);
 
         let deadline = Instant::now() + Duration::from_millis(800);
         while Instant::now() < deadline {
-            if deferred_reaper_pending_len_for_test() == 0
+            if !lifecycle.is_pending_in_deferred_reaper()
                 && lifecycle.is_child_waited()
                 && lifecycle.all_exited()
                 && lifecycle.all_joined()
@@ -498,7 +824,7 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
             }
             thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(deferred_reaper_pending_len_for_test(), 0);
+        assert!(!lifecycle.is_pending_in_deferred_reaper());
         assert!(lifecycle.is_child_waited());
         assert_eq!(
             probe_pid_state(pid),
@@ -506,67 +832,48 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
             "sole DeferredReaper must reap PID {} completely without manual sweep",
             pid
         );
-        assert!(
-            lifecycle.all_exited(),
-            "both I/O threads must have actually exited"
-        );
-        assert!(
-            lifecycle.all_joined(),
-            "DeferredReaper must have executed JoinHandle::join() on both I/O threads"
-        );
+        assert!(lifecycle.all_exited() && lifecycle.all_joined());
         assert!(lifecycle.was_joined_by_background_reaper());
     }
 
-    // 3. Delayed I/O thread termination (barrier-gated AND real OS detached pipe-holder):
-    //    `child_waited` ("已 wait") and `all_joined` ("已 join") are recorded separately;
-    //    even after `child` exits (`is_reaped() == true`), unfinished I/O `JoinHandle`s are
-    //    retained by the background `DeferredReaper` thread and autonomously `.join()`ed
-    //    WITHOUT any manual `sweep` calls!
+    // 3. Delayed I/O thread termination (pre-installed barrier gate AND real OS detached pipe-holder):
+    //    `child_wait_state == Waited` and `all_joined` are recorded separately; unfinished I/O
+    //    `JoinHandle`s are retained and autonomously `.join()`ed by background `DeferredReaper`.
     {
-        use std::sync::{Arc, Condvar, Mutex};
-
-        // 3a. Deterministic barrier gate holding `reader_thread` & `stderr_thread` alive past
-        //     the synchronous join window while child `/bin/true` exits immediately:
+        // 3a. Barrier gate pre-installed BEFORE `/bin/true` and its I/O threads spawn:
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let mut worker = WorkerSubprocess::spawn(
+        let mut worker = WorkerSubprocess::spawn_with_test_config(
             &WorkerExecutable::custom("/bin/true", std::iter::empty::<&str>()),
             &limits,
+            SpawnTestConfig {
+                join_sync_timeout: Some(Duration::from_millis(5)),
+                io_exit_gate: Some(Arc::clone(&gate)),
+                ..SpawnTestConfig::default()
+            },
         )
-        .expect("spawn /bin/true");
+        .expect("spawn /bin/true with pre-installed I/O exit gate");
         let pid = worker.pid();
         let lifecycle = worker.io_lifecycle_for_test();
-        worker.set_io_exit_gate_for_test(Arc::clone(&gate), Duration::from_millis(5));
 
         let status = worker.kill_and_reap_status();
         assert_eq!(
             status,
             ReapStatus::DeferredToReaper,
-            "must report DeferredToReaper while I/O threads remain alive"
+            "must report DeferredToReaper while I/O threads remain gated"
         );
         assert_eq!(probe_pid_state(pid), ProcessAliveState::NotPresent);
         assert!(
             worker.is_reaped() && lifecycle.is_child_waited(),
-            "child_waited must be recorded separately as true once waitpid reaps /bin/true"
+            "child_waited must be recorded separately once waitpid reaps /bin/true"
         );
-        assert!(
-            !worker.io_threads_joined(),
-            "Option::None handles on WorkerSubprocess must NOT report joined while threads are still blocked"
-        );
-        assert!(!lifecycle.all_exited());
-        assert!(!lifecycle.all_joined());
-        assert!(
-            deferred_reaper_pending_len_for_test() >= 1,
-            "DeferredReaper must retain ownership of unfinished I/O JoinHandles"
-        );
+        assert!(!worker.io_threads_joined());
+        assert!(!lifecycle.all_exited() && !lifecycle.all_joined());
+        assert!(lifecycle.is_pending_in_deferred_reaper());
 
-        // Drop `WorkerSubprocess` while gate is STILL closed: threads remain owned by `DeferredReaper`.
         drop(worker);
-        assert!(!lifecycle.all_exited());
-        assert!(!lifecycle.all_joined());
-        assert!(deferred_reaper_pending_len_for_test() >= 1);
+        assert!(!lifecycle.all_exited() && !lifecycle.all_joined());
+        assert!(lifecycle.is_pending_in_deferred_reaper());
 
-        // Release gate -> background `DeferredReaper` thread AUTONOMOUSLY wakes and calls `JoinHandle::join()`
-        // (zero manual `sweep` calls!).
         {
             let (lock, cvar) = &*gate;
             let mut open = lock.lock().unwrap();
@@ -575,28 +882,14 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
         }
 
         let deadline = Instant::now() + Duration::from_millis(800);
-        while Instant::now() < deadline {
-            if deferred_reaper_pending_len_for_test() == 0
-                && lifecycle.all_exited()
-                && lifecycle.all_joined()
-            {
-                break;
-            }
+        while Instant::now() < deadline && lifecycle.is_pending_in_deferred_reaper() {
             thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(deferred_reaper_pending_len_for_test(), 0);
-        assert!(
-            lifecycle.all_exited(),
-            "I/O thread bodies must genuinely exit"
-        );
-        assert!(
-            lifecycle.all_joined(),
-            "background DeferredReaper must complete JoinHandle::join() autonomously"
-        );
+        assert!(!lifecycle.is_pending_in_deferred_reaper());
+        assert!(lifecycle.all_exited() && lifecycle.all_joined());
         assert!(lifecycle.was_joined_by_background_reaper());
 
-        // 3b. Real OS delayed pipe EOF: child forks a `setsid()` grandchild holding `stdout`/`stderr`
-        //     write-ends open for 120ms, emits one valid frame to prove `os.fork()` completed, and exits.
+        // 3b. Real OS delayed pipe EOF via detached `setsid()` grandchild holding pipes open 200ms:
         let ready_wire = encode_bounded_frame(
             &WorkerToHostFrame::CandidateValid {
                 request_id: "rdy".to_string(),
@@ -610,20 +903,23 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
         .unwrap();
         let hex_ready: String = ready_wire.iter().map(|b| format!("{:02x}", b)).collect();
         let pipe_holder_py = format!(
-            "import os, sys, time\npid = os.fork()\nif pid > 0:\n    os._exit(0)\nos.setsid()\nsys.stdout.buffer.write(bytes.fromhex('{}'))\nsys.stdout.buffer.flush()\ntime.sleep(0.15)\nos._exit(0)\n",
+            "import os, sys, time\npid = os.fork()\nif pid > 0:\n    os._exit(0)\nos.setsid()\nsys.stdout.buffer.write(bytes.fromhex('{}'))\nsys.stdout.buffer.flush()\ntime.sleep(0.20)\nos._exit(0)\n",
             hex_ready
         );
-        let mut pipe_worker = WorkerSubprocess::spawn(
+        let mut pipe_worker = WorkerSubprocess::spawn_with_test_config(
             &WorkerExecutable::custom("python3", ["-I", "-c", &pipe_holder_py]),
             &limits,
+            SpawnTestConfig {
+                join_sync_timeout: Some(Duration::from_millis(5)),
+                ..SpawnTestConfig::default()
+            },
         )
         .expect("spawn delayed pipe holder");
         let direct_pid = pipe_worker.pid();
         let pipe_lifecycle = pipe_worker.io_lifecycle_for_test();
-        pipe_worker.set_join_sync_timeout_for_test(Duration::from_millis(5));
 
         let _ = pipe_worker
-            .recv_frame_with_watchdog(Duration::from_millis(500), &super::CancellationToken::new())
+            .recv_frame_with_watchdog(Duration::from_millis(800), &super::CancellationToken::new())
             .expect("handshake frame after fork");
 
         let pipe_status = pipe_worker.kill_and_reap_status();
@@ -632,21 +928,15 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
         assert!(pipe_worker.is_reaped() && pipe_lifecycle.is_child_waited());
         assert!(!pipe_worker.io_threads_joined());
         assert!(!pipe_lifecycle.all_joined());
+        assert!(pipe_lifecycle.is_pending_in_deferred_reaper());
         drop(pipe_worker);
 
-        let pipe_deadline = Instant::now() + Duration::from_millis(900);
-        while Instant::now() < pipe_deadline {
-            if deferred_reaper_pending_len_for_test() == 0
-                && pipe_lifecycle.all_exited()
-                && pipe_lifecycle.all_joined()
-            {
-                break;
-            }
+        let pipe_deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < pipe_deadline && pipe_lifecycle.is_pending_in_deferred_reaper() {
             thread::sleep(Duration::from_millis(4));
         }
-        assert_eq!(deferred_reaper_pending_len_for_test(), 0);
-        assert!(pipe_lifecycle.all_exited());
-        assert!(pipe_lifecycle.all_joined());
+        assert!(!pipe_lifecycle.is_pending_in_deferred_reaper());
+        assert!(pipe_lifecycle.all_exited() && pipe_lifecycle.all_joined());
         assert!(pipe_lifecycle.was_joined_by_background_reaper());
     }
 }

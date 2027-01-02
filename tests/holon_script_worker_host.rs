@@ -1,7 +1,30 @@
 //! Integration verification that the primary `holon` binary executes its internal
 //! `__holon-script-worker` subcommand as an isolated resident QuickJS Generator worker (#6203).
-#![cfg(unix)]
 
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn non_linux_host_refuses_worker_spawn_fail_closed() {
+    use holon_script::{
+        CandidateRejectError, ProgramHost, ScriptLimits, WorkerExecutable, WorkerTransportError,
+    };
+    use std::path::PathBuf;
+
+    let host = ProgramHost::new(
+        WorkerExecutable::holon_subcommand(PathBuf::from(env!("CARGO_BIN_EXE_holon"))),
+        ScriptLimits::default(),
+    );
+    let err = host
+        .publish_candidate("export function* main() { return 1; }")
+        .expect_err("non-Linux targets must fail closed when full FD isolation or bounded pipe I/O is unavailable");
+    assert!(matches!(
+        err,
+        CandidateRejectError::Transport(
+            WorkerTransportError::SpawnFailed { .. } | WorkerTransportError::BoundedIoUnsupported
+        )
+    ));
+}
+
+#[cfg(target_os = "linux")]
 use holon_script::{
     measure_bounded_worker_costs, probe_pid_state, CancellationToken, CountingFakeDriver,
     DiagnosticPhase, DriverDispatchOutcome, FakeStepRule, PermissionPolicy, PermissionTarget,
@@ -9,17 +32,25 @@ use holon_script::{
     ScriptLimits, SessionResponse, SessionResponsePayload, SessionStep, TerminationReason,
     TurnBudget, TurnOutcome, WorkerExecutable, WorkerFailureKind,
 };
+#[cfg(target_os = "linux")]
 use serde_json::json;
+#[cfg(target_os = "linux")]
 use std::io::Write;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::sync::{Arc, RwLock};
+#[cfg(target_os = "linux")]
 use std::thread;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 fn holon_worker_executable() -> WorkerExecutable {
     WorkerExecutable::holon_subcommand(PathBuf::from(env!("CARGO_BIN_EXE_holon")))
 }
 
+#[cfg(target_os = "linux")]
 fn assert_reaped(pid: u32) {
     let deadline = Instant::now() + Duration::from_millis(600);
     while Instant::now() < deadline {
@@ -31,6 +62,7 @@ fn assert_reaped(pid: u32) {
     panic!("holon worker child pid {} was not reaped", pid);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn holon_binary_internal_worker_subcommand_runs_resident_turn_and_contains_faults() {
     let mut limits = ScriptLimits::default();
@@ -122,6 +154,7 @@ fn holon_binary_internal_worker_subcommand_runs_resident_turn_and_contains_fault
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn holon_binary_worker_enforces_review_regressions_end_to_end() {
     const MARKER: &str = "HOLON_BIN_CANARY_MARKER_6203";
@@ -493,6 +526,7 @@ fn holon_binary_worker_enforces_review_regressions_end_to_end() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn holon_binary_worker_bounded_cost_and_memory_profile() {
     let report = measure_bounded_worker_costs(holon_worker_executable(), 12, 24)

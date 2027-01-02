@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(target_os = "linux")]
 
 use holon_script::{
     measure_bounded_worker_costs, probe_pid_state, BudgetLimitKind, CancellationToken,

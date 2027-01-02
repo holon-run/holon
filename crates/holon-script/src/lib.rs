@@ -1,3 +1,10 @@
+//! Bounded QuickJS Generator host and isolated internal worker subprocess protocol (#6203).
+//!
+//! Runtime worker spawning requires **Linux** (`O_NONBLOCK` + `poll(POLLOUT)` bounded pipe writes,
+//! `PR_SET_PDEATHSIG`, and provably complete inherited-FD `CLOEXEC` isolation via `close_range` or
+//! `/proc/self/fd` `SYS_getdents64`). Non-Linux Unix and non-Unix targets compile cleanly and fail
+//! closed on worker spawn (`WorkerTransportError::SpawnFailed` / `BoundedIoUnsupported`).
+
 pub mod driver;
 pub mod host;
 pub mod limits;

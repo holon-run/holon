@@ -4,12 +4,9 @@ use crate::worker::INTERNAL_WORKER_SUBCOMMAND;
 use std::io;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ExitStatus};
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-#[cfg(all(test, unix))]
-pub(crate) static LAST_SPAWNED_PID_FOR_TEST: AtomicU32 = AtomicU32::new(0);
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -216,11 +213,39 @@ pub(crate) const DEFAULT_SYNC_REAP_TIMEOUT: Duration = Duration::from_millis(500
 pub(crate) enum ReapStatus {
     /// Child is still active (`kill_and_reap` has not been invoked yet).
     Running,
-    /// `wait` / `try_wait` returned `Ok(Some(_))`; OS PID was synchronously reaped.
+    /// `try_wait` returned `Ok(Some(_))` AND all spawned I/O threads were synchronously joined.
     Reaped,
-    /// `SIGKILL` was issued, but the OS process had not yet completed kernel exit within
-    /// the synchronous reap window; sole `Child` ownership was transferred to `DeferredReaper`.
+    /// `try_wait` returned `ECHILD` (lost wait ownership; terminal for child wait without
+    /// claiming wait success) AND all spawned I/O threads were synchronously joined.
+    WaitLost,
+    /// Child wait and/or I/O thread `join()` had not yet completed within the synchronous
+    /// window; sole remaining ownership was transferred to `DeferredReaper`.
     DeferredToReaper,
+}
+
+/// Unified terminal/non-terminal child `wait` classification shared by synchronous reaping
+/// and background `DeferredReaper`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildWaitState {
+    /// Child exit has not yet been confirmed (`Ok(None)` or transient `try_wait` error).
+    Unwaited = 0,
+    /// `try_wait` genuinely returned `Ok(Some(_))`; OS wait succeeded (`is_reaped() == true`).
+    Waited = 1,
+    /// `try_wait` returned `ECHILD`; wait ownership was lost externally. Terminal for child wait
+    /// (stops signaling and stops `try_wait` retries), NEVER reported as wait success
+    /// (`is_reaped() == false`), while I/O threads are still joined.
+    WaitLostEchild = 2,
+}
+
+impl ChildWaitState {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Waited,
+            2 => Self::WaitLostEchild,
+            _ => Self::Unwaited,
+        }
+    }
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -236,15 +261,35 @@ pub(crate) enum PostSpawnFault {
     FailStderrThreadSpawn,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Default)]
+pub(crate) struct SpawnTestConfig {
+    pub fd_options: FdIsolationOptions,
+    pub reap_sync_timeout: Option<Duration>,
+    pub join_sync_timeout: Option<Duration>,
+    pub fault: PostSpawnFault,
+    #[cfg(test)]
+    pub fail_reaper_start: bool,
+    #[cfg(test)]
+    pub spawned_pid_out: Option<Arc<AtomicU32>>,
+    #[cfg(test)]
+    pub io_exit_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+    #[cfg(test)]
+    pub reaper_hold_gate: Option<Arc<AtomicBool>>,
+    #[cfg(test)]
+    pub force_defer_sync_reap: bool,
+}
+
 /// Default synchronous `is_finished()` join window (`50 ms`) for `stdout` / `stderr` I/O threads.
 pub(crate) const DEFAULT_SYNC_JOIN_TIMEOUT: Duration = Duration::from_millis(50);
 
-/// Tracks OS child `wait` completion (`child_waited`) SEPARATELY from genuine I/O thread exit
+/// Tracks child `wait` classification (`ChildWaitState`) SEPARATELY from genuine I/O thread exit
 /// and completed `JoinHandle::join()` execution (`stdout_joined` / `stderr_joined`).
 #[derive(Default)]
 pub(crate) struct IoThreadLifecycle {
-    child_waited: AtomicBool,
+    child_wait_state: AtomicU8,
     sigkill_sent: AtomicBool,
+    in_deferred_reaper: AtomicBool,
     stdout_spawned: AtomicBool,
     stdout_exited: AtomicBool,
     stdout_joined: AtomicBool,
@@ -252,21 +297,48 @@ pub(crate) struct IoThreadLifecycle {
     stderr_exited: AtomicBool,
     stderr_joined: AtomicBool,
     joined_by_background_reaper: AtomicBool,
-    #[cfg(all(test, unix))]
-    exit_gate: Mutex<Option<Arc<(Mutex<bool>, Condvar)>>>,
+    #[cfg(test)]
+    exit_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+    #[cfg(test)]
+    reaper_hold_gate: Option<Arc<AtomicBool>>,
 }
 
 impl IoThreadLifecycle {
-    pub(crate) fn is_child_waited(&self) -> bool {
-        self.child_waited.load(Ordering::SeqCst)
+    #[cfg(test)]
+    fn with_test_gates(
+        exit_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+        reaper_hold_gate: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        Self {
+            exit_gate,
+            reaper_hold_gate,
+            ..Self::default()
+        }
     }
 
-    #[cfg(all(test, unix))]
+    pub(crate) fn child_wait_state(&self) -> ChildWaitState {
+        ChildWaitState::from_u8(self.child_wait_state.load(Ordering::SeqCst))
+    }
+
+    fn set_child_wait_state(&self, state: ChildWaitState) {
+        self.child_wait_state.store(state as u8, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_child_waited(&self) -> bool {
+        self.child_wait_state() == ChildWaitState::Waited
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pending_in_deferred_reaper(&self) -> bool {
+        self.in_deferred_reaper.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
     pub(crate) fn was_joined_by_background_reaper(&self) -> bool {
         self.joined_by_background_reaper.load(Ordering::SeqCst)
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn all_exited(&self) -> bool {
         let out_ok = !self.stdout_spawned.load(Ordering::SeqCst)
             || self.stdout_exited.load(Ordering::SeqCst);
@@ -283,15 +355,17 @@ impl IoThreadLifecycle {
         out_ok && err_ok
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
+    fn is_reaper_gate_open(&self) -> bool {
+        self.reaper_hold_gate
+            .as_ref()
+            .is_none_or(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    #[cfg(test)]
     fn wait_exit_gate_if_set(&self) {
-        let gate = self
-            .exit_gate
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        if let Some(pair) = gate {
-            let (lock, cvar) = &*pair;
+        if let Some(ref pair) = self.exit_gate {
+            let (lock, cvar) = &**pair;
             let mut open = lock.lock().unwrap_or_else(|p| p.into_inner());
             while !*open {
                 open = cvar.wait(open).unwrap_or_else(|p| p.into_inner());
@@ -300,16 +374,15 @@ impl IoThreadLifecycle {
     }
 }
 
-#[cfg(unix)]
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 struct IoThreadExitGuard {
     lifecycle: Arc<IoThreadLifecycle>,
     is_stdout: bool,
 }
 
-#[cfg(unix)]
 impl Drop for IoThreadExitGuard {
     fn drop(&mut self) {
-        #[cfg(all(test, unix))]
+        #[cfg(test)]
         self.lifecycle.wait_exit_gate_if_set();
         if self.is_stdout {
             self.lifecycle.stdout_exited.store(true, Ordering::SeqCst);
@@ -319,78 +392,184 @@ impl Drop for IoThreadExitGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WaitedExitInfo {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
+pub(crate) trait ChildWaitTarget {
+    fn try_wait_poll(&mut self) -> io::Result<Option<WaitedExitInfo>>;
+    fn send_sigkill(&mut self);
+}
+
+pub(crate) enum ChildHandle {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Real { pid: u32, child: Child },
+    #[cfg(test)]
+    Injected(Box<dyn ChildWaitTarget + Send>),
+}
+
+impl ChildHandle {
+    #[cfg(unix)]
+    fn stdio_child_mut(&mut self) -> Option<&mut Child> {
+        match self {
+            Self::Real { child, .. } => Some(child),
+            #[cfg(test)]
+            Self::Injected(_) => None,
+        }
+    }
+}
+
+impl ChildWaitTarget for ChildHandle {
+    fn try_wait_poll(&mut self) -> io::Result<Option<WaitedExitInfo>> {
+        match self {
+            Self::Real { child, .. } => child.try_wait().map(|opt| {
+                opt.map(|st| WaitedExitInfo {
+                    exit_code: st.code(),
+                    signal: status_signal(&st),
+                })
+            }),
+            #[cfg(test)]
+            Self::Injected(inner) => inner.try_wait_poll(),
+        }
+    }
+
+    fn send_sigkill(&mut self) {
+        match self {
+            Self::Real { pid, child } => {
+                #[cfg(unix)]
+                if *pid > 1 {
+                    unsafe {
+                        let _ = libc::kill(-(*pid as i32), libc::SIGKILL);
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = pid;
+                let _ = child.kill();
+            }
+            #[cfg(test)]
+            Self::Injected(inner) => inner.send_sigkill(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildStepOutcome {
+    /// `try_wait` returned `Ok(Some(info))`: child process was genuinely reaped by OS `wait`.
+    Waited(WaitedExitInfo),
+    /// `try_wait` returned `ECHILD`: wait ownership lost; terminal (do NOT signal, do NOT retry).
+    LostOwnershipEchild,
+    /// `try_wait` returned `Ok(None)`: child confirmed still running (signal sent once if `kill_if_running`).
+    StillRunning,
+    /// `try_wait` returned a transient error (e.g. `EINTR`): do NOT signal on unconfirmed state;
+    /// caller retries boundedly or hands off to `DeferredReaper`.
+    TransientError,
+}
+
+fn is_echild_error(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ECHILD)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+/// Unified single-step `try_wait` classification and conditional `SIGKILL` dispatch shared by
+/// synchronous reaping (`WorkerSubprocess`) and deferred reaping (`DeferredReaper`):
+/// - Sends `SIGKILL` ONLY when `try_wait_poll()` returned `Ok(None)` confirming the child is
+///   still running, and at most once (`sigkill_sent`).
+/// - Reports `Waited` ONLY when `try_wait_poll()` returned `Ok(Some(_))`.
+/// - Classifies `ECHILD` as `LostOwnershipEchild` (never sends `SIGKILL`, stops retries).
+/// - Classifies other errors (e.g. `EINTR`) as `TransientError` without signaling.
+pub(crate) fn step_child_wait<T: ChildWaitTarget + ?Sized>(
+    target: &mut T,
+    sigkill_sent: &AtomicBool,
+    kill_if_running: bool,
+) -> ChildStepOutcome {
+    match target.try_wait_poll() {
+        Ok(Some(info)) => ChildStepOutcome::Waited(info),
+        Err(ref err) if is_echild_error(err) => ChildStepOutcome::LostOwnershipEchild,
+        Ok(None) => {
+            if kill_if_running && !sigkill_sent.swap(true, Ordering::SeqCst) {
+                target.send_sigkill();
+                return match target.try_wait_poll() {
+                    Ok(Some(info)) => ChildStepOutcome::Waited(info),
+                    Err(ref err) if is_echild_error(err) => ChildStepOutcome::LostOwnershipEchild,
+                    Ok(None) => ChildStepOutcome::StillRunning,
+                    Err(_) => ChildStepOutcome::TransientError,
+                };
+            }
+            ChildStepOutcome::StillRunning
+        }
+        Err(_) => ChildStepOutcome::TransientError,
+    }
+}
+
 struct DeferredChildEntry {
-    pid: u32,
-    child: Option<Child>,
+    child: Option<ChildHandle>,
     reader_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<()>>,
     io_lifecycle: Arc<IoThreadLifecycle>,
 }
 
-struct DeferredReaper {
+pub(crate) struct DeferredReaper {
     entries: Mutex<Vec<DeferredChildEntry>>,
     wake: Condvar,
-    sweeper_running: AtomicBool,
+    sweeper_ready: AtomicBool,
+    start_lock: Mutex<bool>,
 }
 
 static DEFERRED_REAPER: OnceLock<DeferredReaper> = OnceLock::new();
 
+impl DeferredReaper {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+            wake: Condvar::new(),
+            sweeper_ready: AtomicBool::new(false),
+            start_lock: Mutex::new(false),
+        }
+    }
+}
+
 fn deferred_reaper() -> &'static DeferredReaper {
-    DEFERRED_REAPER.get_or_init(|| DeferredReaper {
-        entries: Mutex::new(Vec::new()),
-        wake: Condvar::new(),
-        sweeper_running: AtomicBool::new(false),
-    })
+    DEFERRED_REAPER.get_or_init(DeferredReaper::new)
 }
 
 /// Attempts non-blocking reaping of `entry.child` AND non-blocking `is_finished()` + `join()`
-/// of `entry.reader_thread` / `entry.stderr_thread`.
+/// of `entry.reader_thread` / `entry.stderr_thread` using the unified `step_child_wait` contract.
 ///
-/// - Checks `try_wait()` BEFORE sending `SIGKILL` and sends `SIGKILL` at most once while the child
-///   is still un-waited, so an already-exited PID is NEVER signaled again.
-/// - Unfinished `Child` handles and unfinished I/O `JoinHandle`s are NEVER dropped detached;
-///   returns `true` strictly after `child` is wait-reaped AND every spawned I/O thread has
-///   finished and been `.join()`ed.
+/// - Sends `SIGKILL` ONLY after `try_wait` returns `Ok(None)` confirming the child is still running.
+/// - Marks `ChildWaitState::Waited` strictly on `Ok(Some(_))`; marks `ChildWaitState::WaitLostEchild`
+///   on `ECHILD` and clears `entry.child` (stopping signals/retries without claiming wait success)
+///   while still retaining and `.join()`ing `reader_thread` and `stderr_thread`.
+/// - Retains `entry.child` on `StillRunning` or `TransientError` for subsequent sweeper ticks.
 fn try_reap_deferred_entry(entry: &mut DeferredChildEntry) -> bool {
+    #[cfg(test)]
+    if !entry.io_lifecycle.is_reaper_gate_open() {
+        return false;
+    }
+
     if let Some(ref mut child) = entry.child {
-        let already_exited = match child.try_wait() {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
-            Err(e) => {
-                #[cfg(unix)]
-                {
-                    e.raw_os_error() == Some(libc::ECHILD)
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = e;
-                    false
-                }
-            }
-        };
-        if already_exited {
-            entry.child = None;
-            entry
-                .io_lifecycle
-                .child_waited
-                .store(true, Ordering::SeqCst);
-        } else if !entry.io_lifecycle.sigkill_sent.swap(true, Ordering::SeqCst) {
-            #[cfg(unix)]
-            if entry.pid > 1 {
-                unsafe {
-                    let _ = libc::kill(-(entry.pid as i32), libc::SIGKILL);
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = entry.pid;
-            let _ = child.kill();
-            if let Ok(Some(_)) = child.try_wait() {
+        match step_child_wait(child, &entry.io_lifecycle.sigkill_sent, true) {
+            ChildStepOutcome::Waited(_) => {
                 entry.child = None;
                 entry
                     .io_lifecycle
-                    .child_waited
-                    .store(true, Ordering::SeqCst);
+                    .set_child_wait_state(ChildWaitState::Waited);
             }
+            ChildStepOutcome::LostOwnershipEchild => {
+                entry.child = None;
+                entry
+                    .io_lifecycle
+                    .set_child_wait_state(ChildWaitState::WaitLostEchild);
+            }
+            ChildStepOutcome::StillRunning | ChildStepOutcome::TransientError => {}
         }
     }
 
@@ -435,13 +614,83 @@ fn try_reap_deferred_entry(entry: &mut DeferredChildEntry) -> bool {
 
 impl DeferredReaper {
     fn sweep_locked(entries: &mut Vec<DeferredChildEntry>) {
-        entries.retain_mut(|entry| !try_reap_deferred_entry(entry));
+        entries.retain_mut(|entry| {
+            let done = try_reap_deferred_entry(entry);
+            if done {
+                entry
+                    .io_lifecycle
+                    .in_deferred_reaper
+                    .store(false, Ordering::SeqCst);
+            }
+            !done
+        });
+    }
+
+    fn run_sweeper_loop(&'static self) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            Self::sweep_locked(&mut guard);
+            if guard.is_empty() {
+                guard = self
+                    .wake
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            } else {
+                let (next_guard, _) = self
+                    .wake
+                    .wait_timeout(guard, Duration::from_millis(5))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard = next_guard;
+            }
+        }
+    }
+
+    /// Guarantees the background sweeper thread is alive BEFORE any worker subprocess is spawned.
+    /// Under extreme OS thread exhaustion where the reaper thread cannot be created, returns `Err`
+    /// so `WorkerSubprocess::spawn` fails closed upfront without spawning an un-reapable child.
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    pub(crate) fn ensure_started_with<F>(&self, spawn_fn: F) -> io::Result<()>
+    where
+        F: FnOnce() -> io::Result<()>,
+    {
+        if self.sweeper_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut started = self
+            .start_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *started {
+            return Ok(());
+        }
+        spawn_fn()?;
+        *started = true;
+        self.sweeper_ready.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    fn ensure_started(&'static self, fail_for_test: bool) -> io::Result<()> {
+        if fail_for_test {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "deferred reaper thread unavailable",
+            ));
+        }
+        self.ensure_started_with(|| {
+            thread::Builder::new()
+                .name("holon-script-deferred-reaper".to_string())
+                .spawn(move || self.run_sweeper_loop())
+                .map(|_| ())
+        })
     }
 
     fn hand_off(
         &'static self,
-        pid: u32,
-        child: Option<Child>,
+        child: Option<ChildHandle>,
         reader_thread: Option<JoinHandle<()>>,
         stderr_thread: Option<JoinHandle<()>>,
         io_lifecycle: Arc<IoThreadLifecycle>,
@@ -449,55 +698,25 @@ impl DeferredReaper {
         if child.is_none() && reader_thread.is_none() && stderr_thread.is_none() {
             return;
         }
-        {
-            let mut guard = self
-                .entries
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Self::sweep_locked(&mut guard);
-            guard.push(DeferredChildEntry {
-                pid,
-                child,
-                reader_thread,
-                stderr_thread,
-                io_lifecycle,
-            });
-            self.wake.notify_all();
-        }
-
-        if !self.sweeper_running.swap(true, Ordering::SeqCst) {
-            // Use `thread::Builder` so thread creation failure never panics; if OS refuses to
-            // spawn a helper thread, entries remain retained in `self.entries` and are swept
-            // opportunistically on subsequent `sweep_once` / `spawn` / `hand_off` calls.
-            let spawn_res = thread::Builder::new()
-                .name("holon-script-deferred-reaper".to_string())
-                .spawn(move || {
-                    let mut guard = self
-                        .entries
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    loop {
-                        Self::sweep_locked(&mut guard);
-                        if guard.is_empty() {
-                            guard = self
-                                .wake
-                                .wait(guard)
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        } else {
-                            let (next_guard, _) = self
-                                .wake
-                                .wait_timeout(guard, Duration::from_millis(5))
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard = next_guard;
-                        }
-                    }
-                });
-            if spawn_res.is_err() {
-                self.sweeper_running.store(false, Ordering::SeqCst);
-            }
-        }
+        let _ = self.ensure_started(false);
+        io_lifecycle
+            .in_deferred_reaper
+            .store(true, Ordering::SeqCst);
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::sweep_locked(&mut guard);
+        guard.push(DeferredChildEntry {
+            child,
+            reader_thread,
+            stderr_thread,
+            io_lifecycle,
+        });
+        self.wake.notify_all();
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn sweep_once(&self) -> usize {
         let mut guard = self
             .entries
@@ -510,31 +729,34 @@ impl DeferredReaper {
 
 /// Performs one non-blocking `try_wait` sweep across any deferred-reap children and returns
 /// the number of children still awaiting kernel exit or I/O thread join confirmation.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn sweep_deferred_reaper() -> usize {
     deferred_reaper().sweep_once()
 }
 
-/// Read-only inspection of pending `DeferredReaper` entries WITHOUT driving a sweep
-/// (used by tests to prove the background reaper thread autonomously completes `join()`).
-#[cfg(all(test, unix))]
-pub(crate) fn deferred_reaper_pending_len_for_test() -> usize {
-    deferred_reaper()
-        .entries
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .len()
+/// Releases a test reaper hold gate and notifies the background `DeferredReaper` thread
+/// WITHOUT driving a manual sweep on the caller thread.
+#[cfg(test)]
+pub(crate) fn release_reaper_hold_gate_for_test(gate: &AtomicBool) {
+    gate.store(true, Ordering::SeqCst);
+    deferred_reaper().wake.notify_all();
 }
 
 /// Controlled transport errors (only numeric/enum fields; zero raw payloads or stderr text).
 ///
-/// Platform support contract:
-/// - **Linux**: full support (`O_NONBLOCK` + `poll(POLLOUT)` bounded pipe writes; provably complete
-///   FD `CLOEXEC` isolation via `close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC)` or `/proc/self/fd`
-///   `SYS_getdents64`; `PR_SET_PDEATHSIG`).
-/// - **Other Unix / Non-Unix**: where provable full-table FD isolation (`close_range` or `/proc/self/fd`)
-///   or non-blocking bounded pipe writes are unavailable, `WorkerSubprocess::spawn` fails closed and
-///   refuses to start (`SpawnFailed` / `BoundedIoUnsupported`) rather than relying on `RLIMIT_NOFILE`
-///   heuristics (since previously opened high FDs survive later `setrlimit` reductions).
+/// Platform & resource boundary contract:
+/// - **Linux (`target_os = "linux"`)**: full runtime support (`O_NONBLOCK` + `poll(POLLOUT)`
+///   bounded pipe writes; provably complete FD `CLOEXEC` isolation via
+///   `close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC)` or `/proc/self/fd` `SYS_getdents64`;
+///   `PR_SET_PDEATHSIG`).
+/// - **Non-Linux Unix (`macOS` / `BSD`)**: fails closed with `SpawnFailed` (`ENOSYS` in `pre_exec`)
+///   because neither `CLOSE_RANGE_CLOEXEC` nor Linux `/proc/self/fd` `SYS_getdents64` is available
+///   to prove complete open-FD table isolation without relying on `RLIMIT_NOFILE` heuristics.
+/// - **Non-Unix (`Windows`, etc.)**: fails closed with `BoundedIoUnsupported`.
+/// - **Extreme thread/resource exhaustion**: `WorkerSubprocess::spawn` verifies the background
+///   `DeferredReaper` sweeper thread is running before `Command::spawn()`; if either the background
+///   reaper thread or post-spawn pipe/I/O setup cannot be created, `spawn` fails closed with
+///   `SpawnFailed` rather than running an un-reapable child.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerTransportError {
     SpawnFailed {
@@ -562,7 +784,7 @@ pub enum WorkerTransportError {
 /// `DeferredReaper` rather than dropping `Child` unreaped.
 pub struct WorkerSubprocess {
     pid: u32,
-    child: Option<Child>,
+    child: Option<ChildHandle>,
     stdin_pipe: Option<ChildStdin>,
     frame_rx: Option<Receiver<Result<WorkerToHostFrame, ProtocolError>>>,
     reader_thread: Option<JoinHandle<()>>,
@@ -571,7 +793,7 @@ pub struct WorkerSubprocess {
     reap_status: ReapStatus,
     reap_sync_timeout: Duration,
     join_sync_timeout: Duration,
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     force_defer_sync_reap: bool,
     step_frame_max_bytes: usize,
     bootstrap_frame_max_bytes: usize,
@@ -582,13 +804,7 @@ impl WorkerSubprocess {
         executable: &WorkerExecutable,
         limits: &ScriptLimits,
     ) -> Result<Self, WorkerTransportError> {
-        Self::spawn_internal(
-            executable,
-            limits,
-            FdIsolationOptions::default(),
-            DEFAULT_SYNC_REAP_TIMEOUT,
-            PostSpawnFault::None,
-        )
+        Self::spawn_with_test_config(executable, limits, SpawnTestConfig::default())
     }
 
     #[cfg(all(test, unix))]
@@ -597,22 +813,21 @@ impl WorkerSubprocess {
         limits: &ScriptLimits,
         fd_options: FdIsolationOptions,
     ) -> Result<Self, WorkerTransportError> {
-        Self::spawn_internal(
+        Self::spawn_with_test_config(
             executable,
             limits,
-            fd_options,
-            DEFAULT_SYNC_REAP_TIMEOUT,
-            PostSpawnFault::None,
+            SpawnTestConfig {
+                fd_options,
+                ..SpawnTestConfig::default()
+            },
         )
     }
 
     #[cfg(not(unix))]
-    pub(crate) fn spawn_internal(
+    pub(crate) fn spawn_with_test_config(
         _executable: &WorkerExecutable,
         _limits: &ScriptLimits,
-        _fd_options: FdIsolationOptions,
-        _reap_sync_timeout: Duration,
-        _fault: PostSpawnFault,
+        _test_cfg: SpawnTestConfig,
     ) -> Result<Self, WorkerTransportError> {
         // Fail closed on non-Unix targets where non-blocking bounded pipe writes and full
         // inherited-FD `CLOEXEC` isolation are not supported.
@@ -620,14 +835,29 @@ impl WorkerSubprocess {
     }
 
     #[cfg(unix)]
-    pub(crate) fn spawn_internal(
+    pub(crate) fn spawn_with_test_config(
         executable: &WorkerExecutable,
         limits: &ScriptLimits,
-        fd_options: FdIsolationOptions,
-        reap_sync_timeout: Duration,
-        fault: PostSpawnFault,
+        test_cfg: SpawnTestConfig,
     ) -> Result<Self, WorkerTransportError> {
+        #[cfg(test)]
+        let fail_reaper_start = test_cfg.fail_reaper_start;
+        #[cfg(not(test))]
+        let fail_reaper_start = false;
+
+        // Guarantee background reaper custodianship BEFORE spawning any OS child process.
+        deferred_reaper()
+            .ensure_started(fail_reaper_start)
+            .map_err(|e| WorkerTransportError::SpawnFailed { kind: e.kind() })?;
         let _ = sweep_deferred_reaper();
+
+        let fd_options = test_cfg.fd_options;
+        let reap_sync_timeout = test_cfg
+            .reap_sync_timeout
+            .unwrap_or(DEFAULT_SYNC_REAP_TIMEOUT);
+        let join_sync_timeout = test_cfg
+            .join_sync_timeout
+            .unwrap_or(DEFAULT_SYNC_JOIN_TIMEOUT);
 
         let mut cmd = Command::new(&executable.program);
         cmd.args(&executable.args)
@@ -665,33 +895,43 @@ impl WorkerSubprocess {
             });
         }
 
+        #[cfg(test)]
+        let io_lifecycle = Arc::new(IoThreadLifecycle::with_test_gates(
+            test_cfg.io_exit_gate,
+            test_cfg.reaper_hold_gate,
+        ));
+        #[cfg(not(test))]
+        let io_lifecycle = Arc::new(IoThreadLifecycle::default());
+
         let child = cmd
             .spawn()
             .map_err(|e| WorkerTransportError::SpawnFailed { kind: e.kind() })?;
         let pid = child.id();
         #[cfg(test)]
-        LAST_SPAWNED_PID_FOR_TEST.store(pid, Ordering::SeqCst);
+        if let Some(ref pid_slot) = test_cfg.spawned_pid_out {
+            pid_slot.store(pid, Ordering::SeqCst);
+        }
 
         // Immediately wrap `child` in custodian `Self` BEFORE any pipe setup or thread creation
         // so initialization failures or unwinding can never leak an unmanaged `Child` or block in `wait()`.
         let mut custodian = Self {
             pid,
-            child: Some(child),
+            child: Some(ChildHandle::Real { pid, child }),
             stdin_pipe: None,
             frame_rx: None,
             reader_thread: None,
             stderr_thread: None,
-            io_lifecycle: Arc::new(IoThreadLifecycle::default()),
+            io_lifecycle,
             reap_status: ReapStatus::Running,
             reap_sync_timeout,
-            join_sync_timeout: DEFAULT_SYNC_JOIN_TIMEOUT,
-            #[cfg(all(test, unix))]
-            force_defer_sync_reap: false,
+            join_sync_timeout,
+            #[cfg(test)]
+            force_defer_sync_reap: test_cfg.force_defer_sync_reap,
             step_frame_max_bytes: limits.step_frame_max_bytes(),
             bootstrap_frame_max_bytes: limits.bootstrap_frame_max_bytes(),
         };
 
-        if let Err(err) = custodian.init_pipes_and_threads(fault) {
+        if let Err(err) = custodian.init_pipes_and_threads(test_cfg.fault) {
             let kind = err.kind();
             let _ = custodian.kill_and_reap();
             return Err(WorkerTransportError::SpawnFailed { kind });
@@ -700,12 +940,71 @@ impl WorkerSubprocess {
         Ok(custodian)
     }
 
+    /// Constructs a `WorkerSubprocess` backed by a controllable `ChildWaitTarget` and two real
+    /// joinable I/O threads (without spawning or signaling any OS process) so `ECHILD` and
+    /// transient `try_wait` errors can be verified end-to-end across synchronous and background
+    /// `DeferredReaper` paths.
+    #[cfg(test)]
+    pub(crate) fn from_injected_child_for_test(
+        target: Box<dyn ChildWaitTarget + Send>,
+        reap_sync_timeout: Duration,
+        join_sync_timeout: Duration,
+        io_exit_gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+        reaper_hold_gate: Option<Arc<AtomicBool>>,
+    ) -> io::Result<Self> {
+        deferred_reaper().ensure_started(false)?;
+        let io_lifecycle = Arc::new(IoThreadLifecycle::with_test_gates(
+            io_exit_gate,
+            reaper_hold_gate,
+        ));
+        let limits = ScriptLimits::default();
+
+        io_lifecycle.stdout_spawned.store(true, Ordering::SeqCst);
+        let out_lc = Arc::clone(&io_lifecycle);
+        let reader_thread = thread::Builder::new()
+            .name("holon-script-stdout-test".to_string())
+            .spawn(move || {
+                let _guard = IoThreadExitGuard {
+                    lifecycle: out_lc,
+                    is_stdout: true,
+                };
+            })?;
+
+        io_lifecycle.stderr_spawned.store(true, Ordering::SeqCst);
+        let err_lc = Arc::clone(&io_lifecycle);
+        let stderr_thread = thread::Builder::new()
+            .name("holon-script-stderr-test".to_string())
+            .spawn(move || {
+                let _guard = IoThreadExitGuard {
+                    lifecycle: err_lc,
+                    is_stdout: false,
+                };
+            })?;
+
+        Ok(Self {
+            pid: 0,
+            child: Some(ChildHandle::Injected(target)),
+            stdin_pipe: None,
+            frame_rx: None,
+            reader_thread: Some(reader_thread),
+            stderr_thread: Some(stderr_thread),
+            io_lifecycle,
+            reap_status: ReapStatus::Running,
+            reap_sync_timeout,
+            join_sync_timeout,
+            force_defer_sync_reap: false,
+            step_frame_max_bytes: limits.step_frame_max_bytes(),
+            bootstrap_frame_max_bytes: limits.bootstrap_frame_max_bytes(),
+        })
+    }
+
     #[cfg(unix)]
     fn init_pipes_and_threads(&mut self, fault: PostSpawnFault) -> io::Result<()> {
         let _ = fault;
         let child = self
             .child
             .as_mut()
+            .and_then(|c| c.stdio_child_mut())
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "missing child"))?;
         let stdin = child
             .stdin
@@ -808,8 +1107,8 @@ impl WorkerSubprocess {
         self.pid
     }
 
-    /// Returns `true` strictly after `wait` / `try_wait` has confirmed OS reaping of the child PID
-    /// (recorded separately from I/O thread `join()` completion).
+    /// Returns `true` strictly after `wait` / `try_wait` has confirmed OS reaping (`Ok(Some(_))`)
+    /// of the child PID (`ECHILD` lost-ownership never sets this to `true`).
     pub fn is_reaped(&self) -> bool {
         self.io_lifecycle.is_child_waited()
     }
@@ -819,40 +1118,16 @@ impl WorkerSubprocess {
         self.reap_status
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn io_threads_joined(&self) -> bool {
         self.io_lifecycle.all_joined()
             && self.reader_thread.is_none()
             && self.stderr_thread.is_none()
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn io_lifecycle_for_test(&self) -> Arc<IoThreadLifecycle> {
         Arc::clone(&self.io_lifecycle)
-    }
-
-    #[cfg(all(test, unix))]
-    pub(crate) fn set_io_exit_gate_for_test(
-        &mut self,
-        gate: Arc<(Mutex<bool>, Condvar)>,
-        join_sync_timeout: Duration,
-    ) {
-        *self
-            .io_lifecycle
-            .exit_gate
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(gate);
-        self.join_sync_timeout = join_sync_timeout;
-    }
-
-    #[cfg(all(test, unix))]
-    pub(crate) fn set_join_sync_timeout_for_test(&mut self, join_sync_timeout: Duration) {
-        self.join_sync_timeout = join_sync_timeout;
-    }
-
-    #[cfg(all(test, unix))]
-    pub(crate) fn set_force_defer_sync_reap_for_test(&mut self) {
-        self.force_defer_sync_reap = true;
     }
 
     /// Sends a frame over non-blocking `stdin` bounded strictly by `timeout` and `cancel`.
@@ -1047,31 +1322,42 @@ impl WorkerSubprocess {
                 let _ = self.write_raw_until_deadline(&wire, dl, 15, &no_cancel);
             }
             self.stdin_pipe.take();
-            let mut exited_gracefully = false;
             if let Some(ref mut child) = self.child {
                 let grace_deadline = Instant::now() + Duration::from_millis(20);
-                while Instant::now() < grace_deadline {
-                    if let Ok(Some(_)) = child.try_wait() {
-                        exited_gracefully = true;
-                        break;
+                loop {
+                    match step_child_wait(child, &self.io_lifecycle.sigkill_sent, false) {
+                        ChildStepOutcome::Waited(_) => {
+                            self.io_lifecycle
+                                .set_child_wait_state(ChildWaitState::Waited);
+                            self.child.take();
+                            self.frame_rx.take();
+                            return self.finish_child_terminal_and_io_threads();
+                        }
+                        ChildStepOutcome::LostOwnershipEchild => {
+                            self.io_lifecycle
+                                .set_child_wait_state(ChildWaitState::WaitLostEchild);
+                            self.child.take();
+                            self.frame_rx.take();
+                            return self.finish_child_terminal_and_io_threads();
+                        }
+                        ChildStepOutcome::StillRunning | ChildStepOutcome::TransientError => {
+                            if Instant::now() >= grace_deadline {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(1));
+                        }
                     }
-                    thread::sleep(Duration::from_millis(1));
                 }
-            }
-            if exited_gracefully {
-                self.io_lifecycle.child_waited.store(true, Ordering::SeqCst);
-                self.child.take();
-                self.frame_rx.take();
-                return self.finish_reaped_child_and_io_threads();
             }
         }
         self.kill_and_reap_status()
     }
 
-    /// Joins finished I/O threads within `self.join_sync_timeout`; if any I/O thread has not yet
+    /// Joins finished I/O threads within `self.join_sync_timeout` once the child wait state has
+    /// reached a terminal outcome (`Waited` or `WaitLostEchild`). If any I/O thread has not yet
     /// terminated (e.g., delayed pipe EOF), transfers sole `JoinHandle` ownership to `DeferredReaper`
     /// rather than dropping/detaching unfinished threads.
-    fn finish_reaped_child_and_io_threads(&mut self) -> ReapStatus {
+    fn finish_child_terminal_and_io_threads(&mut self) -> ReapStatus {
         let join_deadline = Instant::now() + self.join_sync_timeout;
         loop {
             let r_done = self.reader_thread.as_ref().is_none_or(|h| h.is_finished());
@@ -1106,12 +1392,16 @@ impl WorkerSubprocess {
             && self.stderr_thread.is_none()
             && self.io_lifecycle.all_joined()
         {
-            self.reap_status = ReapStatus::Reaped;
-            ReapStatus::Reaped
+            let status = if self.io_lifecycle.is_child_waited() {
+                ReapStatus::Reaped
+            } else {
+                ReapStatus::WaitLost
+            };
+            self.reap_status = status;
+            status
         } else {
             self.reap_status = ReapStatus::DeferredToReaper;
             deferred_reaper().hand_off(
-                self.pid,
                 None,
                 self.reader_thread.take(),
                 self.stderr_thread.take(),
@@ -1121,10 +1411,11 @@ impl WorkerSubprocess {
         }
     }
 
-    /// Forcibly terminates the child (and its process group) via `SIGKILL`, disconnects the
-    /// bounded `stdout` channel BEFORE joining reader threads, and either marks `ReapStatus::Reaped`
-    /// when `try_wait()` confirms exit AND all I/O threads are joined, or transfers sole ownership
-    /// of remaining `Child` / I/O `JoinHandle`s to `DeferredReaper` as `ReapStatus::DeferredToReaper`.
+    /// Terminates the child (only sending `SIGKILL` after confirming `try_wait` is `Ok(None)`),
+    /// disconnects the bounded `stdout` channel BEFORE joining reader threads, and returns `true`
+    /// (`ReapStatus::Reaped`) strictly when `try_wait()` confirms OS reaping (`Ok(Some(_))`) AND
+    /// all I/O threads are joined (`ECHILD` returns `false` / `ReapStatus::WaitLost`, while still
+    /// joining I/O threads; unresolved waits or threads transfer to `DeferredReaper`).
     pub fn kill_and_reap(&mut self) -> bool {
         self.kill_and_reap_status() == ReapStatus::Reaped
     }
@@ -1138,86 +1429,88 @@ impl WorkerSubprocess {
         }
 
         let Some(mut child) = self.child.take() else {
-            return self.finish_reaped_child_and_io_threads();
+            return self.finish_child_terminal_and_io_threads();
         };
 
-        let mut reaped = false;
-        #[cfg(all(test, unix))]
+        #[cfg(test)]
         let skip_sync = self.force_defer_sync_reap;
-        #[cfg(not(all(test, unix)))]
+        #[cfg(not(test))]
         let skip_sync = false;
 
-        if skip_sync {
-            let mut target = RealChildProcess {
-                pid: self.pid,
-                child: &mut child,
-            };
-            target.send_sigkill();
-            self.io_lifecycle.sigkill_sent.store(true, Ordering::SeqCst);
-        } else {
-            let mut target = RealChildProcess {
-                pid: self.pid,
-                child: &mut child,
-            };
-            let _ = reap_with_wait_target(&mut reaped, &mut target, self.reap_sync_timeout);
-            if !reaped {
-                self.io_lifecycle.sigkill_sent.store(true, Ordering::SeqCst);
-            }
-        }
-
-        if reaped {
-            self.io_lifecycle.child_waited.store(true, Ordering::SeqCst);
-            self.finish_reaped_child_and_io_threads()
-        } else {
-            self.reap_status = ReapStatus::DeferredToReaper;
-            deferred_reaper().hand_off(
-                self.pid,
-                Some(child),
-                self.reader_thread.take(),
-                self.stderr_thread.take(),
-                Arc::clone(&self.io_lifecycle),
-            );
-            ReapStatus::DeferredToReaper
-        }
-    }
-
-    /// Polls `try_wait()` for up to `grace` after early pipe disconnect; if the child is still
-    /// running after closing stdout, forcibly `SIGKILL`s & reaps it as `EarlyStdoutEof`.
-    fn harvest_crash_or_kill(&mut self, grace: Duration) -> WorkerTransportError {
-        self.stdin_pipe.take();
-        let deadline = Instant::now() + grace;
-        let mut observed_status: Option<ExitStatus> = None;
-
-        if let Some(ref mut child) = self.child {
+        if !skip_sync {
+            let deadline = Instant::now() + self.reap_sync_timeout;
             loop {
-                match child.try_wait() {
-                    Ok(Some(st)) => {
-                        observed_status = Some(st);
-                        break;
+                match step_child_wait(&mut child, &self.io_lifecycle.sigkill_sent, true) {
+                    ChildStepOutcome::Waited(_) => {
+                        self.io_lifecycle
+                            .set_child_wait_state(ChildWaitState::Waited);
+                        return self.finish_child_terminal_and_io_threads();
                     }
-                    Ok(None) => {
+                    ChildStepOutcome::LostOwnershipEchild => {
+                        self.io_lifecycle
+                            .set_child_wait_state(ChildWaitState::WaitLostEchild);
+                        return self.finish_child_terminal_and_io_threads();
+                    }
+                    ChildStepOutcome::StillRunning | ChildStepOutcome::TransientError => {
                         if Instant::now() >= deadline {
                             break;
                         }
                         thread::sleep(Duration::from_millis(1));
                     }
-                    Err(_) => break,
                 }
             }
         }
 
-        if let Some(st) = observed_status {
-            self.io_lifecycle.child_waited.store(true, Ordering::SeqCst);
-            self.child.take();
-            self.frame_rx.take();
-            let _ = self.finish_reaped_child_and_io_threads();
-            return WorkerTransportError::WorkerCrashed {
-                exit_code: st.code(),
-                signal: status_signal(&st),
-            };
+        self.reap_status = ReapStatus::DeferredToReaper;
+        deferred_reaper().hand_off(
+            Some(child),
+            self.reader_thread.take(),
+            self.stderr_thread.take(),
+            Arc::clone(&self.io_lifecycle),
+        );
+        ReapStatus::DeferredToReaper
+    }
+
+    /// Polls `try_wait()` for up to `grace` after early pipe disconnect; if the child is still
+    /// running after closing stdout, forcibly `SIGKILL`s & reaps it as `EarlyStdoutEof`.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn harvest_crash_or_kill(&mut self, grace: Duration) -> WorkerTransportError {
+        self.stdin_pipe.take();
+        let deadline = Instant::now() + grace;
+
+        if let Some(ref mut child) = self.child {
+            loop {
+                match step_child_wait(child, &self.io_lifecycle.sigkill_sent, false) {
+                    ChildStepOutcome::Waited(info) => {
+                        self.io_lifecycle
+                            .set_child_wait_state(ChildWaitState::Waited);
+                        self.child.take();
+                        self.frame_rx.take();
+                        let _ = self.finish_child_terminal_and_io_threads();
+                        return WorkerTransportError::WorkerCrashed {
+                            exit_code: info.exit_code,
+                            signal: info.signal,
+                        };
+                    }
+                    ChildStepOutcome::LostOwnershipEchild => {
+                        self.io_lifecycle
+                            .set_child_wait_state(ChildWaitState::WaitLostEchild);
+                        self.child.take();
+                        self.frame_rx.take();
+                        let _ = self.finish_child_terminal_and_io_threads();
+                        return WorkerTransportError::EarlyStdoutEof;
+                    }
+                    ChildStepOutcome::StillRunning | ChildStepOutcome::TransientError => {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
         }
 
-        // Child closed stdout/stdin without exiting -> kill & reap immediately!
+        // Child closed stdout/stdin without confirmed exit -> bounded kill & reap!
         let _ = self.kill_and_reap();
         WorkerTransportError::EarlyStdoutEof
     }
@@ -1227,67 +1520,6 @@ impl Drop for WorkerSubprocess {
     fn drop(&mut self) {
         let _ = self.kill_and_reap();
     }
-}
-
-pub(crate) trait ChildWaitTarget {
-    fn try_wait_reap(&mut self) -> io::Result<bool>;
-    fn send_sigkill(&mut self);
-}
-
-struct RealChildProcess<'a> {
-    pid: u32,
-    child: &'a mut Child,
-}
-
-impl ChildWaitTarget for RealChildProcess<'_> {
-    fn try_wait_reap(&mut self) -> io::Result<bool> {
-        self.child.try_wait().map(|opt| opt.is_some())
-    }
-
-    fn send_sigkill(&mut self) {
-        #[cfg(unix)]
-        if self.pid > 1 {
-            unsafe {
-                let _ = libc::kill(-(self.pid as i32), libc::SIGKILL);
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = self.pid;
-        let _ = self.child.kill();
-    }
-}
-
-/// Sets `*reaped = true` ONLY when `target.try_wait_reap()` returns `Ok(true)`.
-/// If `try_wait_reap` returns `Ok(false)` or `Err(_)` through `timeout`, `*reaped` stays `false`.
-pub(crate) fn reap_with_wait_target<T: ChildWaitTarget>(
-    reaped: &mut bool,
-    target: &mut T,
-    timeout: Duration,
-) -> bool {
-    if *reaped {
-        return true;
-    }
-    if matches!(target.try_wait_reap(), Ok(true)) {
-        *reaped = true;
-        return true;
-    }
-
-    target.send_sigkill();
-    let deadline = Instant::now() + timeout;
-    loop {
-        if matches!(target.try_wait_reap(), Ok(true)) {
-            *reaped = true;
-            return true;
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-    if matches!(target.try_wait_reap(), Ok(true)) {
-        *reaped = true;
-    }
-    *reaped
 }
 
 fn status_signal(status: &ExitStatus) -> Option<i32> {
