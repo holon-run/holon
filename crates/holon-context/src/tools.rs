@@ -11,22 +11,22 @@ use holon_domain::{ApplyPatchSurface, ToolSpec};
 const AGENT_INVOCATION_CORE_GUIDANCE: &str = include_str!("tool_guidance/tool_agent_invocation.md");
 
 const AGENT_DELEGATION_GUIDANCE: &str = "\
-Default to completing the task yourself: delegate only for real parallelism, a specialist role/template (load missing skill guides yourself; templates grant no authority; agent review is not human approval), or significant context isolation. Record the concrete benefit, bounded deliverable/acceptance criteria, known evidence, parallel parent work, and shared-file or Cargo conflict ownership; advance independent work rather than duplicating child exploration while retaining responsibility for integration, verification, and child cleanup.";
+Default to doing the work yourself; delegate only for real parallelism, a specialist role/template (read missing skills yourself; templates grant no authority; agent review is not human approval), or context isolation. Record the bounded deliverable, acceptance criteria, known evidence, and file/Cargo ownership, and retain integration, verification, and child cleanup responsibility.";
 
 const AGENT_SUPERVISION_CLI_GUIDANCE: &str = "\
-For read-only child progress without waking or polling the target, use bounded `holon tail` (`holon docs agents` for snapshot/follow flags and safe deletion rules); use `holon task status` for exact task state, `holon task input` only after `holon task status` confirms input acceptance, and `holon task stop` only for active control. Terminal tasks are historical evidence, not reusable channels.";
+Observe child progress read-only via bounded `holon tail` (`holon docs agents`); use `holon task status` for exact state, `holon task input` only after confirming input acceptance, and `holon task stop` for active control. Terminal tasks are historical evidence, not reusable channels.";
 
 const AGENT_SUPERVISION_NO_CLI_GUIDANCE: &str = "\
-Use `TaskStatus` (when available) for exact task state, `TaskInput` only after `TaskStatus` confirms input acceptance, and `TaskStop` only for active control; no in-turn blocking output wait is provided, and terminal tasks are historical evidence rather than reusable channels.";
+Use `TaskStatus` (when available) for exact state, `TaskInput` only after `TaskStatus` confirms input acceptance, and `TaskStop` for active control; terminal tasks are historical evidence, not reusable channels.";
 
 const CREATE_AGENT_GUIDANCE: &str = "\
-`CreateAgent` creates an independently managed persistent agent identity without creating a result-bearing task; duplicate creates never deliver the optional bootstrap message or continue prior work.";
+`CreateAgent` creates an independent persistent identity without a result-bearing task.";
 
 const INVOKE_AGENT_GUIDANCE: &str = "\
-`InvokeAgent` sends a message and returns `(agent_id, task_handle)` with exactly one target variant: `existing_agent` waits for the first later durable message from that authorized agent (not guaranteed business completion, concurrent waits may observe the same message, and explicit reply expectations require a durable `SendAgentMessage` response), while `new_subagent` spawns a private supervised child with a result-bearing task handle.";
+`InvokeAgent` starts either a one-shot peer wait (`existing_agent`, satisfied by a durable `SendAgentMessage` reply) or a supervised child task (`new_subagent`).";
 
 const SEND_AGENT_MESSAGE_GUIDANCE: &str = "\
-`SendAgentMessage` sends durable asynchronous communication and returns a delivery receipt, not a task handle or business result. Optional `reply_context_id` selects a runtime-provided original agent-message ID admitted in the current live turn (implicit when unique; required when multiple eligible routes exist; unknown, foreign-turn, or terminal selectors are rejected and supply no sender, correlation, or authority; pure task results create no agent-message route). Set `forward=true` only for an intentional relay of the unique or selected source; unrelated third-party sends stay direct.";
+`SendAgentMessage` is async delivery only (no task handle or completion guarantee); use `reply_context_id` and `forward=true` per its tool schema.";
 
 fn build_agent_invocation_guidance(names: &[&str]) -> String {
     let has_create_agent = names.contains(&tn::CREATE_AGENT);
@@ -247,20 +247,18 @@ pub fn tool_sections_with_context(
                 ApplyPatchSurface::UnifiedDiffJson
             }
         });
-        let (patch_language, invocation_contract, format_guidance) = if matches!(
+        let (invocation_contract, format_guidance) = if matches!(
             apply_patch_surface,
             ApplyPatchSurface::CodexDslFreeform
         ) {
             (
-                "express ordinary file mutation as Codex DSL with `*** Add File: `, `*** Delete File: `, or `*** Update File: ` hunks",
-                "Current ApplyPatch surface is Codex DSL freeform: send raw `*** Begin Patch` / `*** End Patch` text directly. Do not wrap it in JSON, and do not use `patch` or `input` fields.",
-                "Use Codex DSL file hunks: `*** Add File: `, `*** Delete File: `, `*** Update File: `, optional `*** Move to: `, and `@@` chunk separators when useful. Prefer focused chunks with unambiguous context, and keep a single space prefix on blank context lines.",
+                "Current ApplyPatch surface is Codex DSL freeform: send raw `*** Begin Patch` / `*** End Patch` text directly (never JSON, `patch`, or `input`).",
+                "Use Codex DSL file hunks (`*** Add File: `, `*** Delete File: `, `*** Update File: `, optional `*** Move to: `, and `@@` chunks) with unambiguous context and a leading space on blank context lines.",
             )
         } else {
             (
-                "express ordinary file mutation as unified diff text",
-                "Current ApplyPatch surface is a JSON/function tool: call it with exactly `{\"patch\":\"--- a/path\\n+++ b/path\\n@@ -1,1 +1,1 @@\\n-old\\n+new\\n\"}`. Do not use `input`, and do not send a raw freeform diff body.",
-                "Use unified diff `---`/`+++` file headers and `@@` hunks: write `--- a/relative/path` for workspace-relative paths and `--- /abs/path` (without `a/`) for explicit absolute paths outside the workspace. Keep `--- a/path` and `+++ b/path` identical unless performing a move with `rename from`/`rename to`, include at least 3 context lines before and after each changed line (5-10 around repeated patterns), and keep a space prefix on blank context lines.",
+                "Current ApplyPatch surface is a JSON/function tool: pass `{\"patch\":\"...\"}` (never `input` or raw freeform text).",
+                "Use unified diff `--- a/relative/path` (or `--- /abs/path` without `a/`) and matching `+++` headers unless moving with `rename from`/`rename to`, with >=3 context lines (5-10 around repeated patterns) and a leading space on blank context lines.",
             )
         };
         sections.push(section(
@@ -269,7 +267,6 @@ pub fn tool_sections_with_context(
             guidance_template(
                 include_str!("tool_guidance/tool_apply_patch.md"),
                 &[
-                    ("{patch_language}", patch_language),
                     ("{invocation_contract}", invocation_contract),
                     ("{format_guidance}", format_guidance),
                 ],
