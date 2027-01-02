@@ -823,6 +823,7 @@ impl McpServerHost {
 
     /// Stop and cleanly close every managed instance owned by this host.
     pub(crate) async fn shutdown(&self) {
+        self.inner.recovery_notices.drain().await;
         let all: Vec<Arc<ManagedInstance>> = {
             let mut instances = self.inner.instances.lock().unwrap();
             let mut stopping = self.inner.stopping.lock().unwrap();
@@ -2201,6 +2202,18 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                 checkpoint: current.remote_checkpoint.clone(),
             };
             let resumed = stream_params.cursor.is_some();
+            if !resumed
+                && current.gap_detected
+                && current.spec.status == BindingStatus::Degraded
+                && is_admitted_exclusive_push == Some(ExclusivePushSourceKind::Telegram)
+                && recovery_notice::resume(&expiry).await.is_err()
+            {
+                if sleep_or_cancel(stream_backoff, sub_cfg.expires_at, &cancel).await {
+                    break 'instance_loop HostLoopAction::Stop;
+                }
+                stream_backoff = (stream_backoff * 2).min(tuning.max_restart_backoff);
+                continue 'instance_loop;
+            }
             let mut active_since = None;
             let open_res = tokio::select! {
                 biased;
@@ -2490,9 +2503,13 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
                                 pending_non_replayable_gap = false;
                                 stream_backoff = tuning.initial_restart_backoff;
                                 lease.mark_epoch_healthy(connected.conn_epoch);
+                                if outcome.inserted > 0
+                                    || (cursor.is_some() && cursor != expiry.checkpoint)
+                                {
+                                    expiry_backoff = tuning.initial_restart_backoff;
+                                    outages.progress(&recovery);
+                                }
                                 expiry.checkpoint = cursor.or(expiry.checkpoint);
-                                expiry_backoff = tuning.initial_restart_backoff;
-                                outages.progress(&recovery);
                                 if outcome.inserted > 0 {
                                     host.notify_inbox_wake();
                                 }
@@ -2614,23 +2631,18 @@ pub(super) async fn run_hosted_stream_worker_with_baseline(
             // change. During a short-lived recovery, don't leave the last
             // /active looking healthy while the worker is offline.
             if flapping
-                && saw_replay_cursor
                 && matches!(
                     stream_outcome,
                     StreamLoopOutcome::StreamEnded
                         | StreamLoopOutcome::EpochLost
                         | StreamLoopOutcome::RetryStream
+                        | StreamLoopOutcome::Rebind
                 )
             {
-                record_health_degraded(
-                    &host,
-                    &owner_agent_id,
-                    &binding_id,
-                    generation,
-                    "MCP event stream disconnected during automatic recovery",
-                    None,
-                )
-                .await;
+                recovery_notice::mark_disconnected(&expiry).await;
+            }
+            if flapping {
+                outages.recheck(&recovery);
             }
             match stream_outcome {
                 StreamLoopOutcome::Stop => {

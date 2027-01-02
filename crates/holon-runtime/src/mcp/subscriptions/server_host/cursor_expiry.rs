@@ -35,7 +35,7 @@ fn permits_rebase(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, holon_lib_test_shard = "d"))]
 mod tests;
 
 impl Expiry<'_> {
@@ -96,11 +96,14 @@ impl Expiry<'_> {
             }
             delay = (delay * 2).min(self.tuning.max_restart_backoff);
         }
-        if !allow || sleep_or_cancel(*restart, expires_at, cancel).await {
+        if !allow {
             return false;
         }
         if self.fence.exclusive_source == Some(ExclusivePushSourceKind::Telegram) {
             recovery_notice::monitor(self, started);
+        }
+        if sleep_or_cancel(*restart, expires_at, cancel).await {
+            return false;
         }
         *restart = (*restart * 2).min(self.tuning.max_restart_backoff);
         true

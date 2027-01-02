@@ -37,7 +37,10 @@ impl InboxStore {
              (binding_id,owner_agent_id,kind,notify_policy,quiet_window_ms,max_hold_ms,
               status,config_json,created_at,updated_at)
              VALUES (?1,?2,'external_trigger','coalesced',?3,?4,'active','{}',?5,?5)
-             ON CONFLICT(binding_id) DO NOTHING",
+             ON CONFLICT(binding_id) DO UPDATE SET
+                quiet_window_ms=excluded.quiet_window_ms,max_hold_ms=excluded.max_hold_ms,
+                updated_at=excluded.updated_at
+             WHERE owner_agent_id=excluded.owner_agent_id AND kind=excluded.kind AND status='active'",
             params![
                 local_id,
                 scope.owner_agent_id,

@@ -56,10 +56,22 @@ async fn telegram_brief_active_then_eof_marks_recovery_degraded_and_notifies() {
     exercise_expiry(ExpiryCase::TelegramEof).await;
 }
 
+#[tokio::test]
+async fn telegram_pause_while_pump_exits_survives_recovery_disconnect() {
+    exercise_expiry(ExpiryCase::TelegramPause).await;
+}
+
+#[tokio::test]
+async fn telegram_shutdown_drains_pending_recovery_notice() {
+    exercise_expiry(ExpiryCase::TelegramShutdown).await;
+}
+
 enum ExpiryCase {
     LiveOnly,
     Telegram,
     TelegramEof,
+    TelegramPause,
+    TelegramShutdown,
 }
 
 async fn exercise_expiry(case: ExpiryCase) {
@@ -117,7 +129,10 @@ async fn exercise_expiry(case: ExpiryCase) {
     });
     let mut tuning = fast_tuning(8);
     tuning.initial_restart_backoff = Duration::from_millis(100);
-    tuning.max_restart_backoff = Duration::from_millis(400);
+    // The outage starts at rejection. The two forced persistence retries
+    // and the first reopen alone take 100 + 200 + 100 ms.
+    const WINDOW: Duration = Duration::from_secs(2);
+    tuning.max_restart_backoff = WINDOW;
     tuning.gap_persist_hook = Some(hook.clone());
     host.inner
         .mcp_host
@@ -219,6 +234,11 @@ async fn exercise_expiry(case: ExpiryCase) {
         "{:?}",
         before.last_error
     );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    if matches!(case, ExpiryCase::TelegramPause) {
+        state.lock().unwrap().next_cancel_barrier = Some((entered.clone(), release.clone()));
+    }
     hook.should_fail.store(false, Ordering::SeqCst);
     let sid = opened(1usize).await;
     let after = get_binding(&host, "default", &id).await;
@@ -229,7 +249,57 @@ async fn exercise_expiry(case: ExpiryCase) {
     assert_eq!(diagnosis.automatic_recovery, Recovery::Possible);
     assert!(!after.last_error.unwrap().contains("secret"));
     let health = "local:mcp-health:default";
+    if matches!(case, ExpiryCase::TelegramShutdown) {
+        cancel.cancel();
+        worker.await.unwrap();
+        host.shutdown_mcp_host().await;
+        tokio::time::sleep(WINDOW).await;
+        assert_eq!(entry_count(&host, "default", health).await, 0);
+        server.abort();
+        return;
+    }
     active(sid, "new");
+    if matches!(case, ExpiryCase::TelegramPause) {
+        wait_until_async(WAIT, || async {
+            get_binding(&host, "default", &id).await.spec.status == BindingStatus::Active
+        })
+        .await;
+        send_frame(
+            &state,
+            sid,
+            FakeStreamFrame::Msg(EventStreamMessage::Terminated),
+        );
+        tokio::time::timeout(WAIT, entered.notified())
+            .await
+            .unwrap();
+        let bid = id.clone();
+        host.with_inbox(move |store| {
+            store.retire_mcp_subscription_binding(
+                holon_inbox::BindingScope {
+                    owner_agent_id: "default",
+                    binding_id: &bid,
+                    generation: binding.generation,
+                },
+                Some(holon_inbox::BindingStopReason::Expired),
+                None,
+                chrono::Utc::now(),
+            )
+        })
+        .await
+        .unwrap();
+        release.notify_one();
+        tokio::time::timeout(WAIT, worker).await.unwrap().unwrap();
+        let paused = get_binding(&host, "default", &id).await;
+        assert_eq!(paused.spec.status, BindingStatus::Paused);
+        assert_eq!(
+            paused.stop_reason,
+            Some(holon_inbox::BindingStopReason::Expired)
+        );
+        assert_eq!(paused.remote_checkpoint.as_deref(), Some("new"));
+        assert_eq!(entry_count(&host, "default", health).await, 0);
+        server.abort();
+        return;
+    }
     if matches!(case, ExpiryCase::TelegramEof) {
         // Leave the replacement stream waiting for /active: a brief handshake
         // without business progress must not clear the outage.
@@ -285,6 +355,19 @@ async fn exercise_expiry(case: ExpiryCase) {
     for (n, delay_ms) in [(3, 100), (4, 200), (5, 400)] {
         let started = Instant::now();
         active(sid, "online");
+        if telegram {
+            // Re-delivery at the /active cursor neither inserts a row nor
+            // advances progress. It must not reset the 100/200/400ms backoff.
+            send_frame(
+                &state,
+                sid,
+                FakeStreamFrame::Msg(EventStreamMessage::Event(make_event(
+                    "e1",
+                    event,
+                    Some("online"),
+                ))),
+            );
+        }
         send_frame(
             &state,
             sid,
@@ -295,6 +378,20 @@ async fn exercise_expiry(case: ExpiryCase) {
     }
     cancel.cancel();
     worker.await.unwrap();
+    if telegram {
+        // Simulate losing all in-process incident state between the durable
+        // gap commit and a terminal rejection on the next cursorless open.
+        host.inner
+            .mcp_host
+            .server_host
+            .inner
+            .recovery_notices
+            .progress(&super::recovery_notice::Key::new(
+                "default",
+                &id,
+                binding.generation,
+            ));
+    }
     state.lock().unwrap().next_open_errors.push_back(reject());
     tokio::time::timeout(WAIT, spawn(CancellationToken::new()))
         .await

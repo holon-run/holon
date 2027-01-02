@@ -103,6 +103,7 @@ pub(super) struct FakeServerState {
     stream_controls: HashMap<usize, FakeStreamControl>,
     /// Optional per-call `open_stream` override errors (FIFO).
     pub(super) next_open_errors: VecDeque<EventTransportError>,
+    pub(super) next_cancel_barrier: Option<(Arc<Notify>, Arc<Notify>)>,
     /// Recorded `events/poll` calls.
     poll_calls: Vec<RecordedPollCall>,
     /// Scripted `events/poll` responses (FIFO); falls back to a default page if empty.
@@ -124,6 +125,7 @@ impl FakeServerState {
             next_stream_id: 1,
             opened_streams: Vec::new(),
             attempted_cursors: Vec::new(),
+            next_cancel_barrier: None,
             stream_controls: HashMap::new(),
             next_open_errors: VecDeque::new(),
             poll_calls: Vec::new(),
@@ -248,7 +250,7 @@ impl MultiplexedEventConnection for FakeMultiplexedConnection {
     ) -> Result<Box<dyn EventStreamReader>, EventTransportError> {
         let (tx, rx) = mpsc::unbounded_channel();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let changed = {
+        let (changed, cancel_barrier) = {
             let mut guard = self.state.lock().unwrap();
             guard.attempted_cursors.push(params.cursor.clone());
             if let Some(err) = guard.next_open_errors.pop_front() {
@@ -270,13 +272,14 @@ impl MultiplexedEventConnection for FakeMultiplexedConnection {
                     cancelled: cancelled.clone(),
                 },
             );
-            guard.changed.clone()
+            (guard.changed.clone(), guard.next_cancel_barrier.take())
         };
         changed.notify_waiters();
         Ok(Box::new(FakeEventStreamReader {
             rx,
             cancelled,
             changed,
+            cancel_barrier,
         }))
     }
 
@@ -292,6 +295,7 @@ impl MultiplexedEventConnection for FakeMultiplexedConnection {
 }
 
 struct FakeEventStreamReader {
+    cancel_barrier: Option<(Arc<Notify>, Arc<Notify>)>,
     rx: mpsc::UnboundedReceiver<FakeStreamFrame>,
     cancelled: Arc<AtomicBool>,
     changed: Arc<Notify>,
@@ -308,6 +312,10 @@ impl EventStreamReader for FakeEventStreamReader {
     }
 
     async fn cancel(self: Box<Self>) -> Result<(), EventTransportError> {
+        if let Some((entered, release)) = self.cancel_barrier {
+            entered.notify_one();
+            release.notified().await;
+        }
         self.cancelled.store(true, Ordering::Release);
         self.changed.notify_waiters();
         Ok(())

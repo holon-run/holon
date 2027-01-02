@@ -75,6 +75,36 @@ fn local_outage_is_fenced_deduplicated_and_obeys_backpressure_and_quiet() {
     assert_ne!(entry.binding_id, key.binding_id);
     assert_eq!(entry.wake_class, WakeClass::RecordOnly);
     assert!(!entry.summary.contains("secret"));
+    store.ack_through("a", 2, now).unwrap();
+    let other = BindingScope {
+        binding_id: "mcp:other",
+        ..key
+    };
+    store
+        .ensure_mcp_subscription_binding(
+            "a",
+            other.binding_id,
+            McpSubscriptionOptions {
+                config: cfg.clone(),
+                notify_policy: NotifyPolicy::Coalesced,
+                quiet_window_ms: 60_000,
+                max_hold_ms: 90_000,
+            },
+            now,
+        )
+        .unwrap();
+    store
+        .set_mcp_subscription_failure(other, "secret", None, now)
+        .unwrap();
+    notify(&mut store, other, "three").unwrap().unwrap();
+    assert!(store.list_due_agent_wakes(now).unwrap().is_empty());
+    assert_eq!(
+        store
+            .list_due_agent_wakes(now + TimeDelta::seconds(61))
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]

@@ -32,8 +32,6 @@ async fn one_notice_across_flaps_and_ack_until_progress_or_stable_idle() {
     )
     .await;
     let key = Key::new("default", &binding.spec.binding_id, binding.generation);
-    let config = binding.spec.config;
-    let sub: PersistedMcpSubscriptionConfig = serde_json::from_value(config.clone()).unwrap();
     let scope_key = key.clone();
     host.with_inbox(move |store| {
         store.set_mcp_subscription_failure(
@@ -51,14 +49,46 @@ async fn one_notice_across_flaps_and_ack_until_progress_or_stable_idle() {
     .unwrap();
     let rounds = &host.inner.mcp_host.server_host.inner.recovery_notices;
     let window = Duration::from_secs(60);
-    let tick = |id| check(&host, key.clone(), id, sub.clone(), config.clone(), window);
+    let tick = |id| check(&host, key.clone(), id, window);
     let first = rounds.begin(&key).unwrap();
-    rounds.online(&key);
-    tokio::time::advance(window / 2).await;
-    assert!(tick(first).await.unwrap().is_some());
-    rounds.disconnected(&key, window);
+    let replacement = key.clone();
+    host.with_inbox(move |store| {
+        let mut config = binding.spec.config.clone();
+        config["expires_at"] = json!(Utc::now() + chrono::Duration::hours(1));
+        let scope = BindingScope {
+            owner_agent_id: &replacement.owner,
+            binding_id: &replacement.id,
+            generation: replacement.generation,
+        };
+        store.update_mcp_subscription_config_in_place(
+            scope,
+            &config,
+            false,
+            false,
+            BindingStatus::Active,
+            Utc::now(),
+        )?;
+        assert!(!store.record_mcp_disconnect_if_active(scope, &binding.spec.config, || true)?);
+        assert!(!store.record_mcp_disconnect_if_active(scope, &config, || false)?);
+        assert!(store.record_mcp_disconnect_if_active(scope, &config, || true)?);
+        Ok(())
+    })
+    .await
+    .unwrap();
     assert!(rounds.begin(&key).is_none());
-    tokio::time::advance(window / 2).await;
+    let changed = rounds.rounds.lock().unwrap()[&key].changed.clone();
+    for _ in 0..4 {
+        rounds.online(&key);
+        tokio::time::advance(window / 4).await;
+        assert!(tick(first).await.unwrap().is_some());
+        assert!(rounds.disconnected(&key, window));
+        rounds.recheck(&key);
+        // The disconnect must interrupt the monitor's stability sleep.
+        tokio::time::timeout(Duration::ZERO, changed.notified())
+            .await
+            .unwrap();
+        assert!(rounds.begin(&key).is_none());
+    }
     tick(first).await.unwrap();
     assert_eq!(
         host.with_inbox(|s| s.ack_through("default", 1, Utc::now()))
