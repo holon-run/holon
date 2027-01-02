@@ -19,6 +19,136 @@ fn inactive_deletion_tx(tx: &Transaction<'_>, agent_id: &str) -> Result<Option<(
     ).optional()?)
 }
 
+fn is_task_stop_worktree_only_detach(
+    existing_payload: &str,
+    record: &holon_domain::AgentState,
+) -> bool {
+    let Ok(mut expected) = serde_json::from_str::<holon_domain::AgentState>(existing_payload)
+    else {
+        return false;
+    };
+    let clears_projection =
+        expected.active_workspace_entry.is_some() && record.active_workspace_entry.is_none();
+    let clears_session = expected.worktree_session.is_some() && record.worktree_session.is_none();
+    if !clears_projection && !clears_session {
+        return false;
+    }
+    if clears_projection {
+        expected.active_workspace_entry = None;
+    }
+    if clears_session {
+        expected.worktree_session = None;
+    }
+    expected.pending = record.pending;
+    expected == *record
+}
+
+/// Fence `agent_states` writes against already-purged incarnations and `Deleted`
+/// tombstones (#6083).
+///
+/// - Once `Index` private-history purge has started or completed for the
+///   identity's current incarnation (`agent_deletion_cleanup:<id>` with
+///   `purged` or `purge_started`), no writer may recreate or update
+///   `agent_states` until same-ID reincarnation creates a new `Active`
+///   incarnation.
+/// - While an identity is `Deleted`, inserting a new `agent_states` row is
+///   always rejected, and updating a pre-existing unpurged row is permitted
+///   only for:
+///   1. passive unloaded settlement/detachment during an active (`pending` /
+///      `running`) deletion/cleanup job, or
+///   2. an in-flight `TaskStop` worktree detachment (`task_stop_effects` with
+///      `worktree_state = 'pending'` targeting this exact `(agent_id, incarnation)`)
+///      that clears only `active_workspace_entry` / `worktree_session`.
+pub(crate) fn ensure_agent_state_write_admission_tx(
+    tx: &Transaction<'_>,
+    record: &holon_domain::AgentState,
+) -> Result<()> {
+    let agent_id = record.id.as_str();
+    let Some((status, incarnation)) = tx
+        .query_row(
+            "SELECT status, COALESCE(json_extract(payload_json, '$.incarnation'), 1)
+             FROM agent_identities
+             WHERE agent_id = ?1",
+            [agent_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    if status == "active" {
+        return Ok(());
+    }
+    let proof_key = format!("agent_deletion_cleanup:{agent_id}");
+    let purge_started_or_done: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runtime_metadata'
+         ) AND EXISTS(
+            SELECT 1 FROM runtime_metadata
+            WHERE key = ?1
+              AND json_valid(value)
+              AND json_extract(value, '$.incarnation') = ?2
+              AND (
+                COALESCE(json_extract(value, '$.purged'), 0) != 0
+                OR COALESCE(json_extract(value, '$.purge_started'), 0) != 0
+              )
+         )",
+        rusqlite::params![proof_key, incarnation],
+        |r| r.get(0),
+    )?;
+    if purge_started_or_done {
+        bail!("agent_cleanup_fenced: private history cleanup already started for agent {agent_id}");
+    }
+    if status == "deleted" {
+        let Some(existing_payload) = tx
+            .query_row(
+                "SELECT payload_json FROM agent_states WHERE agent_id = ?1",
+                [agent_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            bail!("agent_cleanup_fenced: agent {agent_id} is deleted");
+        };
+        let passive_settlement = record.status != holon_domain::AgentStatus::AwakeRunning
+            && record.current_run_id.is_none()
+            && record.current_turn_id.is_none()
+            && record.current_execution_binding.is_none()
+            && record.current_turn_work_item_id.is_none()
+            && record.sleeping_until.is_none()
+            && record.pending_wake_hint.is_none()
+            && record.inbox_wake.is_none();
+        let active_cleanup_job: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_deletion_jobs
+                WHERE agent_id = ?1 AND status IN ('pending', 'running')
+            )",
+            [agent_id],
+            |r| r.get(0),
+        )?;
+        let allowed_by_cleanup_job = passive_settlement && active_cleanup_job;
+        let allowed_by_task_stop_detach = !allowed_by_cleanup_job
+            && is_task_stop_worktree_only_detach(&existing_payload, record)
+            && tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_stop_effects'
+                 ) AND EXISTS(
+                    SELECT 1 FROM task_stop_effects
+                    WHERE worktree_state = 'pending'
+                      AND json_valid(intent_json)
+                      AND json_extract(intent_json, '$.child.scope.agent_id') = ?1
+                      AND json_extract(intent_json, '$.child.scope.identity_incarnation') = ?2
+                 )",
+                rusqlite::params![agent_id, incarnation],
+                |r| r.get::<_, bool>(0),
+            )?;
+        if !allowed_by_cleanup_job && !allowed_by_task_stop_detach {
+            bail!("agent_cleanup_fenced: agent {agent_id} is deleted");
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn ensure_workspace_state_admission_tx(
     tx: &Transaction<'_>,
     agent_id: &str,
@@ -208,3 +338,6 @@ pub fn ensure_root_admission_tx(tx: &Transaction<'_>, root_id: &str) -> Result<(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

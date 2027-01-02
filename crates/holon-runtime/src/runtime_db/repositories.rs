@@ -709,7 +709,15 @@ impl AgentStateRepository<'_> {
     /// Fixture setup only: bypasses live runtime mutation ownership.
     #[doc(hidden)]
     pub fn upsert_for_fixture(&self, record: &AgentState) -> Result<()> {
-        self.db.transaction(|tx| upsert_agent_state_tx(tx, record))
+        self.db.transaction(|tx| {
+            holon_storage::agent_state::upsert_agent_state_unchecked_at_tx(
+                tx,
+                record,
+                Utc::now(),
+                |_| Ok(()),
+                |_| Ok(()),
+            )
+        })
     }
 
     /// Fixture setup only: initializes a fresh cold scope, never updates live State.

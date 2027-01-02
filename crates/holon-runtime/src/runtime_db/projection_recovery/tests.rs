@@ -381,3 +381,45 @@ fn commit_recovers_without_occupancy_rows_and_refuses_symlink_ancestor() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn commit_projection_recovery_rejects_deleted_deleting_and_stale_incarnation() -> Result<()> {
+    use crate::types::{
+        AgentIdentityRecord, AgentKind, AgentOwnership, AgentProfilePreset, AgentRegistryStatus,
+        AgentVisibility,
+    };
+
+    for status in [AgentRegistryStatus::Deleting, AgentRegistryStatus::Deleted] {
+        let (dir, db) = fixture()?;
+        let agent_id = "fenced-recovery-agent";
+        let root = dir.path().join("missing-root");
+        let mut state = worktree_state(agent_id, &root);
+        state.active_workspace_entry.as_mut().unwrap().occupancy_id = None;
+        db.agent_states().upsert_for_fixture(&state)?;
+
+        let mut identity = AgentIdentityRecord::new(
+            agent_id,
+            AgentKind::Named,
+            AgentVisibility::Public,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        );
+        identity.incarnation = 2;
+        identity.status = status;
+        db.agent_identities().upsert(&identity)?;
+
+        let mut cmd = recovery_command(&db, dir.path(), state.clone())?;
+        cmd.expected_incarnation = Some(2);
+        let err = db
+            .commit_projection_recovery(&cmd)
+            .expect_err("non-active identity must block projection recovery");
+        assert!(
+            err.to_string().contains("no longer active"),
+            "status={status:?} err={err:#}"
+        );
+        assert_eq!(read_state(&db, agent_id), state);
+    }
+    Ok(())
+}

@@ -131,23 +131,27 @@ impl super::RuntimeDb {
                 command.expected_agent_state.id == command.agent_id,
                 "projection recovery command identity mismatch"
             );
-            if let Some(expected) = command.expected_incarnation {
-                let stored: Option<String> = tx
-                    .query_row(
-                        "SELECT payload_json FROM agent_identities WHERE agent_id = ?1",
-                        [agent_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let incarnation = stored
-                    .map(|payload| {
-                        serde_json::from_str::<crate::types::AgentIdentityRecord>(&payload)
-                    })
-                    .transpose()?
-                    .map(|identity| identity.incarnation);
-                if incarnation != Some(expected) {
-                    bail!("projection recovery identity incarnation is no longer current");
+            let stored_identity: Option<String> = tx
+                .query_row(
+                    "SELECT payload_json FROM agent_identities WHERE agent_id = ?1",
+                    [agent_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(payload) = stored_identity {
+                let identity: crate::types::AgentIdentityRecord = serde_json::from_str(&payload)?;
+                anyhow::ensure!(
+                    identity.agent_id == agent_id
+                        && identity.status == crate::types::AgentRegistryStatus::Active,
+                    "projection recovery agent identity is no longer active"
+                );
+                if let Some(expected) = command.expected_incarnation {
+                    if identity.incarnation != expected {
+                        bail!("projection recovery identity incarnation is no longer current");
+                    }
                 }
+            } else if command.expected_incarnation.is_some() {
+                bail!("projection recovery identity incarnation is no longer current");
             }
             let stored: Option<String> = tx
                 .query_row(

@@ -14,7 +14,7 @@ const AGENT_DELEGATION_GUIDANCE: &str = "\
 Default to completing the task yourself: delegate only for real parallelism, a specialist role/template (load missing skill guides yourself; templates grant no authority; agent review is not human approval), or significant context isolation. Record the concrete benefit, bounded deliverable/acceptance criteria, known evidence, parallel parent work, and shared-file or Cargo conflict ownership; advance independent work rather than duplicating child exploration while retaining responsibility for integration, verification, and child cleanup.";
 
 const AGENT_SUPERVISION_CLI_GUIDANCE: &str = "\
-For read-only child progress without waking or polling the target, use bounded `holon tail` (`holon docs agents` for snapshot/follow flags and safe deletion rules); use `TaskStatus` for exact task state, `TaskInput` only after `TaskStatus` confirms input acceptance, and `TaskStop` only for active control. Terminal tasks are historical evidence, not reusable channels.";
+For read-only child progress without waking or polling the target, use bounded `holon tail` (`holon docs agents` for snapshot/follow flags and safe deletion rules); use `holon task status` for exact task state, `holon task input` only after `holon task status` confirms input acceptance, and `holon task stop` only for active control. Terminal tasks are historical evidence, not reusable channels.";
 
 const AGENT_SUPERVISION_NO_CLI_GUIDANCE: &str = "\
 Use `TaskStatus` (when available) for exact task state, `TaskInput` only after `TaskStatus` confirms input acceptance, and `TaskStop` only for active control; no in-turn blocking output wait is provided, and terminal tasks are historical evidence rather than reusable channels.";

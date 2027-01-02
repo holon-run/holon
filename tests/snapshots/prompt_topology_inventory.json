@@ -157,11 +157,11 @@
     {
       "apply_patch_surface": null,
       "profile": "no-shell-steward",
-      "rendered_system_chars": 22968,
-      "rendered_system_estimated_tokens": 5852,
-      "shared_prefix_chars": 19163,
-      "shared_prefix_estimated_tokens": 4887,
-      "shared_prefix_fingerprint": "7273072809acace559af8c899f93deb02b479e7e9a231d5fa00b8d0d634d911f",
+      "rendered_system_chars": 23133,
+      "rendered_system_estimated_tokens": 5893,
+      "shared_prefix_chars": 19328,
+      "shared_prefix_estimated_tokens": 4928,
+      "shared_prefix_fingerprint": "6ae591e62cb58eeec1618ecbe4c0aa05049e7efb4a9d0a46ea09fa9e910475d9",
       "shared_prefix_sections": 14,
       "system_sections": [
         {
@@ -221,8 +221,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1775,
-          "estimated_tokens": 454,
+          "chars": 1940,
+          "estimated_tokens": 495,
           "id": "tool_wait_for",
           "layout": "shared_prefix",
           "name": "tool_wait_for",
@@ -326,8 +326,8 @@
         }
       ],
       "tool_count": 18,
-      "tool_description_chars": 12506,
-      "tool_description_estimated_tokens": 3196,
+      "tool_description_chars": 12699,
+      "tool_description_estimated_tokens": 3244,
       "tool_names": [
         "WaitFor",
         "CreateWorkItem",
@@ -352,11 +352,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "coding-shell-patch-json",
-      "rendered_system_chars": 25385,
-      "rendered_system_estimated_tokens": 6499,
-      "shared_prefix_chars": 21918,
-      "shared_prefix_estimated_tokens": 5621,
-      "shared_prefix_fingerprint": "d6d1316c314408f13cb4a0ee8ce2c5e05839f5df2a275aaacf68f8ffef83bd2d",
+      "rendered_system_chars": 25574,
+      "rendered_system_estimated_tokens": 6547,
+      "shared_prefix_chars": 22107,
+      "shared_prefix_estimated_tokens": 5669,
+      "shared_prefix_fingerprint": "c86481e76d13f32644dda5df9fa21c81f792949aa62cc95fd5fa7e0543bc6ee0",
       "shared_prefix_sections": 14,
       "system_sections": [
         {
@@ -376,8 +376,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1626,
-          "estimated_tokens": 414,
+          "chars": 1650,
+          "estimated_tokens": 420,
           "id": "work_and_verification",
           "layout": "shared_prefix",
           "name": "work_and_verification",
@@ -416,8 +416,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1775,
-          "estimated_tokens": 454,
+          "chars": 1940,
+          "estimated_tokens": 495,
           "id": "tool_wait_for",
           "layout": "shared_prefix",
           "name": "tool_wait_for",
@@ -513,8 +513,8 @@
         }
       ],
       "tool_count": 7,
-      "tool_description_chars": 4174,
-      "tool_description_estimated_tokens": 1078,
+      "tool_description_chars": 4367,
+      "tool_description_estimated_tokens": 1126,
       "tool_names": [
         "ExecCommand",
         "ExecCommandBatch",
@@ -528,11 +528,11 @@
     {
       "apply_patch_surface": "codex_dsl_freeform",
       "profile": "coding-shell-patch-dsl",
-      "rendered_system_chars": 25224,
-      "rendered_system_estimated_tokens": 6457,
-      "shared_prefix_chars": 21757,
-      "shared_prefix_estimated_tokens": 5579,
-      "shared_prefix_fingerprint": "e5a284bc81dc21ec36f512e1557fe69ecfe3a4c3fea7e4c25d6eec0ef114d271",
+      "rendered_system_chars": 25413,
+      "rendered_system_estimated_tokens": 6504,
+      "shared_prefix_chars": 21946,
+      "shared_prefix_estimated_tokens": 5626,
+      "shared_prefix_fingerprint": "2c681bafc537d6632cace3353d65cf772bc1e82274a4ee1102b6c92f896e05f1",
       "shared_prefix_sections": 14,
       "system_sections": [
         {
@@ -552,8 +552,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1626,
-          "estimated_tokens": 414,
+          "chars": 1650,
+          "estimated_tokens": 420,
           "id": "work_and_verification",
           "layout": "shared_prefix",
           "name": "work_and_verification",
@@ -592,8 +592,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1775,
-          "estimated_tokens": 454,
+          "chars": 1940,
+          "estimated_tokens": 495,
           "id": "tool_wait_for",
           "layout": "shared_prefix",
           "name": "tool_wait_for",
@@ -689,8 +689,8 @@
         }
       ],
       "tool_count": 7,
-      "tool_description_chars": 4174,
-      "tool_description_estimated_tokens": 1078,
+      "tool_description_chars": 4367,
+      "tool_description_estimated_tokens": 1126,
       "tool_names": [
         "ExecCommand",
         "ExecCommandBatch",
@@ -704,11 +704,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "delegated-child",
-      "rendered_system_chars": 24569,
-      "rendered_system_estimated_tokens": 6286,
-      "shared_prefix_chars": 20880,
-      "shared_prefix_estimated_tokens": 5353,
-      "shared_prefix_fingerprint": "912213226c00b8d9c1961f50c4600b05da4bbbe3126ae3b4f17806aadf374620",
+      "rendered_system_chars": 24758,
+      "rendered_system_estimated_tokens": 6334,
+      "shared_prefix_chars": 21069,
+      "shared_prefix_estimated_tokens": 5400,
+      "shared_prefix_fingerprint": "64ab7d3ab2db0b91539507c0ee622d227ffc6370e385d219d6cfc59f3bc0d85f",
       "shared_prefix_sections": 12,
       "system_sections": [
         {
@@ -728,8 +728,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1626,
-          "estimated_tokens": 414,
+          "chars": 1650,
+          "estimated_tokens": 420,
           "id": "work_and_verification",
           "layout": "shared_prefix",
           "name": "work_and_verification",
@@ -768,8 +768,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1775,
-          "estimated_tokens": 454,
+          "chars": 1940,
+          "estimated_tokens": 495,
           "id": "tool_wait_for",
           "layout": "shared_prefix",
           "name": "tool_wait_for",
@@ -841,8 +841,8 @@
         }
       ],
       "tool_count": 4,
-      "tool_description_chars": 3872,
-      "tool_description_estimated_tokens": 997,
+      "tool_description_chars": 4065,
+      "tool_description_estimated_tokens": 1045,
       "tool_names": [
         "ExecCommand",
         "ApplyPatch",
@@ -853,11 +853,11 @@
     {
       "apply_patch_surface": "unified_diff_json",
       "profile": "full-surface",
-      "rendered_system_chars": 29698,
-      "rendered_system_estimated_tokens": 7599,
-      "shared_prefix_chars": 25080,
-      "shared_prefix_estimated_tokens": 6425,
-      "shared_prefix_fingerprint": "748db26233a68888bccc0091e804db0c22dab4c083aaeb3f0dee8c8a49bb874b",
+      "rendered_system_chars": 29915,
+      "rendered_system_estimated_tokens": 7654,
+      "shared_prefix_chars": 25297,
+      "shared_prefix_estimated_tokens": 6480,
+      "shared_prefix_fingerprint": "12e348759189fd8929e91acaee355338aae2e33b246c2889eb1b5d7ce4a2571a",
       "shared_prefix_sections": 15,
       "system_sections": [
         {
@@ -877,8 +877,8 @@
           "stability": "stable"
         },
         {
-          "chars": 1626,
-          "estimated_tokens": 414,
+          "chars": 1650,
+          "estimated_tokens": 420,
           "id": "work_and_verification",
           "layout": "shared_prefix",
           "name": "work_and_verification",
@@ -917,16 +917,16 @@
           "stability": "stable"
         },
         {
-          "chars": 1775,
-          "estimated_tokens": 454,
+          "chars": 1940,
+          "estimated_tokens": 495,
           "id": "tool_wait_for",
           "layout": "shared_prefix",
           "name": "tool_wait_for",
           "stability": "stable"
         },
         {
-          "chars": 3037,
-          "estimated_tokens": 773,
+          "chars": 3065,
+          "estimated_tokens": 780,
           "id": "tool_agent_invocation",
           "layout": "shared_prefix",
           "name": "tool_agent_invocation",
@@ -1054,8 +1054,8 @@
         }
       ],
       "tool_count": 18,
-      "tool_description_chars": 13434,
-      "tool_description_estimated_tokens": 3448,
+      "tool_description_chars": 13627,
+      "tool_description_estimated_tokens": 3496,
       "tool_names": [
         "AdvisoryDecision",
         "WaitFor",

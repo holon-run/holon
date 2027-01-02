@@ -1,13 +1,37 @@
 //! Prompt text for the bounded active Task window.
 use super::sanitize_inline;
 use holon_domain::{
-    is_active_task_status, ChildSupervisionProjection, CommandTaskStatusSnapshot, TaskRecord,
+    is_active_task_status, tool_names as tn, ChildSupervisionProjection, CommandTaskStatusSnapshot,
+    TaskRecord, ToolSpec,
 };
 use holon_system::utf8::truncate_text;
 
 pub const ACTIVE_TASKS_CONTEXT_LIMIT: usize = 5;
 const ACTIVE_TASK_SUMMARY_CHAR_BUDGET: usize = 240;
 const ACTIVE_TASK_CMD_PREVIEW_CHAR_BUDGET: usize = 240;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskInspectionSurface {
+    #[default]
+    NativeTools,
+    HolonCli,
+}
+
+impl TaskInspectionSurface {
+    pub fn from_available_tools(available_tools: &[ToolSpec]) -> Self {
+        let has_exec_command = available_tools
+            .iter()
+            .any(|tool| tool.name == tn::EXEC_COMMAND);
+        let has_native_task_tools = available_tools
+            .iter()
+            .any(|tool| matches!(tool.name.as_str(), tn::LIST_TASKS | tn::TASK_STATUS));
+        if has_exec_command && !has_native_task_tools {
+            Self::HolonCli
+        } else {
+            Self::NativeTools
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct RenderedActiveTaskEvidence {
@@ -20,18 +44,24 @@ pub(crate) struct RenderedActiveTaskEvidence {
 pub fn render_active_tasks(
     tasks: &[TaskRecord],
     total_count: usize,
+    surface: TaskInspectionSurface,
     redacted_command_preview: fn(&str) -> String,
 ) -> String {
-    render_active_tasks_with_evidence(tasks, total_count, redacted_command_preview).0
+    render_active_tasks_with_evidence(tasks, total_count, surface, redacted_command_preview).0
 }
 
 pub(crate) fn render_active_tasks_with_evidence(
     tasks: &[TaskRecord],
     total_count: usize,
+    surface: TaskInspectionSurface,
     redacted_command_preview: fn(&str) -> String,
 ) -> (String, Vec<RenderedActiveTaskEvidence>) {
+    let list_hint = match surface {
+        TaskInspectionSurface::NativeTools => "ListTasks",
+        TaskInspectionSurface::HolonCli => "holon task list",
+    };
     let mut lines = vec![format!(
-        "Active managed tasks (bounded to {ACTIVE_TASKS_CONTEXT_LIMIT}; use ListTasks for the full list):"
+        "Active managed tasks (bounded to {ACTIVE_TASKS_CONTEXT_LIMIT}; use {list_hint} for the full list):"
     )];
     let mut rendered_bytes = lines[0].len();
     let mut evidence = Vec::new();
@@ -98,10 +128,20 @@ pub(crate) fn render_active_tasks_with_evidence(
         }
 
         lines.push("  retrieval:".to_string());
-        lines.push(format!(
-            "    status: use TaskStatus({}) for lifecycle details",
-            task_id
-        ));
+        match surface {
+            TaskInspectionSurface::NativeTools => {
+                lines.push(format!(
+                    "    status: use TaskStatus({}) for lifecycle details",
+                    task_id
+                ));
+            }
+            TaskInspectionSurface::HolonCli => {
+                lines.push(format!(
+                    "    status: use holon task status {} for lifecycle details",
+                    task_id
+                ));
+            }
+        }
         lines.push("    output: boundedly read only runtime-confirmed command files when available; observe agent progress with bounded holon tail --agent; neither is task completion".to_string());
         lines.push(format!(
             "    completion: use WaitFor(wake=task_result, resource={}) and result re-entry when only completion remains",
@@ -126,7 +166,7 @@ pub(crate) fn render_active_tasks_with_evidence(
 
     if total_count > tasks.len() {
         lines.push(format!(
-            "... {} more active tasks not shown; use ListTasks for the full active task list.",
+            "... {} more active tasks not shown; use {list_hint} for the full active task list.",
             total_count - tasks.len()
         ));
     }

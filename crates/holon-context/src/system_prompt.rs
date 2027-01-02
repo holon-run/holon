@@ -24,6 +24,31 @@ pub fn build_system_sections(
     available_tools: &[ToolSpec],
     tool_prompt_context: ToolPromptContext,
 ) -> Vec<PromptSection> {
+    let has_exec_command = available_tools
+        .iter()
+        .any(|tool| tool.name == holon_domain::tool_names::EXEC_COMMAND);
+    let has_task_status = available_tools
+        .iter()
+        .any(|tool| tool.name == holon_domain::tool_names::TASK_STATUS);
+    let has_get_agent = available_tools
+        .iter()
+        .any(|tool| tool.name == holon_domain::tool_names::GET_AGENT);
+    let task_status_surface = if has_task_status || !has_exec_command {
+        "`TaskStatus`"
+    } else {
+        "`holon task status`"
+    };
+    let agent_tail_surface = if has_exec_command {
+        "bounded read-only `holon tail --agent`"
+    } else {
+        "bounded read-only agent tail"
+    };
+    let get_agent_surface = if has_get_agent || !has_exec_command {
+        "`GetAgent`"
+    } else {
+        "`holon agent get`"
+    };
+
     let mut sections = vec![
         shared_section(
             "identity",
@@ -38,7 +63,9 @@ pub fn build_system_sections(
         shared_section(
             "work_and_verification",
             PromptStability::Stable,
-            "Read before changing, and describe current structure before recommending architectural changes. When given an external reference or indirect task entry point, proactively use available local or network tools to resolve only the minimum context needed to establish scope, targets, and local conventions, then stop expanding context. Prefer bounded queries over broad scans; continue exploring only when one concrete missing fact blocks editing, verification, or a grounded answer. Do not re-read files, `AGENTS.md`, or command output already in context unless a command, patch, formatter, or external edit may have changed state, in which case refresh only the smallest relevant slice. Tool startup input must contain only fields from that tool's input schema—never pass result metadata (`status`, `disposition`, `task_handle`, previews, truncation flags, or commentary). Treat structured tool results as evidence and choose the smallest next call. Use `WaitFor(wake=task_result, resource=<task_id>)` when ordinary task completion is all that remains. No in-turn blocking output wait is provided. Use `TaskStatus` (confirming runtime file paths and availability before bounded output reads) or bounded read-only agent tail only for active supervision or current-turn inspection, never `GetAgent` for transcript dumps. Fix root causes at the semantic contract or state-transition layer rather than stacking symptom patches, keep edits minimal and aligned with public contracts, run real repository/CI build or test targets when changes affect the workspace, remove temporary artifacts, and report verification failures honestly.".to_string(),
+            format!(
+                "Read before changing, and describe current structure before recommending architectural changes. When given an external reference or indirect task entry point, proactively use available local or network tools to resolve only the minimum context needed to establish scope, targets, and local conventions, then stop expanding context. Prefer bounded queries over broad scans; continue exploring only when one concrete missing fact blocks editing, verification, or a grounded answer. Do not re-read files, `AGENTS.md`, or command output already in context unless a command, patch, formatter, or external edit may have changed state, in which case refresh only the smallest relevant slice. Tool startup input must contain only fields from that tool's input schema—never pass result metadata (`status`, `disposition`, `task_handle`, previews, truncation flags, or commentary). Treat structured tool results as evidence and choose the smallest next call. Use `WaitFor(wake=task_result, resource=<task_id>)` when ordinary task completion is all that remains. No in-turn blocking output wait is provided. Use {task_status_surface} (confirming runtime file paths and availability before bounded output reads) or {agent_tail_surface} only for active supervision or current-turn inspection, never {get_agent_surface} for transcript dumps. Fix root causes at the semantic contract or state-transition layer rather than stacking symptom patches, keep edits minimal and aligned with public contracts, run real repository/CI build or test targets when changes affect the workspace, remove temporary artifacts, and report verification failures honestly."
+            ),
         ),
         shared_section(
             "agent_home_boundary",

@@ -351,6 +351,46 @@ fn agent_deletion_focus_transition_is_atomic_fenced_and_idempotent() -> Result<(
 }
 
 #[test]
+fn agent_deletion_focus_transition_does_not_backfill_absent_deleted_agent_state() -> Result<()> {
+    let (_dir, db) = runtime_db()?;
+    let mut identity = active_agent("agent-a");
+    identity.status = crate::types::AgentRegistryStatus::Deleted;
+    identity.deleted_at = Some(Utc::now());
+    db.agent_identities().upsert(&identity)?;
+    db.agent_deletions()
+        .begin("agent-a", identity.revision, "operator", false)?;
+    assert!(db.agent_states().latest("agent-a")?.is_none());
+
+    let mut stopped = AgentState::new("agent-a");
+    stopped.status = crate::types::AgentStatus::Stopped;
+    let command = WorkItemFocusTransitionCommand {
+        agent_id: "agent-a".into(),
+        work_items: Vec::new(),
+        wait_conditions: Vec::new(),
+        active_continuation_expectations: Some(Vec::new()),
+        continuation_expectations: Vec::new(),
+        continuations: Vec::new(),
+        agent_state: AgentStateMutation {
+            expected: None,
+            record: Box::new(stopped),
+        },
+        brief_evidence: Vec::new(),
+        audit_events: Vec::new(),
+        index_changes: Vec::new(),
+        notify_scheduler: true,
+        fault: None,
+    };
+
+    let commit = db.transitions().commit_agent_deletion_work_item(&command)?;
+    assert!(!commit.applied);
+    assert!(
+        db.agent_states().latest("agent-a")?.is_none(),
+        "deletion scheduler phase must not backfill agent_states on a Deleted tombstone"
+    );
+    Ok(())
+}
+
+#[test]
 fn work_item_focus_transition_faults_roll_back_focus_and_continuation() -> Result<()> {
     for fault in [
         TransitionFaultPoint::AfterValidation,
