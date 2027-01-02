@@ -47,7 +47,13 @@
 - [CLI: connectors and Inbox](https://holon.run/reference/cli-connectors.md): Grant access, call tools, and subscribe to events.
 - [CLI: runtime](https://holon.run/reference/cli-runtime.md): Manage the daemon, serve HTTP, and connect to a remote runtime.
 - [CLI: models and configuration](https://holon.run/reference/cli-models.md): Configure providers and credentials, inspect settings, and search memory.
-- [Configuration Reference](https://holon.run/reference/configuration.md): `config.json` schema, credentials, and environment variables.
+- [Configuration Reference](https://holon.run/reference/configuration.md): Locate configuration files, inspect keys, and diagnose settings.
+- [Model configuration](https://holon.run/reference/configuration-models.md): Providers, model policies, and agent overrides.
+- [Credential configuration](https://holon.run/reference/configuration-credentials.md): Credential sources, import, OAuth, and environment variables.
+- [HTTP and session security](https://holon.run/reference/configuration-security.md): Server addresses, authentication, sessions, and CORS.
+- [Connector configuration](https://holon.run/reference/configuration-connectors.md): Instances, access grants, and legacy bindings.
+- [Runtime configuration](https://holon.run/reference/configuration-runtime.md): Storage, retention, diagnostics, web search, and Inbox limits.
+- [Agent configuration](https://holon.run/reference/configuration-agents.md): Scheduling, advisory decisions, templates, supervised agents, and ACP.
 - [HTTP Control Plane](https://holon.run/reference/http-control-plane.md): REST endpoints, auth tokens, and SSE/payload contracts.
 - [OpenAPI 3.1 Specification](https://holon.run/reference/openapi.json): Machine-readable HTTP control plane OpenAPI schema.
 - [Agent Templates Catalog (JSON)](https://holon.run/assets/agent-templates.json): Official pre-built role templates and skill references.

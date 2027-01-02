@@ -86,6 +86,30 @@ baselines are refreshed from source instead of edited here.
   Holon configuration files, keys, credentials, environment variables, and diagnostics.
   <!-- mdorigin:index kind=article -->
 
+- [Configuration: Models and providers](./configuration-models.md)
+  Model routes, provider setup and OAuth login, catalog overrides, and per-agent model selection.
+  <!-- mdorigin:index kind=article -->
+
+- [Configuration: Credentials](./configuration-credentials.md)
+  Credential profiles, CLI imports, OAuth login profiles, and provider environment variables.
+  <!-- mdorigin:index kind=article -->
+
+- [Configuration: Security and HTTP](./configuration-security.md)
+  Authentication, session lifetimes, CORS and origin protection, and HTTP addressing for the control API.
+  <!-- mdorigin:index kind=article -->
+
+- [Configuration: Connectors](./configuration-connectors.md)
+  Connector instances, agent access grants, and migration from legacy bindings.
+  <!-- mdorigin:index kind=article -->
+
+- [Configuration: Runtime](./configuration-runtime.md)
+  Daemon storage, retention, resource safeguards, observability, TUI, and web tool settings.
+  <!-- mdorigin:index kind=article -->
+
+- [Configuration: Agents](./configuration-agents.md)
+  Agent execution controls, template sources, Decision subsystem, subagent maintenance, and ACP harnesses.
+  <!-- mdorigin:index kind=article -->
+
 - [HTTP control plane](./http-control-plane.md)
   How to think about Holon's headless integration surface.
   <!-- mdorigin:index kind=article -->
