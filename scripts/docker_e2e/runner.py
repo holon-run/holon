@@ -5498,8 +5498,8 @@ def run_memory_case(harness: CaseHarness, case: dict[str, Any]) -> None:
     matched_result = matches[0]
     source_ref = matched_result.get("source_ref")
     require(
-        isinstance(source_ref, str) and source_ref == "agent_memory:self",
-        f"MemorySearch top matching result was not agent_memory:self: {matched_result}",
+        source_ref == "agent_memory:self:body",
+        f"MemorySearch top matching result was not agent_memory:self:body: {matched_result}",
     )
     snippet = matched_result.get("snippet")
     require(
@@ -5527,6 +5527,14 @@ def run_memory_case(harness: CaseHarness, case: dict[str, Any]) -> None:
     require(
         marker in (get_result.get("content") or ""),
         f"MemoryGet omitted marker {marker}: {get_result}",
+    )
+    metadata = get_result.get("metadata") or {}
+    require(
+        metadata.get("topic") == "self"
+        and isinstance(metadata.get("start_line"), int)
+        and isinstance(metadata.get("end_line"), int)
+        and 1 <= metadata["start_line"] <= metadata["end_line"],
+        f"MemoryGet omitted section topic or line range: {get_result}",
     )
 
     harness.restart()

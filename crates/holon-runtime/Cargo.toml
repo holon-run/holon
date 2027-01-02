@@ -70,6 +70,9 @@ uxc-client = { version = "0.27.0", default-features = false, features = ["openap
 uuid = { version = "1.11", features = ["serde", "v4"] }
 fs2 = "0.4"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 

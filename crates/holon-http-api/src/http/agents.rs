@@ -644,7 +644,14 @@ pub async fn memory_get(
         .get_memory_read_only(source_ref, request.max_chars, agent_id.as_deref())
         .await
         .map_err(agent_access_error)?
-        .ok_or_else(|| not_found(format!("memory source {source_ref} not found")))?;
+        .ok_or_else(|| {
+            let hint = if source_ref.starts_with("agent_memory:") {
+                "; re-run MemorySearch for a current, unambiguous reference"
+            } else {
+                ""
+            };
+            not_found(format!("memory source {source_ref} not found{hint}"))
+        })?;
     traced_json("/memory/get", started_at, memory)
 }
 

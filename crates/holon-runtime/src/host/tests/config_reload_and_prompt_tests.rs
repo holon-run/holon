@@ -1,5 +1,35 @@
 #[cfg(holon_lib_test_shard = "d")]
 #[tokio::test]
+async fn daemon_discovers_idle_external_memory_without_pending_work() {
+    let (_home, host) = test_host();
+    let agent = host.config().default_agent_id.clone();
+    let storage = host.agent_storage(&agent).unwrap();
+    crate::memory::rebuild_memory_index(&storage, None).unwrap();
+    assert!(crate::memory::memory_index_agent_ids_with_pending(&storage).unwrap().is_empty());
+    assert!(crate::memory::memory_index_agent_ids_needing_backfill(&storage, &[agent.clone()]).unwrap().is_empty());
+    let dir = storage.data_dir().join("memory");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("external.md"), "externalneedle").unwrap();
+    host.spawn_daemon_memory_indexer();
+    // Observe SQLite directly so the assertion cannot trigger a read-side refresh.
+    let db = rusqlite::Connection::open(crate::memory::index::memory_index_path(&storage)).unwrap();
+    let observed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let found: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_documents WHERE agent_id=?1 AND source_ref='agent_memory:external:body')",
+                [&agent], |row| row.get(0)
+            ).unwrap();
+            if found { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await;
+    host.shutdown_daemon_memory_indexer().await;
+    observed.expect("idle Markdown file was not indexed");
+    assert_eq!(crate::memory::search_memory_query(&storage, "externalneedle", 5, None, false).unwrap().results.len(), 1);
+}
+
+#[cfg(holon_lib_test_shard = "d")]
+#[tokio::test]
 async fn daemon_indexer_work_gap_observes_cancellation() {
     let (_home, host) = test_host();
     host.inner.daemon_indexer_token.cancel();

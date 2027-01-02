@@ -487,6 +487,12 @@ fn workspace_registration_is_visible_without_an_index_consumer_or_delivery() {
 async fn workspace_activation_during_rebuild_does_not_requeue_generation() {
     let fixture = WorkspaceFixture::new().await;
     let storage = fixture.runtime.storage();
+    // Untouched seeds are not indexed. Keep two real rows for a sliced scan.
+    std::fs::write(
+        agent_memory_self_path(storage.data_dir()),
+        "## One\nfirst\n## Two\nsecond\n",
+    )
+    .unwrap();
     rebuild_memory_index(storage, None).unwrap();
     storage.mark_memory_index_dirty().unwrap();
     request_memory_index_rebuild(storage, None, "explicit_fixture").unwrap();
@@ -579,6 +585,6 @@ async fn real_dirty_during_workspace_rebuild_still_requires_self_heal() {
         search_memory(storage, "genuinedirtysentinel", 10, None, false)
             .unwrap()
             .iter()
-            .any(|result| result.source_ref == "agent_memory:self")
+            .any(|result| result.source_ref == "agent_memory:self:body")
     );
 }

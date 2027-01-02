@@ -1,8 +1,7 @@
 use super::*;
 use crate::maintenance::{
     consume_initial_dirty_marker, IndexOutbox, IndexOutboxChange, MaintenanceSources,
-    MemoryMarkdownSource, OutboxConsumption, RebuildPage, RebuildSourceRecord, RebuildSources,
-    RebuildStart,
+    OutboxConsumption, RebuildPage, RebuildSourceRecord, RebuildSources, RebuildStart,
 };
 use chrono::Duration as ChronoDuration;
 use std::sync::mpsc;
@@ -48,6 +47,9 @@ impl RebuildSources for MigrationSources<'_> {
         consume_initial_dirty_marker(self.indexes_dir, job)
     }
 
+    fn markdown_documents(&self) -> Result<crate::maintenance::MarkdownProjection> {
+        Ok(Default::default())
+    }
     fn read_page(&self, page: RebuildPage<'_>) -> Result<Vec<RebuildSourceRecord>> {
         let matching: Vec<_> = self
             .documents
@@ -90,10 +92,6 @@ impl MaintenanceSources for MigrationSources<'_> {
 
     fn prepare_pending_source(&self, _source: &PendingSource) -> Result<PreparedPendingSource> {
         Ok(PreparedPendingSource::Ignore)
-    }
-
-    fn markdown_sources(&self) -> Vec<MemoryMarkdownSource> {
-        Vec::new()
     }
 }
 

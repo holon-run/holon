@@ -3033,7 +3033,12 @@ class DockerE2ERunnerTests(unittest.TestCase):
                             "envelope": {
                                 "result": {
                                     "memory": {
-                                        "source_ref": "agent_memory:self",
+                                        "source_ref": "agent_memory:self:body",
+                                        "metadata": {
+                                            "topic": "self",
+                                            "start_line": 1,
+                                            "end_line": 4,
+                                        },
                                         "content": f"# Self Memory\n\n\n{marker}\n",
                                     }
                                 }
@@ -3061,7 +3066,7 @@ class DockerE2ERunnerTests(unittest.TestCase):
         run_with_search_result(
             lambda marker: [
                 {
-                    "source_ref": "agent_memory:self",
+                    "source_ref": "agent_memory:self:body",
                     "snippet": f"# Self Memory\n\n\n[{marker[:-3]}]-[{marker[-2:]}]",
                 }
             ]
@@ -3072,7 +3077,7 @@ class DockerE2ERunnerTests(unittest.TestCase):
             run_with_search_result(
                 lambda marker: [
                     {
-                        "source_ref": "agent_memory:self",
+                        "source_ref": "agent_memory:self:body",
                         "snippet": f"# Self Memory \ue000sentinel\ue001\n\n[{marker[:-3]}]-[{marker[-2:]}]",
                     }
                 ]
@@ -3083,14 +3088,14 @@ class DockerE2ERunnerTests(unittest.TestCase):
             run_with_search_result(
                 lambda marker: [
                     {
-                        "source_ref": "agent_memory:self",
+                        "source_ref": "agent_memory:self:body",
                         "snippet": f"# Self Memory\n\n\n[{marker[:-3]}]-[{marker[-2:]}]\n记忆",
                     }
                 ]
             )
 
-        # Non-agent_memory:self top hit fails.
-        with self.assertRaisesRegex(AssertionError, "agent_memory:self"):
+        # Non-agent_memory:self:body top hit fails.
+        with self.assertRaisesRegex(AssertionError, "agent_memory:self:body"):
             run_with_search_result(
                 lambda marker: [
                     {

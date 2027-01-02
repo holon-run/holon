@@ -2033,6 +2033,7 @@ dependencies = [
  "proptest",
  "reqwest",
  "rusqlite",
+ "rustix 1.1.4",
  "same-file",
  "schemars",
  "serde",

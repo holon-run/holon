@@ -1,18 +1,13 @@
 //! Bounded refresh and rebuild of the derived memory index.
 
-use std::{
-    collections::BTreeSet,
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeSet, fs, path::Path};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 
 use crate::{
-    all_backfill_source_kinds, projection::agent_memory_markdown_document, projection_hash,
-    IndexStore, MemoryDocument, PendingSource, PreparedPendingSource, RebuildJob,
-    MEMORY_INDEX_OUTBOX_CURSOR, MEMORY_INDEX_REBUILD_PHASE_CLEANUP_PENDING,
+    all_backfill_source_kinds, IndexStore, MemoryDocument, PendingSource, PreparedPendingSource,
+    RebuildJob, MEMORY_INDEX_OUTBOX_CURSOR, MEMORY_INDEX_REBUILD_PHASE_CLEANUP_PENDING,
     MEMORY_INDEX_REBUILD_PHASE_CLEANUP_SEEN, MEMORY_INDEX_REBUILD_PHASE_FINALIZE,
     MEMORY_INDEX_REBUILD_PHASE_FINALIZE_COMMIT, MEMORY_INDEX_REBUILD_PHASE_PRUNE,
     MEMORY_INDEX_REBUILD_PHASE_PRUNE_REPAIR, MEMORY_INDEX_REBUILD_PHASE_PRUNE_REPAIRED,
@@ -46,6 +41,22 @@ pub trait RebuildSources {
     fn start(&self, agent_id: &str) -> Result<RebuildStart>;
     fn consume_initial_dirty_marker(&self, job: &RebuildJob) -> Result<()>;
     fn read_page(&self, page: RebuildPage<'_>) -> Result<Vec<RebuildSourceRecord>>;
+    fn markdown_documents(&self) -> Result<MarkdownProjection>;
+}
+
+#[derive(Default)]
+pub struct MarkdownProjection {
+    pub documents: Vec<MemoryDocument>,
+    pub failed_topics: BTreeSet<String>,
+}
+
+impl MarkdownProjection {
+    pub fn failed(&self, source_ref: &str) -> bool {
+        source_ref
+            .strip_prefix("agent_memory:")
+            .and_then(|suffix| suffix.split(':').next())
+            .is_some_and(|topic| self.failed_topics.contains(topic))
+    }
 }
 
 enum RebuildAdvance {
@@ -76,51 +87,18 @@ pub trait IndexOutbox {
     fn delete_acknowledged_through(&self, agent_id: &str, through_change_seq: i64) -> Result<()>;
 }
 
-/// Runtime supplies canonical reads and the paths of curated Markdown sources.
+/// Runtime supplies canonical reads and the complete bounded curated Markdown projection.
 pub trait MaintenanceSources: RebuildSources {
     fn agent_id(&self) -> &str;
     fn indexes_dir(&self) -> &Path;
     fn open_outbox(&self) -> Result<Option<impl IndexOutbox>>;
     fn prepare_pending_source(&self, source: &PendingSource) -> Result<PreparedPendingSource>;
-    fn markdown_sources(&self) -> Vec<MemoryMarkdownSource>;
 }
 
 #[derive(Default)]
 pub struct OutboxConsumption {
     pub reached_limit: bool,
     pub error_count: usize,
-}
-
-pub struct MemoryMarkdownSource {
-    pub name: &'static str,
-    pub title: &'static str,
-    pub path: PathBuf,
-}
-
-impl MemoryMarkdownSource {
-    pub fn source_ref(&self) -> String {
-        format!("agent_memory:{}", self.name)
-    }
-
-    pub fn read_document(&self, agent_id: &str) -> Result<Option<MemoryDocument>> {
-        if !self.path.exists() {
-            return Ok(None);
-        }
-        let body = fs::read_to_string(&self.path)
-            .with_context(|| format!("failed to read {}", self.path.display()))?;
-        let updated_at = fs::metadata(&self.path)
-            .and_then(|metadata| metadata.modified())
-            .map(DateTime::<Utc>::from)
-            .unwrap_or_else(|_| Utc::now());
-        Ok(Some(agent_memory_markdown_document(
-            agent_id.to_owned(),
-            self.name,
-            self.title,
-            &self.path,
-            body,
-            updated_at,
-        )))
-    }
 }
 
 pub fn dirty_filename_for_agent(agent_id: &str) -> String {
@@ -173,6 +151,7 @@ impl IndexStore {
         for agent_id in candidates {
             if is_dirty(indexes_dir, &agent_id)
                 || !self.has_backfill_checkpoints_for_agent(&agent_id)?
+                || self.has_stale_source_states_for_agent(&agent_id)?
             {
                 needing.push(agent_id);
             }
@@ -223,7 +202,7 @@ impl IndexStore {
         self.finish_write("memory_index.refresh_pending_sources", result)?;
         let result = self.consume_stale_sources(agent_id, batch_limit, &prepare);
         self.finish_write("memory_index.refresh_stale_sources", result)?;
-        let result = self.repair_markdown_sources(agent_id, &sources.markdown_sources());
+        let result = self.repair_markdown_sources(agent_id, &sources.markdown_documents()?);
         self.finish_write("memory_index.repair_markdown_sources", result)?;
         if is_dirty(sources.indexes_dir(), agent_id) {
             tracing::debug!(
@@ -231,28 +210,6 @@ impl IndexStore {
                 active_workspace_id,
                 "memory index remains dirty; search returns bounded stale projection"
             );
-        }
-        Ok(())
-    }
-
-    pub fn repair_markdown_sources(
-        &self,
-        agent_id: &str,
-        sources: &[MemoryMarkdownSource],
-    ) -> Result<()> {
-        for source in sources {
-            if source.path.exists() {
-                let Some(document) = source.read_document(agent_id)? else {
-                    continue;
-                };
-                if self.document_hash(agent_id, &document.source_ref)?
-                    != Some(projection_hash(&document)?)
-                {
-                    self.upsert_document(&document)?;
-                }
-            } else {
-                self.delete_document(agent_id, &source.source_ref())?;
-            }
         }
         Ok(())
     }
@@ -397,12 +354,38 @@ impl IndexStore {
             return Ok(0);
         }
         let source_kind = source_kinds[job.source_kind_index];
-        let records = sources.read_page(RebuildPage {
+        let page = RebuildPage {
             source_kind,
             cursor: &job.source_cursor,
             document_offset: job.source_offset,
             limit: slice_limit,
-        })?;
+        };
+        let records = if source_kind == "agent_memory_markdown" {
+            let mut snapshot = sources.markdown_documents()?;
+            if !snapshot.failed_topics.is_empty() {
+                self.protect_failed_markdown_topics(&job.agent_id, &snapshot)?;
+            }
+            snapshot
+                .documents
+                .sort_by(|left, right| left.source_ref.cmp(&right.source_ref));
+            snapshot
+                .documents
+                .into_iter()
+                .filter(|doc| {
+                    doc.source_ref.as_str() > page.cursor
+                        || (page.document_offset > 0 && doc.source_ref == page.cursor)
+                })
+                .take(page.limit)
+                .map(|document| RebuildSourceRecord {
+                    cursor: document.source_ref.clone(),
+                    documents: vec![document],
+                    document_offset: 0,
+                    total_documents: 1,
+                })
+                .collect()
+        } else {
+            sources.read_page(page)?
+        };
         if records.is_empty() {
             let next_index = job.source_kind_index + 1;
             let phase = if next_index >= source_kinds.len() {
@@ -504,6 +487,10 @@ impl IndexStore {
     ) -> Result<()> {
         let stale_sources = self.stale_source_states_for_agent_with_limit(agent_id, limit)?;
         for source in stale_sources {
+            // Markdown layout changes must replace the entire agent set atomically.
+            if source.source_kind == "agent_memory_markdown" {
+                continue;
+            }
             let prepared = match prepare(&source) {
                 Ok(prepared) => prepared,
                 Err(error) => {

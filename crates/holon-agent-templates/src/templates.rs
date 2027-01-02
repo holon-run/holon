@@ -58,8 +58,8 @@ pub const OFFICIAL_AGENT_TEMPLATE_REMOTE_SOURCE_URL: &str = "https://github.com/
 const GITHUB_TEMPLATE_API_BASE_ENV: &str = "HOLON_TEMPLATE_GITHUB_API_BASE";
 const GITHUB_TEMPLATE_TOKEN_ENV_VARS: &[&str] = &["HOLON_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"];
 const GITHUB_TEMPLATE_USER_AGENT: &str = "holon-template-resolver";
-const MEMORY_SELF_INITIAL: &str = "# Self Memory\n\n";
-const MEMORY_OPERATOR_INITIAL: &str = r#"# Operator Memory
+pub const MEMORY_SELF_INITIAL: &str = "# Self Memory\n\n";
+pub const MEMORY_OPERATOR_INITIAL: &str = r#"# Operator Memory
 
 Use this file for stable operator preferences that should influence future turns, such as preferred reply language, communication style, naming conventions, tool defaults, and recurring collaboration expectations.
 

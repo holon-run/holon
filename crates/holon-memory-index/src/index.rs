@@ -57,7 +57,7 @@ const SECONDS_PER_DAY: f64 = 86_400.0;
 
 const MEMORY_INDEX_DOCUMENT_SCHEMA_VERSION: i64 = 3;
 
-const MEMORY_INDEX_DOCUMENT_PROJECTION_VERSION: i64 = 1;
+const MEMORY_INDEX_DOCUMENT_PROJECTION_VERSION: i64 = 2;
 
 pub const MEMORY_INDEX_BACKFILL_CURSOR: &str = "full";
 
@@ -506,7 +506,6 @@ fn upsert_document_if_needed_for_rebuild_scan_tx(
     }
 }
 
-#[cfg(test)]
 fn upsert_document_if_needed_tx(connection: &Connection, document: &MemoryDocument) -> Result<()> {
     let hash = projection_hash(document)?;
     let document_key = document_key(document);
@@ -536,6 +535,13 @@ fn upsert_document_if_needed_tx(connection: &Connection, document: &MemoryDocume
         !state_matches || !document_projection_is_complete_tx(connection, &document_key, &hash)?;
     if needs_projection_refresh {
         upsert_document_tx(connection, document)?;
+        upsert_source_state_tx(
+            connection,
+            document,
+            source_id_from_ref(&document.source_ref),
+        )?;
+    } else {
+        mark_document_seen_in_active_rebuild_tx(connection, &document.agent_id, &document_key)?;
     }
     Ok(())
 }
@@ -2320,6 +2326,72 @@ impl IndexStore {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// Keep unreadable topics out of the active rebuild's prune set.
+    pub(crate) fn protect_failed_markdown_topics(
+        &self,
+        agent_id: &str,
+        snapshot: &crate::maintenance::MarkdownProjection,
+    ) -> Result<()> {
+        self.run_write_transaction("memory_index.protect_failed_markdown_topics", |tx| {
+            for topic in &snapshot.failed_topics {
+                let prefix = document_key_for(agent_id, &format!("agent_memory:{topic}"));
+                tx.execute(
+                    "INSERT OR IGNORE INTO memory_index_rebuild_seen (agent_id, generation, document_key)
+                     SELECT j.agent_id, j.generation, d.document_key
+                     FROM memory_index_rebuild_jobs j JOIN memory_documents d ON j.agent_id=d.agent_id
+                     WHERE j.agent_id=?1 AND d.source_kind='agent_memory_markdown'
+                       AND (d.document_key=?2 OR instr(d.document_key, ?2 || ':')=1)",
+                    params![agent_id, prefix],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Reconcile only after directory enumeration succeeds, including an empty directory.
+    pub fn repair_markdown_sources(
+        &self,
+        agent_id: &str,
+        snapshot: &crate::maintenance::MarkdownProjection,
+    ) -> Result<()> {
+        let documents = &snapshot.documents;
+        let mut current = HashSet::new();
+        for document in documents {
+            anyhow::ensure!(
+                document.agent_id == agent_id
+                    && document.source_kind == "agent_memory_markdown"
+                    && current.insert(document_key(document)),
+                "invalid Markdown source set"
+            );
+        }
+        self.run_write_transaction("memory_index.repair_markdown_sources", |tx| {
+            let mut query = tx.prepare(
+                "SELECT document_key FROM memory_documents
+                 WHERE agent_id = ?1 AND source_kind = 'agent_memory_markdown'
+                 UNION SELECT document_key FROM memory_index_source_state
+                 WHERE agent_id = ?1 AND source_kind = 'agent_memory_markdown'",
+            )?;
+            let existing = query
+                .query_map([agent_id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for key in existing {
+                if key
+                    .strip_prefix(agent_id)
+                    .and_then(|s| s.strip_prefix(':'))
+                    .is_some_and(|source_ref| snapshot.failed(source_ref))
+                {
+                    mark_document_seen_in_active_rebuild_tx(tx, agent_id, &key)?;
+                } else if !current.contains(&key) {
+                    delete_document_tx(tx, &key)?;
+                }
+            }
+            for document in documents {
+                upsert_document_if_needed_tx(tx, document)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn upsert_document(&self, document: &MemoryDocument) -> Result<()> {
