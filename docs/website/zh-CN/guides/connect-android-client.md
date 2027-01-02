@@ -43,6 +43,39 @@ adb install /path/to/downloaded-holon.apk
 
 > **安全提示：** 生产环境建议使用 HTTPS。Tailscale Serve 可以为你的 tailnet 自动配置有效证书。跨网络使用未加密的 HTTP 连接会弹出显式确认提示。
 
+## Tailscale Serve HTTPS 连接路径
+
+当手机与 daemon 不在同一局域网，或希望在不运行 Holon 自有证书的情况下使用 HTTPS 时，使用此路径：
+
+```text
+手机（已加入 tailnet）
+  -> https://<device>.<tailnet>.ts.net
+  -> Tailscale Serve
+  -> http://127.0.0.1:<holon-port>
+  -> Holon daemon
+```
+
+前置条件：
+
+- 主机与手机均已安装并登录 Tailscale，且手机在同一 tailnet 中。
+- tailnet ACL 允许手机访问主机。
+- 已为 tailnet 启用 MagicDNS 与 HTTPS 证书。
+- 已在主机启用 Tailscale Serve（Web GUI **Settings** -> **Access & Pairing**，或 macOS 菜单）。Serve 会为 loopback daemon 提供自动 HTTPS 证书。Holon 不需要自有证书、LAN 绑定或 Funnel。
+
+Holon 配置：
+
+- 保持 daemon 使用本地监听（`--access local`，默认值）。不要仅为了手机访问而把 daemon 绑定到公网接口。
+- Android **Holon 地址**使用 `https://<device>.<tailnet>.ts.net/api`（应用也接受裸主机名并自动规范化为 HTTPS）。
+- 认证仍由 Holon 负责：二维码配对、OIDC 或 token。Tailscale 成员资格与 Holon 认证是两层独立边界。
+
+验证：
+
+1. 关闭 Wi-Fi，使用蜂窝数据；确认配置文件指向 Serve HTTPS URL。
+2. 发送一条无害提示，并等待新的完成简报。
+3. 打开生成的文件或产物，确认可通过代理访问产物。
+
+如果 Tailscale 或 Serve 不可用，可改用 LAN HTTP（需显式确认）或 Cloudflare Named Tunnel。Tailscale 证书仅对 tailnet MagicDNS 名称有效；不要将其用于任意局域网地址。
+
 ## 连接到守护进程
 
 ### 方案 A：二维码扫码配对（推荐）

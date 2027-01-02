@@ -66,6 +66,39 @@ Xcode 本地构建与运行步骤已归档至[构建移动端客户端](../maint
 - **本地网络权限：** 在家庭或办公 Wi-Fi 局域网中直连时，必须在系统弹出请求时授予 iOS “本地网络”权限。
 - **回环地址限制：** 在实体 iPhone 上，`127.0.0.1` 和 `localhost` 指向手机自身。请使用电脑主机的局域网 IP 或 Tailscale MagicDNS 域名。
 
+## Tailscale Serve HTTPS 连接路径
+
+当手机与 daemon 不在同一局域网，或希望在不运行 Holon 自有证书的情况下使用 HTTPS 时，使用此路径：
+
+```text
+iPhone/iPad（已加入 tailnet）
+  -> https://<device>.<tailnet>.ts.net
+  -> Tailscale Serve
+  -> http://127.0.0.1:<holon-port>
+  -> Holon daemon
+```
+
+前置条件：
+
+- 主机与设备均已安装并登录 Tailscale，且设备在同一 tailnet 中。
+- tailnet ACL 允许设备访问主机。
+- 已为 tailnet 启用 MagicDNS 与 HTTPS 证书。
+- 已在主机启用 Tailscale Serve（Web GUI **Settings** -> **Access & Pairing**，或 macOS 菜单）。Serve 会为 loopback daemon 提供自动 HTTPS 证书。Holon 不需要自有证书、LAN 绑定或 Funnel。
+
+Holon 配置：
+
+- 保持 daemon 使用本地监听（`--access local`，默认值）。不要仅为了手机访问而把 daemon 绑定到公网接口。
+- iOS **API 基础 URL** 使用 `https://<device>.<tailnet>.ts.net/api`（无协议的裸主机名会自动规范化为 HTTPS）。
+- 认证仍由 Holon 负责：二维码配对、OIDC 或 token。Tailscale 成员资格与 Holon 认证是两层独立边界。
+
+验证：
+
+1. 关闭 Wi-Fi，使用蜂窝数据；确认连接指向 Serve HTTPS URL。
+2. 发送一条无害提示，并等待新的完成简报。
+3. 打开生成的文件或产物，确认可通过代理访问产物。
+
+如果 Tailscale 或 Serve 不可用，可改用 LAN HTTP（需显式确认）或 Cloudflare Named Tunnel。Tailscale 证书仅对 tailnet MagicDNS 名称有效；不要将其用于任意局域网地址。
+
 ## 日常导航与移动体验
 
 成功连接后，选择一个 Agent 并发送一条安全的测试消息：

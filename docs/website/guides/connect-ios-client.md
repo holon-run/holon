@@ -75,6 +75,52 @@ When your daemon connects to an OpenID Connect provider:
 - **Local Network Permissions:** Connecting across a home or office Wi-Fi network requires granting the iOS Local Network permission when prompted.
 - **Loopback Addresses:** On a physical phone, `127.0.0.1` and `localhost` refer to the phone itself. Use your computer's LAN IP or a Tailscale MagicDNS address to reach the daemon.
 
+## Tailscale Serve HTTPS Connection Path
+
+Use this path when the phone is not on the same LAN as the daemon, or when you
+want HTTPS without running Holon's own certificate:
+
+```text
+iPhone/iPad (joined to the tailnet)
+  -> https://<device>.<tailnet>.ts.net
+  -> Tailscale Serve
+  -> http://127.0.0.1:<holon-port>
+  -> Holon daemon
+```
+
+Prerequisites:
+
+- Tailscale installed and signed in on both the host and the device, with the
+  device on the same tailnet.
+- Tailnet ACLs that allow the device to reach the host.
+- MagicDNS and HTTPS certificates enabled for the tailnet.
+- Tailscale Serve enabled on the host (Web GUI **Settings** -> **Access &
+  Pairing**, or the macOS menu). Serve publishes the loopback daemon with an
+  automatic HTTPS certificate. Holon does not need its own certificate, LAN
+  binding, or Funnel.
+
+Holon setup:
+
+- Keep the daemon on its local listener (`--access local`, the default). Do
+  not bind it to a public interface just to reach the phone.
+- Use `https://<device>.<tailnet>.ts.net/api` as the iOS **API base URL** (a
+  bare hostname without a scheme normalizes to HTTPS).
+- Authentication stays Holon's: QR pairing, OIDC, or a token. Tailscale
+  membership and Holon authentication are independent boundaries.
+
+Verify:
+
+1. Disable Wi-Fi and use cellular data; confirm the connection points at the
+   Serve HTTPS URL.
+2. Send a harmless prompt and wait for a new completion brief.
+3. Open a generated file or artifact to confirm artifact access through the
+   proxy.
+
+If Tailscale or Serve is unavailable, use LAN HTTP (with explicit
+confirmation) or a Cloudflare Named Tunnel instead. Tailscale certificates are
+valid only for the tailnet MagicDNS name; do not reuse them for arbitrary LAN
+addresses.
+
 ## Daily Navigation and Mobile Experience
 
 After connecting, select an agent and send a harmless request:
