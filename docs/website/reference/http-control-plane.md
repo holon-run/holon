@@ -1746,7 +1746,7 @@ profiles.
 
 **`GET /api/control/connector-packages/:source/:id/:version/oauth/authorization-code`** — Check OAuth Authorization Code + PKCE support
 
-Read-only capability check for installed `auth: oauth` packages (MCP stdio
+**Beta** (since `v0.66.0-beta.20270101`): Read-only capability check for installed `auth: oauth` packages (MCP stdio
 excluded). Reports `{ supported, provider_supported, callback_configured,
 callback_base_url_is_loopback, redirect_uri?, unavailable_code?,
 unavailable_reason?, issuer?, scopes_supported? }`. `supported` is `true`
@@ -1758,7 +1758,7 @@ clients, writes sessions, creates credentials, or trusts browser
 
 **`POST /api/control/connector-packages/:source/:id/:version/oauth/authorization-code/start`** — Start OAuth Authorization Code + PKCE login
 
-Starts a single-use 15-minute headless PKCE (`S256`) session in the shared
+**Beta** (since `v0.66.0-beta.20270101`): Starts a single-use 15-minute headless PKCE (`S256`) session in the shared
 `$HOLON_HOME/oauth_sessions` directory using the host's fixed redirect URI
 `<callback_base_url>/oauth/callback` derived exclusively from configured
 non-loopback HTTPS `callback_base_url`. Request body:
@@ -1780,7 +1780,7 @@ expires_at }`.
 
 **`POST /api/control/connector-packages/:source/:id/:version/oauth/authorization-code/complete`** — Complete OAuth Authorization Code + PKCE login
 
-Completes a pending headless PKCE session with a pasted full callback URL (or
+**Beta** (since `v0.66.0-beta.20270101`): Completes a pending headless PKCE session with a pasted full callback URL (or
 raw authorization code). Request body:
 
 ```json

@@ -49,7 +49,8 @@ JSON-RPC connectors provide tools only—see
 The official catalog at `https://holon.run/connectors/` publishes six MCP
 stdio packages (GitHub, Telegram, and Feishu at version `0.3.0`, Email at
 `0.2.0`, and WeCom and Gitea at `0.1.0`), the hosted Remote MCP package
-`membase-mcp` at version `0.1.1`, and OpenAPI packages (such as `billing`):
+`membase-mcp` at version `0.1.1`,
+and OpenAPI packages (such as `billing`):
 
 - `agentinbox-github-mcp` (GitHub MCP)
 - `agentinbox-email-mcp` (Email MCP)
@@ -57,7 +58,7 @@ stdio packages (GitHub, Telegram, and Feishu at version `0.3.0`, Email at
 - `agentinbox-feishu-mcp` (Feishu / Lark MCP)
 - `agentinbox-wecom-mcp` (WeCom AI Bot MCP)
 - `agentinbox-gitea-mcp` (Gitea MCP)
-- `membase-mcp` (Membase hosted MCP, streamable HTTP with OAuth)
+- `membase-mcp` (**Beta**, since `v0.66.0-beta.20270101`; Membase hosted MCP, streamable HTTP with OAuth)
 
 The same catalog powers the CLI (`holon config connector catalog`), Web GUI
 (**Official catalog**), and HTTP API (`GET /api/control/connector-packages/catalog`).
@@ -153,7 +154,7 @@ For all package commands and confirmation flags, see
 - If the server requires authentication, configure a credential profile in
   `$HOLON_HOME/credentials.json` before registering the instance. The Web GUI
   can also create an OAuth profile during `oauth` package configuration with
-  Device Code or Authorization Code + PKCE; see Remote MCP OAuth in the Web
+  Device Code or Authorization Code + PKCE (**Beta**, since `v0.66.0-beta.20270101`); see Remote MCP OAuth in the Web
   GUI below:
   - **Bearer token (simplest path):** read the token from stdin and press
     `Ctrl+D`:
@@ -208,10 +209,11 @@ For all package commands and confirmation flags, see
     - **Device Code:** used automatically when the server advertises
       `device_authorization_endpoint` (or a verified official package declares
       a matching `auth.deviceCode` fallback).
-    - **Authorization Code + PKCE (headless paste-callback flow):** used when
-      Device Code is unavailable and the authorization server supports
-      Authorization Code + PKCE (`S256`) with public dynamic client
-      registration (such as `membase-mcp`). For remote Web GUI sessions, the
+    - **Authorization Code + PKCE (headless paste-callback flow)**
+      (**Beta**, since `v0.66.0-beta.20270101`): used when Device Code is
+      unavailable and the authorization server supports Authorization Code +
+      PKCE (`S256`) with public dynamic client registration (such as
+      `membase-mcp`). For remote Web GUI sessions, the
       Holon host derives a fixed redirect URI exclusively from its
       deployer-configured non-loopback HTTPS `HOLON_CALLBACK_BASE_URL` plus
       `/oauth/callback` (browser `Host`/`Origin`, GUI requests, and package
@@ -651,13 +653,15 @@ printf '{"repo":"example/project","include_history":true}\n' | \
   holon connector call team-events lookup_item --agent main --args-stdin
 ```
 
-By default `holon connector call` waits for the connector's
-`request_timeout_ms`; pass `--timeout <DURATION>` (for example `500ms`, `30s`,
-or `2m`) to cap the client wait for one call. Failures before the request is
-sent report `control_request_not_sent`. If a client timeout, EOF, or
-connection error occurs after the request is sent, the in-flight request is
-cancelled on disconnect and the command reports
-`connector_call_result_unknown`; check upstream state before retrying.
+**Beta** (since `v0.66.0-beta.20270101`): `holon connector call` now waits for the
+connector’s `request_timeout_ms` instead of timing out after 10 seconds
+without a response. Pass
+`--timeout <DURATION>` (for example `500ms`, `30s`, or `2m`) to cap the client
+wait for one call. Failures before the request is sent report
+`control_request_not_sent`. If a client timeout, EOF, or connection error
+occurs after the request is sent, the in-flight request is cancelled on
+disconnect and the command reports `connector_call_result_unknown`; check
+upstream state before retrying.
 
 When a tool returns MCP `image` content blocks, Holon decodes each image to
 `$AGENT_HOME/tmp/mcp-<uuid>.<ext>` (`png`, `jpg`, `webp`, or `gif`, falling
