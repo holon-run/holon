@@ -312,6 +312,8 @@ If several people need to work with the same agent, [set up a shared server and 
   per-agent model choices, fallback, and configuration inspection.
 
 <a id="remote-tui-optional"></a>
+- [Use the CLI from another computer](../guides/use-remote-cli.md) or
+  [call Holon from another agent](../guides/call-holon-from-agents.md).
 - [Connect to a remote runtime](../guides/connect-remote-runtime.md) covers
   access modes, authentication, and remote clients.
 

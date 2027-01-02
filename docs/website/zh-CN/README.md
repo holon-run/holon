@@ -119,7 +119,7 @@ order: 1
 <a class="home-pill" href="https://github.com/holon-run/holon/releases/download/v0.65.0/holon-android-v0.65.0.apk">下载 Android APK ↗</a>
 <a class="home-pill" href="https://github.com/holon-run/holon/releases/latest">macOS 菜单栏应用 (.dmg) ↗</a>
 </div>
-<p class="home-mobile__links"><a href="https://getholon.cn/">中国大陆下载镜像 ↗</a> · <a href="https://testflight.apple.com/join/XkTfN12S">iOS · TestFlight 测试版 ↗</a></p>
+<p class="home-mobile__links"><a href="/zh-CN/guides/use-remote-cli">远程 CLI</a> · <a href="/zh-CN/guides/call-holon-from-agents">给其他 Agent 用的 Holon 技能</a> · <a href="https://getholon.cn/">中国大陆下载镜像 ↗</a> · <a href="https://testflight.apple.com/join/XkTfN12S">iOS · TestFlight 测试版 ↗</a></p>
 </div>
 </section>
 

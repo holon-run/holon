@@ -53,6 +53,8 @@ Holon 提供三种与运行时交互的方式：
 
 - **[运行长生命周期任务](../guides/run-long-lived-task.md)** — 跟踪进度、等待外部事件并验证完成状态
 - **[委派工作给另一个 Agent](../guides/delegate-work.md)** — 把有界任务交给子 Agent
+- **[通过 CLI 连接远程 Holon](../guides/use-remote-cli.md)** — 从终端连接已运行的服务器
+- **[从其他 Agent 调用 Holon](../guides/call-holon-from-agents.md)** — 安装 `holon` 技能并验证一次委派
 - **[通过 HTTP 自动化 Holon](../guides/automate-over-http.md)** — 用代码驱动 Holon
 - **[概念](../concepts/)** — Agent、复用角色、工作区与持续工作的心智模型
 - **[CLI 参考](../reference/cli.md)** — 完整命令行接口

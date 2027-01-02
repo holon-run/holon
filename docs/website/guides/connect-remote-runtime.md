@@ -8,6 +8,8 @@ order: 160
 
 Connect a laptop or phone to a running Holon server. Choose how to reach the host, then verify access with a CLI profile or pair your phone.
 
+Already have a server address or profile? [Connect from the CLI](./use-remote-cli.md) or [call Holon from another agent](./call-holon-from-agents.md).
+
 If you still need to [keep tasks running after you close the client](./run-always-on-local-assistant.md) or [start Holon after a reboot or login](./run-at-boot-systemd-launchd.md), configure the host first. For a shared server, [give coworkers individual logins](./share-with-your-team.md) instead of sharing a control token.
 
 ## Reach your agent from your phone without opening router ports

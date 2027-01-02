@@ -8,6 +8,8 @@ order: 160
 
 用笔记本电脑或手机连接正在运行的 Holon 服务器。先选择访问主机的网络方式，再用 CLI 连接配置验证访问，或用手机扫码配对。
 
+已有服务器地址或连接配置？直接[用 CLI 连接](./use-remote-cli.md)，或[从其他 Agent 调用 Holon](./call-holon-from-agents.md)。
+
 如果希望[关闭客户端后任务继续运行](./run-always-on-local-assistant.md)，或[在开机或登录后自动启动 Holon](./run-at-boot-systemd-launchd.md)，请先配置主机。多人共用服务器时，请[让同事用各自的账号登录](./share-with-your-team.md)，不要共用控制令牌。
 
 ## 不开路由器端口，用手机连回家里的 Agent

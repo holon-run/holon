@@ -27,6 +27,8 @@
 - [Run a Long-Lived Task](https://holon.run/guides/run-long-lived-task.md): Track progress across sessions and survive daemon restarts.
 - [Always-On Local Assistant](https://holon.run/guides/run-always-on-local-assistant.md): Schedule a wake and check the result after closing the client.
 - [Start Holon Automatically](https://holon.run/guides/run-at-boot-systemd-launchd.md): Supervise `holon serve` with systemd or launchd and verify it after a reboot.
+- [Use the remote CLI](https://holon.run/guides/use-remote-cli.md): Verify a profile, invoke an agent, and retrieve its reply.
+- [Call Holon from another agent](https://holon.run/guides/call-holon-from-agents.md): Install the holon skill and delegate work locally or remotely.
 - [Connect to a Remote Runtime](https://holon.run/guides/connect-remote-runtime.md): Choose a network path and verify access from another device.
 - [Use the Web GUI](https://holon.run/guides/use-web-gui.md): Sign in, send a request, and verify the result.
 - [Web GUI conversations](https://holon.run/guides/use-web-gui-conversation.md): Search memory, inspect a turn, and check agent activity.
