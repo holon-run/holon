@@ -59,6 +59,9 @@ fn test_agent_invocation_section_gating_and_core_routing_invariants() {
     assert!(invoke_content.contains("existing_agent"));
     assert!(invoke_content.contains("new_subagent"));
     assert!(invoke_content.contains("SendAgentMessage"));
+    assert!(invoke_content.contains("`TaskStatus`"));
+    assert!(invoke_content.contains("`TaskInput`"));
+    assert!(invoke_content.contains("`TaskStop`"));
     assert!(!invoke_content.contains("reply_context_id"));
 
     let invoke_with_cli = &tool_sections(&[spec("InvokeAgent"), spec("ExecCommand")])
@@ -67,6 +70,22 @@ fn test_agent_invocation_section_gating_and_core_routing_invariants() {
         .expect("agent invocation with cli")
         .content;
     assert!(invoke_with_cli.contains("holon docs agents"));
+    assert!(invoke_with_cli.contains("`holon task status`"));
+    assert!(invoke_with_cli.contains("`holon task input`"));
+    assert!(invoke_with_cli.contains("`holon task stop`"));
+    for hidden in [
+        "TaskStatus",
+        "TaskInput",
+        "TaskStop",
+        "ListTasks",
+        "GetAgent",
+        "ListSubagents",
+    ] {
+        assert!(
+            !invoke_with_cli.contains(hidden),
+            "CLI agent invocation guidance must not mention hidden tool {hidden}"
+        );
+    }
 
     assert!(!tool_sections(&[])
         .iter()
@@ -310,6 +329,8 @@ fn test_wait_for_and_timer_sections_preserve_ownership_and_wake_invariants() {
         "wake=operator_input",
         "delivery=final",
         "delivery=silent",
+        "intermediate background task or internal wake",
+        "operator-facing handoff or checkpoint",
         "execution-bound WorkItem first",
         "any WorkItem of that agent may hold the wait",
         "continue_turn",
@@ -434,6 +455,20 @@ fn test_shell_surface_hides_cli_replaced_sections_and_trims_create_agent_guidanc
     assert!(agent_invocation.content.contains("InvokeAgent"));
     assert!(agent_invocation.content.contains("SendAgentMessage"));
     assert!(agent_invocation.content.contains("holon docs agents"));
+    assert!(agent_invocation.content.contains("`holon task status`"));
+    for hidden in [
+        "TaskStatus",
+        "TaskInput",
+        "TaskStop",
+        "ListTasks",
+        "GetAgent",
+        "ListSubagents",
+    ] {
+        assert!(
+            !agent_invocation.content.contains(hidden),
+            "shell tool_agent_invocation must not mention hidden tool {hidden}"
+        );
+    }
 }
 
 #[test]

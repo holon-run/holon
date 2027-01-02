@@ -17,7 +17,7 @@ pub(crate) use planner::ContextPlanningError;
 pub(crate) use planner::{ContextPlanDecision, ContextPlanOutcome, ContextPlanReason};
 pub(crate) use render::message_reply_expectation_context as render_message_reply_expectation_context;
 use render::sanitize_inline;
-use render::tasks::ACTIVE_TASKS_CONTEXT_LIMIT;
+use render::tasks::{TaskInspectionSurface, ACTIVE_TASKS_CONTEXT_LIMIT};
 use render::work_items::CompletionReport;
 pub(crate) use render::work_items::COMPLETION_SUMMARY_CHAR_LIMIT;
 use replay_reference::{classify_message_reference, MessageReferenceClass};
@@ -144,6 +144,31 @@ pub fn build_context(
     config: &ContextConfig,
     agent_home: &Path,
 ) -> Result<BuiltContext> {
+    build_context_with_task_surface(
+        storage,
+        agent,
+        execution,
+        skills,
+        current_message,
+        continuation,
+        config,
+        agent_home,
+        TaskInspectionSurface::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_context_with_task_surface(
+    storage: &AppStorage,
+    agent: &AgentState,
+    execution: &ExecutionSnapshot,
+    skills: &SkillsRuntimeView,
+    current_message: &MessageEnvelope,
+    continuation: Option<&ContinuationResolution>,
+    config: &ContextConfig,
+    agent_home: &Path,
+    task_inspection_surface: TaskInspectionSurface,
+) -> Result<BuiltContext> {
     let snapshot = capture_context_from_storage(
         storage,
         agent,
@@ -154,14 +179,30 @@ pub fn build_context(
         config,
         agent_home,
     )?;
-    build_context_from_snapshot(&snapshot, config.prompt_budget_estimated_tokens)
+    build_context_from_snapshot_with_task_surface(
+        &snapshot,
+        config.prompt_budget_estimated_tokens,
+        task_inspection_surface,
+    )
 }
 
 pub fn build_context_from_snapshot(
     snapshot: &ContextSnapshot,
     budget: usize,
 ) -> Result<BuiltContext> {
-    Ok(build_context_inner(snapshot, budget, false)?.0)
+    build_context_from_snapshot_with_task_surface(
+        snapshot,
+        budget,
+        TaskInspectionSurface::default(),
+    )
+}
+
+pub(crate) fn build_context_from_snapshot_with_task_surface(
+    snapshot: &ContextSnapshot,
+    budget: usize,
+    task_inspection_surface: TaskInspectionSurface,
+) -> Result<BuiltContext> {
+    Ok(build_context_inner(snapshot, budget, false, task_inspection_surface)?.0)
 }
 
 /// Compatibility acquisition for callers without an already prepared snapshot.
@@ -194,13 +235,14 @@ pub(crate) fn input_admission_tokens_from_snapshot(
     snapshot: &ContextSnapshot,
     budget: usize,
 ) -> Result<usize> {
-    Ok(build_context_inner(snapshot, budget, true)?.1)
+    Ok(build_context_inner(snapshot, budget, true, TaskInspectionSurface::default())?.1)
 }
 
 fn build_context_inner(
     snapshot: &ContextSnapshot,
     budget: usize,
     input_admission: bool,
+    task_inspection_surface: TaskInspectionSurface,
 ) -> Result<(BuiltContext, usize)> {
     use holon_context::assembly::{assemble_context, ContextAssemblyInput, RecoveryContext};
     use holon_context::records::CapturedRecords;
@@ -244,6 +286,7 @@ fn build_context_inner(
         current_work_item: data.current_work_item.as_ref(),
         active_task_count: data.active_task_count,
         active_tasks: &data.active_tasks,
+        task_inspection_surface,
         plan_observations: &data.resource_views,
         notes: data.resource_views.notes().map(String::as_str),
         current_turn: data.current_turn.as_deref(),
