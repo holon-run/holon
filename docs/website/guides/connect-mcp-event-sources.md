@@ -10,6 +10,8 @@ This guide shows how an operator registers an MCP server as a connector
 instance in Holon, binds an agent with scoped access, subscribes to inbound
 events into the agent's inbox, and calls bound tools through the runtime host.
 
+If your service doesn't have an MCP server yet, [build an AgentInbox plugin](develop-agentinbox-plugin.md).
+
 You can also install official MCP packages from the **Official catalog**,
 create manual connectors, approve launch, sync catalogs, and manage bindings in
 the Web GUI under **Settings → Models & Capabilities → Connectors** (see

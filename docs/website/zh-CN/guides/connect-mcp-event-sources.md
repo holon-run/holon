@@ -8,6 +8,8 @@ order: 108
 
 本指南说明操作者如何将 MCP 服务器注册为 Holon 中的连接器实例，为指定 Agent 绑定受限访问权限，将入站事件订阅到该 Agent 的 inbox，并通过 runtime 宿主调用已绑定的工具。
 
+如果你的服务还没有 MCP 服务器，可以先[开发 AgentInbox 插件](develop-agentinbox-plugin.md)。
+
 也可在 Web GUI 的**设置 → 模型与能力 → 连接器**中从**官方目录**安装官方 MCP 包、创建手动连接器、审批启动、同步目录并管理绑定（见 [Web GUI 设置](use-web-gui.md#设置)）。下文的 CLI 步骤仍适用于无头或脚本化环境，以及 OAuth 凭证配置。
 
 ## 适用场景

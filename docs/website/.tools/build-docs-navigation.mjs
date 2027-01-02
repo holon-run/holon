@@ -31,6 +31,7 @@ const SHORT_TITLES = {
     "/guides/organize-agent-skills-and-roles": "Isolate skills across roles",
     "/guides/run-github-task": "Solve GitHub issues & PRs",
     "/guides/connect-mcp-event-sources": "Connect MCP event sources & tools",
+    "/guides/develop-agentinbox-plugin": "Build an AgentInbox plugin",
     "/guides/connect-http-connectors": "Connect HTTP API connectors",
     "/guides/connect-external-events": "Connect external webhooks",
     "/guides/connect-event-inbox": "External AgentInbox (legacy)",
@@ -69,6 +70,7 @@ const SHORT_TITLES = {
     "/zh-CN/guides/organize-agent-skills-and-roles": "按角色隔离 Agent 技能",
     "/zh-CN/guides/run-github-task": "处理 GitHub Issue 与 PR",
     "/zh-CN/guides/connect-mcp-event-sources": "接入 MCP 事件源与工具",
+    "/zh-CN/guides/develop-agentinbox-plugin": "开发 AgentInbox 插件",
     "/zh-CN/guides/connect-http-connectors": "接入 HTTP API 连接器",
     "/zh-CN/guides/connect-external-events": "配置外部 Webhook 事件",
     "/zh-CN/guides/connect-event-inbox": "外部 AgentInbox 服务（旧版）",
@@ -123,6 +125,7 @@ const GUIDE_SUBGROUPS = [
     zh: "事件、定时与自动化",
     slugs: new Set([
       "connect-mcp-event-sources",
+      "develop-agentinbox-plugin",
       "connect-external-events",
       "schedule-agent-work",
       "automate-over-http",
