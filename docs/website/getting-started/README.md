@@ -61,6 +61,8 @@ You can run several agents on your own. To give coworkers separate logins to the
 
 - **[Run a long-lived task](../guides/run-long-lived-task.md)** — track progress, wait for events, and verify completion
 - **[Delegate work to another agent](../guides/delegate-work.md)** — hand a scoped task to a child agent
+- **[Use the remote CLI](../guides/use-remote-cli.md)** — connect to a running server from your terminal
+- **[Call Holon from another agent](../guides/call-holon-from-agents.md)** — install the `holon` skill and verify a handoff
 - **[Automate Holon over HTTP](../guides/automate-over-http.md)** — drive Holon from code
 - **[Concepts](../concepts/)** — agents, reusable roles, workspaces, and continuing work
 - **[CLI reference](../reference/cli.md)** — full command surface

@@ -119,7 +119,7 @@ order: 1
 <a class="home-pill" href="https://github.com/holon-run/holon/releases/download/v0.65.0/holon-android-v0.65.0.apk">Android APK ↗</a>
 <a class="home-pill" href="https://github.com/holon-run/holon/releases/latest">macOS Menu Bar (.dmg) ↗</a>
 </div>
-<p class="home-mobile__links"><a href="https://testflight.apple.com/join/XkTfN12S">iOS beta via TestFlight ↗</a></p>
+<p class="home-mobile__links"><a href="/guides/use-remote-cli">Remote CLI</a> · <a href="/guides/call-holon-from-agents">Holon skill for other agents</a> · <a href="https://testflight.apple.com/join/XkTfN12S">iOS beta via TestFlight ↗</a></p>
 </div>
 </section>
 

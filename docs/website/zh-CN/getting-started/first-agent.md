@@ -243,6 +243,7 @@ holon run "用三句话解释 Rust 的所有权机制"
 - [配置模型](../guides/configure-models.md) 涵盖手动配置凭据、按 Agent 指定模型、回退链机制以及配置诊断。
 
 <a id="remote-tui-optional"></a>
+- [在另一台电脑上用 CLI 连接](../guides/use-remote-cli.md)，或[从其他 Agent 调用 Holon](../guides/call-holon-from-agents.md)。
 - [连接远程运行时](../guides/connect-remote-runtime.md) 介绍访问模式、身份认证以及远程客户端连接。
 
 <a id="6-start-the-http-server"></a>

@@ -176,6 +176,8 @@ const GUIDE_SUBGROUPS = [
       "use-web-gui-skills",
       "use-web-gui-settings",
       "use-web-gui-diagnostics",
+      "use-remote-cli",
+      "call-holon-from-agents",
       "connect-remote-runtime",
       "connect-ios-client",
       "connect-android-client",
