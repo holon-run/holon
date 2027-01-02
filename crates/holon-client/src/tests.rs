@@ -1076,12 +1076,92 @@ fn local_http_error_captures_request_id_and_formats_redacted_deletion_diagnostic
     let sanitized_display = http_err
         .with_sanitized_public_deletion_display()
         .to_string();
+    assert!(
+        sanitized_display.contains("runtime database operation failed [runtime_db_error]"),
+        "{sanitized_display}"
+    );
     for output in [&diag, &sanitized_display] {
         for forbidden in ["SELECT", "/var/secret", "Bearer", "sk-123"] {
             assert!(
                 !output.contains(forbidden),
                 "output leaked {forbidden:?}: {output}"
             );
+        }
+    }
+
+    // Known error codes preserve static messages and static recovery guidance while
+    // dropping poisoned server-provided message/hint strings.
+    for (known_code, expected_msg, expected_hint) in [
+        (
+            "runtime_db_outcome_unknown",
+            "runtime database operation outcome is unknown",
+            "reconcile whether the operation already took effect before resubmitting",
+        ),
+        (
+            "runtime_db_locked",
+            "runtime database is locked",
+            "inspect the original operation's transaction outcome before retrying",
+        ),
+        (
+            "agent_reconciliation_pending",
+            "target agent is awaiting reconciliation of a prior mutation",
+            "retry after reconciliation completes",
+        ),
+    ] {
+        let mut known_err = http_err.clone();
+        known_err.code = Some(known_code.to_owned());
+        known_err.message = "SELECT * FROM /var/secret/msg.db Bearer sk-msg-99".into();
+        known_err.hint = Some("inspect /var/secret/hint.db with Bearer sk-hint-99".into());
+        let rendered = known_err
+            .with_sanitized_public_deletion_display()
+            .to_string();
+        assert!(rendered.contains(expected_msg), "{rendered}");
+        assert!(rendered.contains(&format!("[{known_code}]")), "{rendered}");
+        assert!(
+            rendered.contains(&format!("Hint: {expected_hint}")),
+            "{rendered}"
+        );
+        for forbidden in ["/var/secret", "Bearer", "sk-msg-99", "sk-hint-99"] {
+            assert!(!rendered.contains(forbidden), "{rendered}");
+        }
+    }
+
+    // Poisoned / unrecognized server-controlled `code` values (both multi-word SQL/path
+    // payloads and single-token credential strings) are dropped from `code_suffix()` and
+    // normalized to `code=unknown` in `deletion_diagnostics`.
+    for poisoned_code in [
+        "SELECT * FROM /var/secret/code.db Authorization: Bearer sk-code-99",
+        "Bearer:sk-code-token-99",
+    ] {
+        let mut poisoned_err = http_err.clone();
+        poisoned_err.code = Some(poisoned_code.to_owned());
+        let poisoned_display = poisoned_err
+            .with_sanitized_public_deletion_display()
+            .to_string();
+        let poisoned_diag = poisoned_err.format_sanitized_deletion_diagnostics(
+            "agent_deletion.delete_request",
+            "unknown",
+            "unknown",
+        );
+        assert!(
+            poisoned_display.contains("public agent deletion failed"),
+            "{poisoned_display}"
+        );
+        assert!(!poisoned_display.contains('['), "{poisoned_display}");
+        assert!(poisoned_diag.contains("code=unknown"), "{poisoned_diag}");
+        for surface in [&poisoned_display, &poisoned_diag] {
+            for forbidden in [
+                "SELECT",
+                "/var/secret",
+                "Bearer",
+                "sk-code-99",
+                "sk-code-token-99",
+            ] {
+                assert!(
+                    !surface.contains(forbidden),
+                    "poisoned code leaked {forbidden:?}: {surface}"
+                );
+            }
         }
     }
 }

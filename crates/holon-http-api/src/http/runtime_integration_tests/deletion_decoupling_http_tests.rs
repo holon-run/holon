@@ -1597,6 +1597,90 @@ async fn public_delete_http_attribution_distinguishes_pre_tx_rollback_post_accep
     );
     assert!(!poll_err_body.to_string().contains("/secret/poll.db"));
 
+    // 4b. Failed idempotent polls at `identity_admission` AND inside `job_transaction`
+    //     (confirmed rollback) AFTER `submit` already accepted `admitted_deletion_id` MUST
+    //     preserve `deletion_accepted=accepted` and `deletion_id=admitted_deletion_id`
+    //     separately from each failed poll attempt's own `persistence_certainty`.
+    host.set_public_deletion_test_hook(Some(Arc::new(
+        PublicDeletionTestHook::for_agent(target).with_before_operator_surface_fault(|| {
+            anyhow::anyhow!(
+                "SELECT * FROM agent_canonical_relations WHERE db='/secret/poll_pre.db'"
+            )
+        }),
+    )));
+    let (poll_pre_status, _, poll_pre_body) = send_json_with_request_id(
+        &app,
+        "DELETE",
+        &format!("/api/control/agents/{target}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        poll_pre_status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{poll_pre_body}"
+    );
+    assert_eq!(
+        poll_pre_body["context"]["deletion_stage"],
+        json!("identity_admission")
+    );
+    assert_eq!(
+        poll_pre_body["context"]["deletion_accepted"],
+        json!("accepted")
+    );
+    assert_eq!(
+        poll_pre_body["context"]["deletion_id"],
+        json!(admitted_deletion_id)
+    );
+    assert_eq!(
+        poll_pre_body["context"]["deletion_job_created"],
+        json!("false")
+    );
+    assert_eq!(
+        poll_pre_body["context"]["persistence_certainty"],
+        json!("unknown")
+    );
+    assert!(!poll_pre_body.to_string().contains("/secret/poll_pre.db"));
+
+    host.set_public_deletion_test_hook(Some(Arc::new(
+        PublicDeletionTestHook::for_agent(target).with_in_job_transaction_callback_fault(|| {
+            anyhow::anyhow!("poll tx callback rollback /secret/poll_tx.db")
+        }),
+    )));
+    let (poll_tx_status, _, poll_tx_body) = send_json_with_request_id(
+        &app,
+        "DELETE",
+        &format!("/api/control/agents/{target}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        poll_tx_status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{poll_tx_body}"
+    );
+    assert_eq!(
+        poll_tx_body["context"]["deletion_stage"],
+        json!("job_transaction")
+    );
+    assert_eq!(
+        poll_tx_body["context"]["deletion_accepted"],
+        json!("accepted")
+    );
+    assert_eq!(
+        poll_tx_body["context"]["deletion_id"],
+        json!(admitted_deletion_id)
+    );
+    assert_eq!(
+        poll_tx_body["context"]["deletion_job_created"],
+        json!("false")
+    );
+    assert_eq!(
+        poll_tx_body["context"]["persistence_certainty"],
+        json!("definitely_not_committed")
+    );
+    assert!(!poll_tx_body.to_string().contains("/secret/poll_tx.db"));
+
     // Before releasing coordinator, verify a healthy poll observes the EXACT same in-flight
     // deletion_id with `created=false` (neither the post-acceptance submit error nor the poll[1]
     // error duplicated the deletion job).
@@ -1666,14 +1750,41 @@ async fn public_delete_http_attribution_distinguishes_pre_tx_rollback_post_accep
     assert_eq!(recreated.identity.status, AgentRegistryStatus::Active);
     assert_eq!(recreated.identity.incarnation, 2);
 
-    // 5. Post-commit sync (`post_commit_sync`) and runtime drain (`post_commit_runtime_drain`)
-    //    stages also report `deletion_accepted=accepted` without duplicating jobs.
+    // 5. Post-commit publication vs reconciliation boundary (`post_commit_sync`) and
+    //    runtime drain (`post_commit_runtime_drain`):
+    //    - A publication failure recovered by `reconcile_external_mutations` stays 200 OK.
+    //    - A failure at the real reconciliation boundary reports `post_commit_sync` +
+    //      `deletion_accepted=accepted` without duplicating jobs.
+    let recovered_pub_target = "reborn-recovered-publish";
+    host.create_named_agent(recovered_pub_target, None)
+        .await
+        .unwrap();
+    host.set_public_deletion_test_hook(Some(Arc::new(
+        PublicDeletionTestHook::for_agent(recovered_pub_target).with_after_job_commit_sync_fault(
+            || anyhow::anyhow!("transient publication error recovered by reconcile"),
+        ),
+    )));
+    let (recovered_status, _, recovered_body) = send_json_with_request_id(
+        &app,
+        "DELETE",
+        &format!("/api/control/agents/{recovered_pub_target}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(recovered_status, StatusCode::OK, "{recovered_body}");
+    assert_eq!(recovered_body["created"], json!(true));
+    assert_eq!(recovered_body["job"]["status"], json!("pending"));
+
     let sync_target = "reborn-post-commit-sync";
     host.create_named_agent(sync_target, None).await.unwrap();
     host.set_public_deletion_test_hook(Some(Arc::new(
-        PublicDeletionTestHook::for_agent(sync_target).with_after_job_commit_sync_fault(|| {
-            anyhow::Error::new(crate::host::PostCommitSyncFaultInjected)
-        }),
+        PublicDeletionTestHook::for_agent(sync_target)
+            .with_after_job_commit_sync_fault(|| {
+                anyhow::anyhow!("publication error entering reconciliation")
+            })
+            .with_reconcile_metadata_fault(|| {
+                anyhow::anyhow!("reconcile failed /secret/reconcile.db Bearer sk-reconcile")
+            }),
     )));
     let (sync_status, _, sync_body) = send_json_with_request_id(
         &app,
@@ -1696,6 +1807,8 @@ async fn public_delete_http_attribution_distinguishes_pre_tx_rollback_post_accep
         json!("agent_deletion.reconcile_metadata")
     );
     assert_eq!(sync_body["context"]["deletion_accepted"], json!("accepted"));
+    assert!(!sync_body.to_string().contains("/secret/reconcile.db"));
+    assert!(!sync_body.to_string().contains("sk-reconcile"));
     let sync_del_id = sync_body["context"]["deletion_id"]
         .as_str()
         .unwrap()
@@ -1737,7 +1850,165 @@ async fn public_delete_http_attribution_distinguishes_pre_tx_rollback_post_accep
     assert!(!drain_body.to_string().contains("/secret/drain.db"));
     host.set_public_deletion_test_hook(None);
 
+    // 6. Lost completion receipt vs registration rejection:
+    //    - If the spawned mutation worker exits abnormally AFTER committing the deletion job
+    //      (simulated via existing post-commit publish & drain hooks), the receiver lost its
+    //      completion receipt and MUST report `deletion_accepted=unknown` and `deletion_stage=unknown`
+    //      (never `not_accepted`) while the committed job already exists in RuntimeDb.
+    //    - Once runtime admission is closed (`host.shutdown()`), registration itself is rejected
+    //      before spawning any worker, preserving `identity_admission` + `not_accepted`.
+    for (lost_target, use_drain_hook) in [
+        ("reborn-lost-receipt-publish", false),
+        ("reborn-lost-receipt-drain", true),
+    ] {
+        host.create_named_agent(lost_target, None).await.unwrap();
+        let hook = if use_drain_hook {
+            PublicDeletionTestHook::for_agent(lost_target).with_before_runtime_drain_fault(|| {
+                panic!("simulated post-commit worker exit at drain /secret/worker_drain.db")
+            })
+        } else {
+            PublicDeletionTestHook::for_agent(lost_target).with_after_job_commit_sync_fault(|| {
+                panic!("simulated post-commit worker exit at publish /secret/worker_publish.db")
+            })
+        };
+        host.set_public_deletion_test_hook(Some(Arc::new(hook)));
+        let (lost_status, _, lost_body) = send_json_with_request_id(
+            &app,
+            "DELETE",
+            &format!("/api/control/agents/{lost_target}"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(
+            lost_status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{lost_body}"
+        );
+        let persisted_job = host
+            .runtime_db()
+            .agent_deletions()
+            .latest_for_agent(lost_target)
+            .unwrap()
+            .expect("deletion job was already committed before worker exited");
+        assert_ne!(
+            lost_body["context"]["deletion_accepted"],
+            json!("not_accepted"),
+            "{lost_body}"
+        );
+        assert_eq!(
+            lost_body["context"]["deletion_accepted"],
+            json!("unknown"),
+            "{lost_body}"
+        );
+        assert_eq!(
+            lost_body["context"]["deletion_stage"],
+            json!("unknown"),
+            "{lost_body}"
+        );
+        assert_eq!(
+            lost_body["context"]["stage"],
+            json!("unknown"),
+            "{lost_body}"
+        );
+        assert_eq!(
+            lost_body["context"]["phase"],
+            json!("unknown"),
+            "{lost_body}"
+        );
+        assert_eq!(
+            lost_body["context"]["commit_state"],
+            json!("unknown"),
+            "{lost_body}"
+        );
+        assert_eq!(
+            lost_body["context"]["persistence_certainty"],
+            json!("unknown"),
+            "{lost_body}"
+        );
+        assert_eq!(
+            lost_body["context"]["operation"],
+            json!("agent_deletion.await_mutation_worker"),
+            "{lost_body}"
+        );
+        assert_eq!(
+            lost_body["context"]["error_category"],
+            json!("mutation_worker_stopped"),
+            "{lost_body}"
+        );
+        assert_eq!(
+            lost_body["context"]["sqlite_code_status"],
+            json!("missing"),
+            "{lost_body}"
+        );
+        let serialized_lost = lost_body.to_string();
+        assert!(!serialized_lost.contains("/secret/"), "{serialized_lost}");
+
+        // Subsequent poll automatically reconciles and observes the same committed job
+        // without creating a duplicate job (and prunes the exited JoinHandle).
+        host.set_public_deletion_test_hook(None);
+        let (recheck_status, _, recheck_body) = send_json_with_request_id(
+            &app,
+            "DELETE",
+            &format!("/api/control/agents/{lost_target}"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(recheck_status, StatusCode::OK, "{recheck_body}");
+        if recheck_body["job"]["mode"] == json!("delete") {
+            assert_eq!(recheck_body["created"], json!(false), "{recheck_body}");
+            assert_eq!(
+                recheck_body["job"]["deletion_id"],
+                json!(persisted_job.deletion_id),
+                "{recheck_body}"
+            );
+        }
+    }
+
+    let reg_closed_target = "reborn-reg-closed";
+    host.create_named_agent(reg_closed_target, None)
+        .await
+        .unwrap();
     host.shutdown().await.unwrap();
+
+    let (reg_status, _, reg_body) = send_json_with_request_id(
+        &app,
+        "DELETE",
+        &format!("/api/control/agents/{reg_closed_target}"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(reg_status, StatusCode::INTERNAL_SERVER_ERROR, "{reg_body}");
+    assert_eq!(
+        reg_body["context"]["deletion_stage"],
+        json!("identity_admission"),
+        "{reg_body}"
+    );
+    assert_eq!(
+        reg_body["context"]["stage"],
+        json!("identity_admission"),
+        "{reg_body}"
+    );
+    assert_eq!(
+        reg_body["context"]["operation"],
+        json!("agent_deletion.mutation_admission"),
+        "{reg_body}"
+    );
+    assert_eq!(
+        reg_body["context"]["phase"],
+        json!("admission"),
+        "{reg_body}"
+    );
+    assert_eq!(
+        reg_body["context"]["deletion_accepted"],
+        json!("not_accepted"),
+        "{reg_body}"
+    );
+    assert!(host
+        .runtime_db()
+        .agent_deletions()
+        .latest_for_agent(reg_closed_target)
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -1855,6 +2126,10 @@ async fn public_delete_active_turn_interleaving_explains_http_500_runtime_db_err
     assert_eq!(
         body["context"]["error_category"],
         json!("deletion_execution_unsettled")
+    );
+    assert_eq!(
+        body["context"]["missing_evidence"],
+        json!("no_matching_terminal_evidence")
     );
     assert!(host
         .runtime_db()

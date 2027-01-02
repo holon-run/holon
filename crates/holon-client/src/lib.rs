@@ -415,6 +415,99 @@ fn runtime_domain_token(domain: RuntimeErrorDomain) -> &'static str {
     }
 }
 
+fn known_public_deletion_display_for_code(
+    code: &str,
+) -> Option<(&'static str, Option<&'static str>)> {
+    match code {
+        "runtime_db_outcome_unknown" => Some((
+            "runtime database operation outcome is unknown",
+            Some("reconcile whether the operation already took effect before resubmitting"),
+        )),
+        "runtime_db_busy" => Some((
+            "runtime database is temporarily busy",
+            Some("retry the operation after the confirmed rollback"),
+        )),
+        "runtime_db_locked" => Some((
+            "runtime database is locked",
+            Some("inspect the original operation's transaction outcome before retrying"),
+        )),
+        "runtime_db_full" => Some((
+            "runtime database is full",
+            Some("free disk space before retrying"),
+        )),
+        "runtime_db_constraint" => Some(("runtime database constraint failed", None)),
+        "runtime_db_readonly" => Some((
+            "runtime database is read-only",
+            Some("check database file and directory permissions"),
+        )),
+        "runtime_db_corrupt" => Some((
+            "runtime database integrity error",
+            Some("preserve database files and perform offline recovery"),
+        )),
+        "runtime_db_io_error" => Some((
+            "runtime database I/O error",
+            Some("check storage availability and inspect transaction outcome before retrying"),
+        )),
+        "runtime_db_aborted" => Some(("runtime database operation aborted", None)),
+        "runtime_db_quarantined" => Some((
+            "runtime database is quarantined",
+            Some("preserve database sidecars and perform offline recovery"),
+        )),
+        "runtime_db_error" => Some(("runtime database operation failed", None)),
+        "agent_mutation_busy" => Some((
+            "target agent mutation owner is temporarily busy",
+            Some("retry the request"),
+        )),
+        "agent_mutation_owner_replaced" => Some((
+            "target agent mutation owner was replaced",
+            Some("retry the request"),
+        )),
+        "agent_reconciliation_pending" => Some((
+            "target agent is awaiting reconciliation of a prior mutation",
+            Some("retry after reconciliation completes"),
+        )),
+        "runtime_commit_outcome_unknown" => Some((
+            "prior runtime mutation commit outcome is unknown",
+            Some("inspect current deletion status before resubmitting"),
+        )),
+        "runtime_post_commit_publication_failed" => Some((
+            "runtime mutation committed but derived publication failed",
+            Some("inspect current deletion status before resubmitting"),
+        )),
+        "runtime_invariant_violation" => Some((
+            "runtime invariant check failed",
+            Some("do not blindly retry; inspect agent state and recover"),
+        )),
+        "runtime_host_unavailable" => Some(("runtime host is no longer available", None)),
+        "runtime_task_cancelled" | "runtime_task_panicked" => Some((
+            "runtime background task did not complete",
+            Some("inspect current deletion status before resubmitting"),
+        )),
+        "agent_quarantined" => Some((
+            "target agent is temporarily unavailable",
+            Some("inspect agent quarantine state before retrying"),
+        )),
+        "io_error" => Some(("I/O operation failed", None)),
+        _ => None,
+    }
+}
+
+fn is_known_public_deletion_diagnostic_code(code: &str) -> bool {
+    known_public_deletion_display_for_code(code).is_some()
+        || matches!(
+            code,
+            "agent_deleting"
+                | "agent_deleted"
+                | "agent_delete_forbidden"
+                | "agent_not_found"
+                | "not_found"
+                | "forbidden"
+                | "unauthorized"
+                | "runtime_error"
+                | "unclassified_server_error"
+        )
+}
+
 impl LocalHttpError {
     pub fn has_code(&self, expected: &str) -> bool {
         self.code.as_deref() == Some(expected)
@@ -426,29 +519,29 @@ impl LocalHttpError {
             || self.context.contains_key("deletion_accepted")
     }
 
-    /// Return a copy whose human-readable `message` and `hint` are replaced by
-    /// bounded static summaries whenever they are not known static storage/runtime
-    /// messages, preventing raw SQL, paths, credentials, or chains from being
-    /// printed to CLI stderr on public non-force deletion failures.
+    /// Return a copy whose human-readable `message`, `code`, and `hint` are
+    /// restricted to known static summaries and static recovery hints, preventing
+    /// raw SQL, paths, credentials, error chains, or poisoned server error codes
+    /// from being printed to CLI stderr on public non-force deletion failures.
     pub fn with_sanitized_public_deletion_display(&self) -> Self {
         let mut sanitized = self.clone();
-        sanitized.hint = None;
-        let safe_static_message = match sanitized.code.as_deref() {
-            Some("runtime_db_outcome_unknown") => "runtime database operation outcome is unknown",
-            Some("runtime_db_busy") => "runtime database is temporarily busy",
-            Some("runtime_db_locked") => "runtime database is locked",
-            Some("runtime_db_full") => "runtime database is full",
-            Some("runtime_db_constraint") => "runtime database constraint failed",
-            Some("runtime_db_readonly") => "runtime database is read-only",
-            Some("runtime_db_corrupt") => "runtime database integrity error",
-            Some("runtime_db_io_error") => "runtime database I/O error",
-            Some("runtime_db_aborted") => "runtime database operation aborted",
-            Some("runtime_db_quarantined") => "runtime database is quarantined",
-            Some("runtime_db_error") => "runtime database operation failed",
-            Some("io_error") => "I/O operation failed",
-            _ => "public agent deletion failed",
-        };
-        sanitized.message = safe_static_message.to_owned();
+        match self
+            .code
+            .as_deref()
+            .map(str::trim)
+            .and_then(|code| known_public_deletion_display_for_code(code).map(|info| (code, info)))
+        {
+            Some((known_code, (safe_message, safe_hint))) => {
+                sanitized.code = Some(known_code.to_owned());
+                sanitized.message = safe_message.to_owned();
+                sanitized.hint = safe_hint.map(ToOwned::to_owned);
+            }
+            None => {
+                sanitized.code = None;
+                sanitized.message = "public agent deletion failed".to_owned();
+                sanitized.hint = None;
+            }
+        }
         sanitized
     }
 
@@ -474,8 +567,10 @@ impl LocalHttpError {
         let code = self
             .code
             .as_deref()
-            .and_then(sanitize_client_diagnostic_token)
-            .unwrap_or_else(|| "unknown".to_owned());
+            .map(str::trim)
+            .filter(|code| is_known_public_deletion_diagnostic_code(code))
+            .unwrap_or("unknown")
+            .to_owned();
         let retryable = match self.retryable {
             Some(true) => "true",
             Some(false) => "false",

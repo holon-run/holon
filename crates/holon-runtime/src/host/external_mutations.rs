@@ -1,5 +1,16 @@
 use super::*;
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExternalMutationWorkerStopped;
+
+impl std::fmt::Display for ExternalMutationWorkerStopped {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("host mutation worker stopped before reporting completion")
+    }
+}
+
+impl std::error::Error for ExternalMutationWorkerStopped {}
+
 impl RuntimeHost {
     pub(super) fn start_runtime_operation<T: Send + 'static>(
         &self,
@@ -69,7 +80,7 @@ impl RuntimeHost {
         self.register_owned_external_mutation(mutation, || Ok(()))
             .await?
             .await
-            .context("host mutation worker stopped before reporting completion")?
+            .map_err(|_| anyhow::Error::new(ExternalMutationWorkerStopped))?
     }
 
     pub(super) async fn register_owned_external_mutation<T: Send + 'static>(

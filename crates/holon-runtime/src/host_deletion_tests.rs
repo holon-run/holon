@@ -788,9 +788,32 @@ async fn deleting_a_provider_blocked_turn_leaves_no_working_state_after_recreati
         .begin_public_agent_deletion(agent_id, false, "test")
         .await
         .unwrap_err();
+    assert_eq!(
+        format!("{err}"),
+        "runtime database operation failed",
+        "public projection must retain safe error summary: {err}"
+    );
+    let crate::host::PublicAgentError::Runtime(runtime_err) = err else {
+        panic!("expected PublicAgentError::Runtime, got {err:?}");
+    };
     assert!(
-        format!("{err:#}").contains("unknown_execution"),
-        "live provider-blocked turn must be rejected until settled: {err:#}"
+        format!("{runtime_err:#}").contains("unknown_execution"),
+        "live provider-blocked turn must be rejected until settled: {runtime_err:#}"
+    );
+    let descriptor = crate::runtime_error::describe_runtime_error(&runtime_err);
+    assert_eq!(
+        descriptor
+            .safe_context
+            .get("error_category")
+            .map(String::as_str),
+        Some("deletion_execution_unsettled")
+    );
+    assert_eq!(
+        descriptor
+            .safe_context
+            .get("missing_evidence")
+            .map(String::as_str),
+        Some("no_matching_terminal_evidence")
     );
     runtime
         .abort_current_run(crate::runtime::CurrentRunAbortRequest {

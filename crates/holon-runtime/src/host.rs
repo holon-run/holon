@@ -5,8 +5,7 @@ mod agent_deletion;
 mod force_delete;
 #[cfg(any(test, feature = "http-test-support"))]
 pub use agent_deletion::{
-    DeletionCoordinatorPhaseHook, ParentDeletionAdmissionHook, PostCommitSyncFaultInjected,
-    PublicDeletionTestHook,
+    DeletionCoordinatorPhaseHook, ParentDeletionAdmissionHook, PublicDeletionTestHook,
 };
 mod agent_promotion;
 pub use agent_promotion::PromoteAgentResult;
@@ -27,6 +26,7 @@ pub(crate) use bridge::RuntimeHostUnavailable;
 mod configuration;
 mod disk_monitor;
 mod external_mutations;
+pub(crate) use external_mutations::ExternalMutationWorkerStopped;
 mod host_init;
 pub use host_init::PreparedRuntimeStorage;
 mod host_registry_ops;

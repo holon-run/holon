@@ -126,11 +126,25 @@ pub struct PublicAgentDeletionDiagnosticContext {
 
 impl std::fmt::Display for PublicAgentDeletionDiagnosticContext {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("public agent deletion diagnostic context")
+        formatter.write_str("public agent deletion failed")
     }
 }
 
 impl std::error::Error for PublicAgentDeletionDiagnosticContext {}
+
+#[derive(Debug, Clone)]
+struct AttachedPublicDeletionDiagnostic {
+    safe_summary: &'static str,
+    context: PublicAgentDeletionDiagnosticContext,
+}
+
+impl std::fmt::Display for AttachedPublicDeletionDiagnostic {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.safe_summary)
+    }
+}
+
+impl std::error::Error for AttachedPublicDeletionDiagnostic {}
 
 pub fn has_public_deletion_diagnostic(error: &AnyhowError) -> bool {
     find_public_deletion_diagnostic(error).is_some()
@@ -143,7 +157,12 @@ pub fn attach_public_deletion_diagnostic(
     if has_public_deletion_diagnostic(&error) {
         error
     } else {
-        error.context(context)
+        let classified = describe_runtime_error_classified(&error);
+        let safe_summary = static_public_deletion_operator_message(&classified);
+        error.context(AttachedPublicDeletionDiagnostic {
+            safe_summary,
+            context,
+        })
     }
 }
 
@@ -151,11 +170,16 @@ fn find_public_deletion_diagnostic(
     error: &AnyhowError,
 ) -> Option<&PublicAgentDeletionDiagnosticContext> {
     error
-        .downcast_ref::<PublicAgentDeletionDiagnosticContext>()
+        .downcast_ref::<AttachedPublicDeletionDiagnostic>()
+        .map(|attached| &attached.context)
+        .or_else(|| error.downcast_ref::<PublicAgentDeletionDiagnosticContext>())
         .or_else(|| {
-            error
-                .chain()
-                .find_map(|source| source.downcast_ref::<PublicAgentDeletionDiagnosticContext>())
+            error.chain().find_map(|source| {
+                source
+                    .downcast_ref::<AttachedPublicDeletionDiagnostic>()
+                    .map(|attached| &attached.context)
+                    .or_else(|| source.downcast_ref::<PublicAgentDeletionDiagnosticContext>())
+            })
         })
 }
 
@@ -1885,6 +1909,13 @@ fn classify_public_deletion_error_category(
     }) {
         return "state_transition_conflict";
     }
+    if error.chain().any(|source| {
+        source
+            .downcast_ref::<crate::host::ExternalMutationWorkerStopped>()
+            .is_some()
+    }) {
+        return "mutation_worker_stopped";
+    }
     if error
         .chain()
         .any(|source| source.downcast_ref::<std::io::Error>().is_some())
@@ -1952,9 +1983,13 @@ fn apply_public_deletion_diagnostic_context(
         descriptor.recovery_hint = None;
     }
 
+    let unmarked_reader_timeout = holon_storage::persistence::persistence_certainty(error)
+        .is_none()
+        && holon_storage::persistence::retryable_db_error(error).is_some();
     let op_persistence_certainty = match holon_storage::persistence::persistence_certainty(error) {
         Some(PersistenceCertainty::DefinitelyNotCommitted) => "definitely_not_committed",
         Some(PersistenceCertainty::Indeterminate) => "indeterminate",
+        None if unmarked_reader_timeout => "unknown",
         None => match descriptor
             .safe_context
             .get("persistence_certainty")
@@ -2085,6 +2120,12 @@ fn apply_public_deletion_diagnostic_context(
     descriptor
         .safe_context
         .insert("error_category".into(), error_category.into());
+    if let Some(unsettled_reason) = error_has_execution_unsettled_marker(error) {
+        descriptor
+            .safe_context
+            .entry("missing_evidence".into())
+            .or_insert_with(|| unsettled_reason.into());
+    }
 
     // Strict allowlist & token-bound check on every outgoing context pair.
     descriptor.safe_context.retain(|key, value| {

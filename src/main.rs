@@ -8264,7 +8264,7 @@ async fn handle_agent_delete(
                                 http_err.format_sanitized_deletion_diagnostics(
                                     "agent_deletion.route_detail_preflight",
                                     "identity_admission",
-                                    "not_accepted",
+                                    "unknown",
                                 )
                             );
                             return Err(http_err.with_sanitized_public_deletion_display().into());

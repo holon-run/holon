@@ -1127,6 +1127,10 @@ fn public_deletion_diagnostic_context_separates_acceptance_certainty_taxonomy_an
         },
     );
     let unsettled_desc = describe_runtime_error(&unsettled_callback);
+    assert_eq!(
+        crate::host::PublicAgentError::Runtime(unsettled_callback).to_string(),
+        "runtime database operation failed"
+    );
     assert_eq!(unsettled_desc.code, "runtime_db_error");
     assert!(!unsettled_desc.retryable);
     assert_eq!(
@@ -1146,7 +1150,103 @@ fn public_deletion_diagnostic_context_separates_acceptance_certainty_taxonomy_an
         unsettled_desc.safe_context["error_category"],
         "deletion_execution_unsettled"
     );
+    assert_eq!(
+        unsettled_desc.safe_context["missing_evidence"],
+        "no_matching_terminal_evidence"
+    );
     assert!(unsettled_desc.source_chain.is_empty());
+
+    let owner_mismatch_callback = attach_public_deletion_diagnostic(
+        mark_persistence_failure(
+            AnyhowError::new(DeletionAdmissionExecutionUnsettled::new(
+                "state_owner_mismatch",
+                "unknown_execution: state owner mismatch /secret/owner.db".into(),
+            )),
+            PersistenceCertainty::DefinitelyNotCommitted,
+            PersistenceFailurePhase::Callback,
+            None,
+        ),
+        PublicAgentDeletionDiagnosticContext {
+            agent_id: "reborn-cli".into(),
+            identity_incarnation: Some(1),
+            deletion_stage: "job_transaction",
+            operation: "agent_deletion.job_transaction",
+            default_phase: "callback",
+            deletion_accepted: DeletionAcceptanceCertainty::NotAccepted,
+            deletion_id: None,
+            deletion_job_created: None,
+        },
+    );
+    let owner_mismatch_desc = describe_runtime_error(&owner_mismatch_callback);
+    assert_eq!(
+        owner_mismatch_desc.safe_context["error_category"],
+        "deletion_execution_unsettled"
+    );
+    assert_eq!(
+        owner_mismatch_desc.safe_context["missing_evidence"],
+        "state_owner_mismatch"
+    );
+
+    // Unmarked reader-pool timeout on `read_after_submit` keeps `runtime_db_busy`,
+    // `retryable=true`, and `deletion_accepted=accepted`, while reporting
+    // `persistence_certainty=unknown` rather than synthesizing transaction rollback certainty.
+    let unmarked_reader_busy = attach_public_deletion_diagnostic(
+        AnyhowError::new(RuntimeDbRetryableError::new(
+            "reader pool checkout",
+            std::path::Path::new("/secret/runtime.sqlite"),
+            "timed out waiting for reader connection",
+        )),
+        PublicAgentDeletionDiagnosticContext {
+            agent_id: "reborn-cli".into(),
+            identity_incarnation: Some(1),
+            deletion_stage: "read_after_submit",
+            operation: "deletion_response.resource_counts",
+            default_phase: "read_after_submit",
+            deletion_accepted: DeletionAcceptanceCertainty::Accepted,
+            deletion_id: Some("del_reader_busy_1".into()),
+            deletion_job_created: Some(true),
+        },
+    );
+    assert_eq!(
+        crate::host::PublicAgentError::Runtime(attach_public_deletion_diagnostic(
+            AnyhowError::new(RuntimeDbRetryableError::new(
+                "reader pool checkout",
+                std::path::Path::new("/secret/runtime.sqlite"),
+                "timed out waiting for reader connection",
+            )),
+            PublicAgentDeletionDiagnosticContext {
+                agent_id: "reborn-cli".into(),
+                identity_incarnation: Some(1),
+                deletion_stage: "read_after_submit",
+                operation: "deletion_response.resource_counts",
+                default_phase: "read_after_submit",
+                deletion_accepted: DeletionAcceptanceCertainty::Accepted,
+                deletion_id: Some("del_reader_busy_1".into()),
+                deletion_job_created: Some(true),
+            },
+        ))
+        .to_string(),
+        "runtime database is temporarily busy"
+    );
+    let unmarked_reader_desc = describe_runtime_error(&unmarked_reader_busy);
+    assert_eq!(unmarked_reader_desc.code, "runtime_db_busy");
+    assert!(unmarked_reader_desc.retryable);
+    assert_eq!(
+        unmarked_reader_desc.safe_context["deletion_accepted"],
+        "accepted"
+    );
+    assert_eq!(
+        unmarked_reader_desc.safe_context["commit_state"],
+        "committed"
+    );
+    assert_eq!(
+        unmarked_reader_desc.safe_context["persistence_certainty"],
+        "unknown"
+    );
+    assert_eq!(
+        unmarked_reader_desc.safe_context["operation"],
+        "deletion_response.resource_counts"
+    );
 
     let post_accept_non_sqlite = attach_public_deletion_diagnostic(
         anyhow::anyhow!(
@@ -1173,7 +1273,43 @@ fn public_deletion_diagnostic_context_separates_acceptance_certainty_taxonomy_an
     assert_eq!(post_desc.safe_context["error_category"], "runtime_internal");
     assert!(post_desc.source_chain.is_empty());
 
-    for descriptor in [&desc, &unsettled_desc, &post_desc] {
+    let lost_receipt = attach_public_deletion_diagnostic(
+        AnyhowError::new(crate::host::ExternalMutationWorkerStopped),
+        PublicAgentDeletionDiagnosticContext {
+            agent_id: "reborn-cli".into(),
+            identity_incarnation: None,
+            deletion_stage: "unknown",
+            operation: "agent_deletion.await_mutation_worker",
+            default_phase: "unknown",
+            deletion_accepted: DeletionAcceptanceCertainty::Unknown,
+            deletion_id: None,
+            deletion_job_created: None,
+        },
+    );
+    let lost_desc = describe_runtime_error(&lost_receipt);
+    assert_eq!(lost_desc.safe_context["deletion_stage"], "unknown");
+    assert_eq!(lost_desc.safe_context["stage"], "unknown");
+    assert_eq!(lost_desc.safe_context["phase"], "unknown");
+    assert_eq!(lost_desc.safe_context["deletion_accepted"], "unknown");
+    assert_eq!(lost_desc.safe_context["commit_state"], "unknown");
+    assert_eq!(lost_desc.safe_context["persistence_certainty"], "unknown");
+    assert_eq!(
+        lost_desc.safe_context["operation"],
+        "agent_deletion.await_mutation_worker"
+    );
+    assert_eq!(
+        lost_desc.safe_context["error_category"],
+        "mutation_worker_stopped"
+    );
+
+    for descriptor in [
+        &desc,
+        &unsettled_desc,
+        &owner_mismatch_desc,
+        &unmarked_reader_desc,
+        &post_desc,
+        &lost_desc,
+    ] {
         let serialized = serde_json::to_string(descriptor).unwrap();
         for forbidden in [
             "SELECT",
