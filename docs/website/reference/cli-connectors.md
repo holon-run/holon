@@ -66,7 +66,7 @@ binding and does not accept `--tool`. See [Connectors and access](../concepts/co
 
 ## Connector packages
 
-Browse the [official connector catalog](/connectors/) for packages and versions.
+Browse the [official connector catalog](https://holon.run/connectors/) for packages and versions.
 `holon config connector catalog` fetches the index without installing or launching anything.
 
 ```bash

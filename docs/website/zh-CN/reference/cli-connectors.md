@@ -39,7 +39,7 @@ holon config connector remove team-events
 
 ## 连接器包
 
-在[官方连接器目录](/zh-CN/connectors/)查看可用的包和版本。`holon config connector catalog` 只拉取索引，不安装或启动任何程序。
+在[官方连接器目录](https://holon.run/zh-CN/connectors/)查看可用的包和版本。`holon config connector catalog` 只拉取索引，不安装或启动任何程序。
 
 ```bash
 # 发现目录中发布的连接器包
