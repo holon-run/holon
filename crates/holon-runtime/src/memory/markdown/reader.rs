@@ -10,6 +10,13 @@ use chrono::{DateTime, Utc};
 use holon_domain::runtime_ref::valid_memory_topic;
 
 const MAX_MEMORY_DIR_SCAN_ENTRIES: usize = 256;
+pub(super) const MAX_SCAN_BYTES: u64 = 4 * 1024 * 1024;
+
+pub(super) enum ReadOutcome {
+    Missing,
+    Oversized,
+    Found(Source),
+}
 
 pub(super) struct Directory {
     path: PathBuf,
@@ -95,14 +102,14 @@ impl Directory {
         Ok((topics, partial))
     }
 
-    pub fn read(&self, topic: &str) -> io::Result<Option<Source>> {
+    fn open_file(&self, topic: &str) -> io::Result<Option<(PathBuf, File)>> {
         if !valid_memory_topic(topic) {
             return Ok(None);
         }
         let name = format!("{topic}.md");
         let path = self.path.join(&name);
         #[cfg(unix)]
-        let mut file = {
+        let file = {
             use rustix::fs::{openat, statat, AtFlags, FileType, Mode, OFlags};
             let Some(stat) = optional(
                 statat(&self.handle, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(Into::into),
@@ -117,7 +124,7 @@ impl Directory {
             File::from(openat(&self.handle, &name, flags, Mode::empty())?)
         };
         #[cfg(windows)]
-        let mut file = {
+        let file = {
             use std::os::windows::fs::OpenOptionsExt;
             if !optional(fs::symlink_metadata(&path))?.is_some_and(|m| m.is_file()) {
                 return Ok(None);
@@ -127,13 +134,32 @@ impl Directory {
                 .custom_flags(0x00200000)
                 .open(&path)?
         };
+        Ok(Some((path, file)))
+    }
+
+    pub fn read(&self, topic: &str, bounded: bool) -> io::Result<ReadOutcome> {
+        let Some((path, mut file)) = self.open_file(topic)? else {
+            return Ok(ReadOutcome::Missing);
+        };
         let metadata = file.metadata()?;
         if !metadata.is_file() {
-            return Ok(None);
+            return Ok(ReadOutcome::Missing);
         }
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
-        Ok(Some(Source {
+        if bounded && metadata.len() > MAX_SCAN_BYTES {
+            return Ok(ReadOutcome::Oversized);
+        }
+        let mut bytes = Vec::new();
+        if bounded {
+            file.take(MAX_SCAN_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_SCAN_BYTES {
+                return Ok(ReadOutcome::Oversized);
+            }
+        } else {
+            file.read_to_end(&mut bytes)?;
+        }
+        let text =
+            String::from_utf8(bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        Ok(ReadOutcome::Found(Source {
             path,
             text,
             modified: metadata.modified()?.into(),

@@ -221,7 +221,8 @@ automatically included in the system prompt.
 
 The derived index scans up to 256 directory entries. It reserves the first
 slots for self and operator, then selects by ASCII filename order within the
-scan, up to 32 files. It splits on top-level `## ` headings outside backtick
+scan, up to 32 files. Projection skips whole files larger than 4 MiB
+(`file_bytes`); this does not restrict live reads. It splits on top-level `## ` headings outside backtick
 and tilde fences, preserving a nonempty preamble (excluding a leading title)
 or a headingless body. Parts contain at most 4,000 Unicode characters, preferring
 boundaries outside fences, then lines, then scalar boundaries for long lines.
@@ -236,7 +237,11 @@ on result metadata indicate partial coverage, not transient `stale_reasons`.
 Projection version 2 replaces the old whole-file rows in the derived index,
 without a runtime database migration. Incremental repair reconciles the complete
 agent Markdown set in one transaction, including confirmed deletions. A failed
-scan is not an empty set. Resumable rebuild uses the same document projection.
+directory scan is not an empty set. Unreadable topics retain their last known
+rows and leave a durable retry marker; other topics can still be refreshed.
+Resumable rebuild uses the same document projection. The daemon also checks
+idle agents on its fallback cadence for external edits without outbox events.
+Live reads open only the named topic and can report the last scan's coverage.
 
 Only compact, high-priority slices should be loaded by default. The rest should
 be searchable and retrievable on demand.

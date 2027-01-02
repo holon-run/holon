@@ -1343,9 +1343,8 @@ fn deleting_known_memory_markdown_removes_index_row() {
         .iter()
         .any(|result| result.source_ref == "agent_memory:self:body"));
     assert!(get_memory(&storage, "agent_memory:self", None, None)
-        .unwrap_err()
-        .to_string()
-        .contains("MemorySearch"));
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -1972,9 +1971,8 @@ fn pending_delete_removes_stale_document_and_source_state() {
 
     let _ = search_memory(&storage, "temporary delete stale", 10, None, false).unwrap();
     assert!(get_memory(&storage, "agent_memory:self", None, None)
-        .unwrap_err()
-        .to_string()
-        .contains("MemorySearch"));
+        .unwrap()
+        .is_none());
 }
 
 #[test]
@@ -2182,8 +2180,17 @@ fn failed_rebuild_preserves_intent_for_retry() {
     rebuild_memory_index(&storage, None).unwrap();
 
     let self_path = agent_memory_self_path(dir.path());
-    // Directories are intentionally ignored; force a real UTF-8 read failure.
-    fs::write(&self_path, [0xff]).unwrap();
+    // Unreadable topics no longer abort the rebuild; force a store failure.
+    fs::write(&self_path, "content to project").unwrap();
+    MemoryIndex::open(&storage)
+        .unwrap()
+        .store
+        .test_connection()
+        .execute_batch(
+            "CREATE TRIGGER fail_projection BEFORE INSERT ON memory_documents
+             BEGIN SELECT RAISE(ABORT, 'test rebuild failure'); END;",
+        )
+        .unwrap();
     request_memory_index_rebuild(&storage, None, "test_rebuild_failure").unwrap();
 
     refresh_memory_index_bounded(&storage, None, 10).unwrap_err();

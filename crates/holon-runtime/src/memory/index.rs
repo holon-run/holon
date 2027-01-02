@@ -427,7 +427,7 @@ fn get_memory_with_limit(
         return Ok(Some(memory));
     }
     if source_ref.starts_with("agent_memory:") {
-        anyhow::bail!("invalid curated memory reference; re-run MemorySearch");
+        return Ok(None);
     }
 
     let index = match ensure_memory_index_current(storage, active_workspace_id) {
@@ -643,27 +643,6 @@ fn rebuild_source_records(
         .context("runtime database is required for memory index rebuild")?;
     let agent_id = storage_agent_id(storage);
     match source_kind {
-        "agent_memory_markdown" => {
-            let mut documents = agent_memory_documents(storage)?;
-            documents.sort_by(|left, right| left.source_ref.cmp(&right.source_ref));
-            Ok(documents
-                .into_iter()
-                .filter(|document| {
-                    if inclusive {
-                        document.source_ref.as_str() >= cursor
-                    } else {
-                        document.source_ref.as_str() > cursor
-                    }
-                })
-                .take(limit)
-                .map(|document| RebuildSourceRecord {
-                    cursor: document.source_ref.clone(),
-                    documents: vec![document],
-                    document_offset: 0,
-                    total_documents: 1,
-                })
-                .collect())
-        }
         "message" => Ok(runtime_payload_page::<MessageEnvelope>(
             &runtime_db,
             "messages",
@@ -822,9 +801,17 @@ fn document_for_pending_source(
     source: &PendingSource,
 ) -> Result<Option<MemoryDocument>> {
     match source.source_kind.as_str() {
-        "agent_memory_markdown" => Ok(agent_memory_documents(storage)?
-            .into_iter()
-            .find(|doc| doc.source_ref == source.source_ref)),
+        "agent_memory_markdown" => {
+            let snapshot = agent_memory_documents(storage)?;
+            anyhow::ensure!(
+                !snapshot.failed(&source.source_ref),
+                "unreadable Markdown topic"
+            );
+            Ok(snapshot
+                .documents
+                .into_iter()
+                .find(|doc| doc.source_ref == source.source_ref))
+        }
         "message" => message_document_by_id(storage, &source.source_id, false),
         "brief" => brief_document_by_id(storage, &source.source_id),
         "context_episode" => context_episode_document_by_id(storage, &source.source_id),
@@ -845,8 +832,7 @@ fn document_for_runtime_ref(
             &storage_agent_id(storage),
             topic,
             selector.as_ref(),
-        )
-        .map(Some),
+        ),
         RuntimeRef::WorkspaceProfile { .. } => Ok(None),
         RuntimeRef::Brief { id } => brief_document_by_id(storage, id),
         RuntimeRef::Message { id } => message_document_by_id(storage, id, any_agent_message),
@@ -870,8 +856,13 @@ fn document_for_runtime_ref(
     }
 }
 
-fn agent_memory_documents(storage: &AppStorage) -> Result<Vec<MemoryDocument>> {
-    markdown::documents(storage.data_dir(), &storage_agent_id(storage))
+fn agent_memory_documents(storage: &AppStorage) -> Result<maintenance::MarkdownProjection> {
+    let snapshot = markdown::documents(storage.data_dir(), &storage_agent_id(storage));
+    if !matches!(&snapshot, Ok(scan) if scan.failed_topics.is_empty()) {
+        // An external edit may have no outbox entry to drive another scan.
+        storage.mark_memory_index_dirty()?;
+    }
+    snapshot
 }
 
 fn semantic_brief_is_retrievable(brief: &BriefRecord) -> bool {
@@ -1072,10 +1063,6 @@ impl MaintenanceSources for RuntimeIndexSources<'_> {
     fn prepare_pending_source(&self, source: &PendingSource) -> Result<PreparedPendingSource> {
         prepare_pending_source(self.storage, source)
     }
-
-    fn markdown_documents(&self) -> Result<Vec<MemoryDocument>> {
-        agent_memory_documents(self.storage)
-    }
 }
 
 impl IndexOutbox for RuntimeDb {
@@ -1107,6 +1094,9 @@ impl IndexOutbox for RuntimeDb {
 }
 
 impl RebuildSources for RuntimeIndexSources<'_> {
+    fn markdown_documents(&self) -> Result<maintenance::MarkdownProjection> {
+        agent_memory_documents(self.storage)
+    }
     fn start(&self, agent_id: &str) -> Result<RebuildStart> {
         let runtime_db = self
             .storage

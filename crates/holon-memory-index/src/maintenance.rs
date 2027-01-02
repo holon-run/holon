@@ -41,6 +41,22 @@ pub trait RebuildSources {
     fn start(&self, agent_id: &str) -> Result<RebuildStart>;
     fn consume_initial_dirty_marker(&self, job: &RebuildJob) -> Result<()>;
     fn read_page(&self, page: RebuildPage<'_>) -> Result<Vec<RebuildSourceRecord>>;
+    fn markdown_documents(&self) -> Result<MarkdownProjection>;
+}
+
+#[derive(Default)]
+pub struct MarkdownProjection {
+    pub documents: Vec<MemoryDocument>,
+    pub failed_topics: BTreeSet<String>,
+}
+
+impl MarkdownProjection {
+    pub fn failed(&self, source_ref: &str) -> bool {
+        source_ref
+            .strip_prefix("agent_memory:")
+            .and_then(|suffix| suffix.split(':').next())
+            .is_some_and(|topic| self.failed_topics.contains(topic))
+    }
 }
 
 enum RebuildAdvance {
@@ -77,7 +93,6 @@ pub trait MaintenanceSources: RebuildSources {
     fn indexes_dir(&self) -> &Path;
     fn open_outbox(&self) -> Result<Option<impl IndexOutbox>>;
     fn prepare_pending_source(&self, source: &PendingSource) -> Result<PreparedPendingSource>;
-    fn markdown_documents(&self) -> Result<Vec<MemoryDocument>>;
 }
 
 #[derive(Default)]
@@ -136,6 +151,7 @@ impl IndexStore {
         for agent_id in candidates {
             if is_dirty(indexes_dir, &agent_id)
                 || !self.has_backfill_checkpoints_for_agent(&agent_id)?
+                || self.has_stale_source_states_for_agent(&agent_id)?
             {
                 needing.push(agent_id);
             }
@@ -338,12 +354,38 @@ impl IndexStore {
             return Ok(0);
         }
         let source_kind = source_kinds[job.source_kind_index];
-        let records = sources.read_page(RebuildPage {
+        let page = RebuildPage {
             source_kind,
             cursor: &job.source_cursor,
             document_offset: job.source_offset,
             limit: slice_limit,
-        })?;
+        };
+        let records = if source_kind == "agent_memory_markdown" {
+            let mut snapshot = sources.markdown_documents()?;
+            if !snapshot.failed_topics.is_empty() {
+                self.protect_failed_markdown_topics(&job.agent_id, &snapshot)?;
+            }
+            snapshot
+                .documents
+                .sort_by(|left, right| left.source_ref.cmp(&right.source_ref));
+            snapshot
+                .documents
+                .into_iter()
+                .filter(|doc| {
+                    doc.source_ref.as_str() > page.cursor
+                        || (page.document_offset > 0 && doc.source_ref == page.cursor)
+                })
+                .take(page.limit)
+                .map(|document| RebuildSourceRecord {
+                    cursor: document.source_ref.clone(),
+                    documents: vec![document],
+                    document_offset: 0,
+                    total_documents: 1,
+                })
+                .collect()
+        } else {
+            sources.read_page(page)?
+        };
         if records.is_empty() {
             let next_index = job.source_kind_index + 1;
             let phase = if next_index >= source_kinds.len() {

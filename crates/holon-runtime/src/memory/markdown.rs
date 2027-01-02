@@ -4,17 +4,18 @@ mod sections;
 
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::Result;
 use holon_agent_templates::templates::{MEMORY_OPERATOR_INITIAL, MEMORY_SELF_INITIAL};
 use holon_domain::runtime_ref::AgentMemorySelector;
 use holon_memory_index::{projection::agent_memory_markdown_document, MemoryDocument};
 use serde_json::json;
 
-use reader::{Directory, Source};
+use holon_memory_index::maintenance::MarkdownProjection;
+use reader::{Directory, ReadOutcome, Source};
 use sections::{blocks, Block, Part};
 
 const MAX_MEMORY_TOPIC_FILES: usize = 32;
@@ -108,7 +109,7 @@ impl Topic<'_> {
 
 #[derive(Default)]
 struct Projection {
-    documents: Vec<MemoryDocument>,
+    snapshot: MarkdownProjection,
     chars: usize,
     quota: Option<&'static str>,
 }
@@ -124,7 +125,7 @@ impl Projection {
             }
             let parts = block.parts();
             for (i, part) in parts.iter().enumerate() {
-                if self.documents.len() == MAX_MEMORY_TOTAL_CHUNKS {
+                if self.snapshot.documents.len() == MAX_MEMORY_TOTAL_CHUNKS {
                     self.quota = Some("total_chunks");
                     return false;
                 }
@@ -134,7 +135,7 @@ impl Projection {
                     self.quota = Some("total_indexed_chars");
                     return false;
                 }
-                self.documents.push(doc);
+                self.snapshot.documents.push(doc);
                 self.chars += chars;
             }
         }
@@ -150,8 +151,18 @@ fn scan(directory: &Directory, agent_id: &str) -> Result<Projection> {
     };
     let mut files = 0;
     for name in &topics {
-        let Some(source) = directory.read(name)? else {
-            continue;
+        let source = match directory.read(name, true) {
+            Ok(ReadOutcome::Found(source)) => source,
+            Ok(ReadOutcome::Missing) => continue,
+            Ok(ReadOutcome::Oversized) => {
+                projection.quota = Some("file_bytes");
+                continue;
+            }
+            Err(error) => {
+                tracing::warn!(agent_id, topic = name, %error, "preserving unreadable curated memory for retry");
+                projection.snapshot.failed_topics.insert(name.clone());
+                continue;
+            }
         };
         if source.text.trim().is_empty()
             || matches!(
@@ -182,29 +193,31 @@ fn mark_partial(document: &mut MemoryDocument, reason: &str) {
     document.metadata["quota_reason"] = json!(reason);
 }
 
-pub(super) fn documents(home: &Path, agent_id: &str) -> Result<Vec<MemoryDocument>> {
-    let Some(directory) = Directory::open(home)? else {
-        return Ok(Vec::new());
+// A live lookup consults the last scan's advisory coverage without reading siblings.
+static COVERAGE: std::sync::LazyLock<Mutex<HashMap<PathBuf, &'static str>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(super) fn documents(home: &Path, agent_id: &str) -> Result<MarkdownProjection> {
+    let mut projection = match Directory::open(home)? {
+        Some(directory) => scan(&directory, agent_id)?,
+        None => Projection::default(),
     };
-    let mut projection = scan(&directory, agent_id)?;
-    static WARNED: std::sync::LazyLock<Mutex<HashMap<String, &'static str>>> =
-        std::sync::LazyLock::new(Default::default);
-    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut warned = COVERAGE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(reason) = projection.quota {
-        if warned.insert(agent_id.to_owned(), reason) != Some(reason) {
+        if warned.insert(home.to_owned(), reason) != Some(reason) {
             tracing::warn!(
                 agent_id,
                 quota_reason = reason,
                 "curated memory index coverage is partial"
             );
         }
-        for document in &mut projection.documents {
+        for document in &mut projection.snapshot.documents {
             mark_partial(document, reason);
         }
     } else {
-        warned.remove(agent_id);
+        warned.remove(home);
     }
-    Ok(projection.documents)
+    Ok(projection.snapshot)
 }
 
 pub(super) fn get(
@@ -212,26 +225,25 @@ pub(super) fn get(
     agent_id: &str,
     name: &str,
     selector: Option<&AgentMemorySelector>,
-) -> Result<MemoryDocument> {
-    let hint = format!("Missing or ambiguous curated memory: re-run MemorySearch, deduplicate headings or read agent_memory:{name}");
-    let directory = Directory::open(home)?.context(hint.clone())?;
-    let source = directory.read(name)?.context(hint.clone())?;
+) -> Result<Option<MemoryDocument>> {
+    let Some(directory) = Directory::open(home)? else {
+        return Ok(None);
+    };
+    let ReadOutcome::Found(source) = directory.read(name, false)? else {
+        return Ok(None);
+    };
     let Some(mut document) = (Topic {
         agent_id,
         name,
         source: &source,
     })
     .resolve(selector) else {
-        bail!("{hint}");
+        return Ok(None);
     };
-    // Index coverage is advisory. An unrelated file's I/O error must not
-    // prevent reading a validated live source.
-    if let Ok(Projection {
-        quota: Some(reason),
-        ..
-    }) = scan(&directory, agent_id)
-    {
+    if source.text.len() as u64 > reader::MAX_SCAN_BYTES {
+        mark_partial(&mut document, "file_bytes");
+    } else if let Some(reason) = COVERAGE.lock().unwrap_or_else(|e| e.into_inner()).get(home) {
         mark_partial(&mut document, reason);
     }
-    Ok(document)
+    Ok(Some(document))
 }

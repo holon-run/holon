@@ -18,11 +18,16 @@ impl Fence {
     /// True for delimiters as well as their contents. A short or mismatched
     /// delimiter cannot close a longer fence.
     fn consume(&mut self, line: &str) -> bool {
-        let line = line.trim_start();
+        let unindented = line.trim_start_matches(' ');
+        if line.len() - unindented.len() > 3 {
+            return self.0.is_some();
+        }
+        let line = unindented;
         if let Some(marker @ ('`' | '~')) = line.chars().next() {
             let width = line.chars().take_while(|c| *c == marker).count();
             if width >= 3 {
                 match self.0 {
+                    None if marker == '`' && line[width..].contains('`') => return false,
                     None => self.0 = Some((marker, width)),
                     Some((open, min))
                         if marker == open && width >= min && line[width..].trim().is_empty() =>
