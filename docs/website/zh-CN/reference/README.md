@@ -85,6 +85,30 @@ order: 40
   Holon 的配置文件、配置键、凭据、环境变量与诊断。
   <!-- mdorigin:index kind=article -->
 
+- [配置：模型与提供商](./configuration-models.md)
+  模型路由、提供商设置与 OAuth 登录、模型编目覆盖，以及 Agent 级模型选择。
+  <!-- mdorigin:index kind=article -->
+
+- [配置：凭据](./configuration-credentials.md)
+  凭据 profile、CLI 导入、OAuth 登录凭据与提供商环境变量。
+  <!-- mdorigin:index kind=article -->
+
+- [配置：安全与 HTTP](./configuration-security.md)
+  控制平面 API 的身份认证、会话生命周期、CORS 与来源保护，以及 HTTP 寻址。
+  <!-- mdorigin:index kind=article -->
+
+- [配置：连接器](./configuration-connectors.md)
+  连接器实例、Agent 访问授权与旧版绑定配置迁移。
+  <!-- mdorigin:index kind=article -->
+
+- [配置：运行时](./configuration-runtime.md)
+  Daemon 存储、保留策略、资源限制、可观测性、TUI 与 Web 工具设置。
+  <!-- mdorigin:index kind=article -->
+
+- [配置：Agent](./configuration-agents.md)
+  Agent 执行控制、模板源、Decision 子系统、子 Agent 维护与 ACP 托管代理。
+  <!-- mdorigin:index kind=article -->
+
 - [HTTP 控制平面](./http-control-plane.md)
   如何理解 Holon 的无头集成接口。
   <!-- mdorigin:index kind=article -->
