@@ -36,7 +36,7 @@ baselines are refreshed from source instead of edited here.
 |---|---|---|
 | `cli.md` | `holon --help` | regenerate when the command tree changes |
 | `configuration.md` | `holon config schema`, `holon config list` | re-verify when config keys change |
-| `http-control-plane.md` | Axum route tree, OpenAPI 3.1 schema (`openapi.json`) | re-verify when routes or payloads change |
+| `http-control-plane.md`, `http-control-plane-*.md` | Axum route tree, OpenAPI 3.1 schema (`openapi.json`) | re-verify when routes or payloads change |
 | `models.md` | generated from `crates/holon-model-catalog/src/lib.rs` | `cargo run --bin holon-docgen -- models > docs/website/reference/models.md`, then `python3 docs/website/.tools/sync-generated-pages.py` |
 | `*-inventory.md`, `*-inventory.json` | generated JSON baselines | `make snapshots-refresh`, then review the diff |
 
@@ -111,7 +111,35 @@ baselines are refreshed from source instead of edited here.
   <!-- mdorigin:index kind=article -->
 
 - [HTTP control plane](./http-control-plane.md)
-  How to think about Holon's headless integration surface.
+  Find HTTP endpoints by task and check authentication requirements and trust boundaries.
+  <!-- mdorigin:index kind=article -->
+
+- [HTTP: Agents](./http-control-plane-agents.md)
+  HTTP endpoints for inspecting agents, reading briefs and event streams, and creating, repairing, or deleting agents.
+  <!-- mdorigin:index kind=article -->
+
+- [HTTP: Messages, queues, and operator bindings](./http-control-plane-messages.md)
+  HTTP endpoints for public enqueue, prompts, send and invoke, cross-node delivery, queue operations, message shapes, and operator transport bindings.
+  <!-- mdorigin:index kind=article -->
+
+- [HTTP: Tasks, work items, and timers](./http-control-plane-tasks.md)
+  HTTP endpoints for command tasks, durable work items, and agent timers.
+  <!-- mdorigin:index kind=article -->
+
+- [HTTP: Inbox, webhooks, and callbacks](./http-control-plane-inbox.md)
+  HTTP endpoints for the agent Event Inbox, inbox webhooks, MCP subscriptions, and webhook or callback wakeups.
+  <!-- mdorigin:index kind=article -->
+
+- [HTTP: Connectors and authorization](./http-control-plane-connectors.md)
+  HTTP endpoints for connector packages and instances, OAuth authorization flows, pooled MCP sessions, and agent connector bindings.
+  <!-- mdorigin:index kind=article -->
+
+- [HTTP: Workspaces, worktrees, and desktop integration](./http-control-plane-workspace.md)
+  HTTP endpoints for agent workspaces, managed Git worktrees, file reference resolution, and desktop integration.
+  <!-- mdorigin:index kind=article -->
+
+- [HTTP: Runtime, models, ACP, and Local Apps](./http-control-plane-runtime.md)
+  HTTP endpoints for runtime health, configuration, diagnostics, models, ACP controls, and Local Apps.
   <!-- mdorigin:index kind=article -->
 
 - [API contract inventory](./api-contract-inventory.md)

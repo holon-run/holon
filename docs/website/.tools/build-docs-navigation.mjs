@@ -231,6 +231,13 @@ const REFERENCE_SUBGROUPS = [
     zh: "控制平面与契约清单",
     slugs: new Set([
       "http-control-plane",
+      "http-control-plane-agents",
+      "http-control-plane-messages",
+      "http-control-plane-tasks",
+      "http-control-plane-inbox",
+      "http-control-plane-connectors",
+      "http-control-plane-workspace",
+      "http-control-plane-runtime",
       "api-contract-inventory",
       "model-tool-schema-inventory",
       "runtime-status-enum-inventory",

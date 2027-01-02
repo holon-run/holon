@@ -35,7 +35,7 @@ order: 40
 |---|---|---|
 | `cli.md` | `holon --help` | 命令树变化时重新生成 |
 | `configuration.md` | `holon config schema`、`holon config list` | 配置键变化时重新核对 |
-| `http-control-plane.md` | Axum 路由树、OpenAPI 3.1 schema（`openapi.json`） | 路由或载荷变化时重新核对 |
+| `http-control-plane.md`, `http-control-plane-*.md` | Axum 路由树、OpenAPI 3.1 schema（`openapi.json`） | 路由或载荷变化时重新核对 |
 | `models.md` | 由 `crates/holon-model-catalog/src/lib.rs` 生成 | `cargo run --bin holon-docgen -- models > docs/website/reference/models.md`，再执行 `python3 docs/website/.tools/sync-generated-pages.py` |
 | `*-inventory.md`、`*-inventory.json` | 生成的 JSON 基线 | `make snapshots-refresh`，然后审查差异 |
 
@@ -110,7 +110,35 @@ order: 40
   <!-- mdorigin:index kind=article -->
 
 - [HTTP 控制平面](./http-control-plane.md)
-  如何理解 Holon 的无头集成接口。
+  按任务查找 HTTP 端点，核对认证要求与信任边界。
+  <!-- mdorigin:index kind=article -->
+
+- [HTTP：Agent](./http-control-plane-agents.md)
+  查询 Agent 状态、简报与事件流，以及创建、修复与删除 Agent 的 HTTP 端点。
+  <!-- mdorigin:index kind=article -->
+
+- [HTTP：消息、队列与操作者绑定](./http-control-plane-messages.md)
+  公共入队、prompt、send、invoke、跨节点投递、队列操作、消息结构与操作者传输绑定的 HTTP 端点。
+  <!-- mdorigin:index kind=article -->
+
+- [HTTP：任务、工作项与定时器](./http-control-plane-tasks.md)
+  管理命令任务、持久工作项与 Agent 定时器的 HTTP 端点。
+  <!-- mdorigin:index kind=article -->
+
+- [HTTP：收件箱、Webhook 与回调](./http-control-plane-inbox.md)
+  管理 Agent Event Inbox、收件箱 Webhook、MCP 订阅及 Webhook 或回调唤醒的 HTTP 端点。
+  <!-- mdorigin:index kind=article -->
+
+- [HTTP：连接器与授权](./http-control-plane-connectors.md)
+  管理连接器包与实例、OAuth 授权流程、MCP 会话池以及 Agent 连接器绑定的 HTTP 端点。
+  <!-- mdorigin:index kind=article -->
+
+- [HTTP：工作区、工作树与桌面集成](./http-control-plane-workspace.md)
+  管理 Agent 工作区、受管 Git 工作树、文件引用解析与桌面集成的 HTTP 端点。
+  <!-- mdorigin:index kind=article -->
+
+- [HTTP：运行时、模型、ACP 与 Local Apps](./http-control-plane-runtime.md)
+  管理运行时健康检查、配置与诊断、模型目录与覆盖、ACP 控制以及 Local Apps 的 HTTP 端点。
   <!-- mdorigin:index kind=article -->
 
 - [API 契约清单](./api-contract-inventory.md)
