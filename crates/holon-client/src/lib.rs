@@ -415,85 +415,112 @@ fn runtime_domain_token(domain: RuntimeErrorDomain) -> &'static str {
     }
 }
 
-fn known_public_deletion_display_for_code(
-    code: &str,
-) -> Option<(&'static str, Option<&'static str>)> {
+fn known_public_deletion_message_for_code(code: &str) -> Option<&'static str> {
     match code {
-        "runtime_db_outcome_unknown" => Some((
-            "runtime database operation outcome is unknown",
-            Some("reconcile whether the operation already took effect before resubmitting"),
-        )),
-        "runtime_db_busy" => Some((
-            "runtime database is temporarily busy",
-            Some("retry the operation after the confirmed rollback"),
-        )),
-        "runtime_db_locked" => Some((
-            "runtime database is locked",
-            Some("inspect the original operation's transaction outcome before retrying"),
-        )),
-        "runtime_db_full" => Some((
-            "runtime database is full",
-            Some("free disk space before retrying"),
-        )),
-        "runtime_db_constraint" => Some(("runtime database constraint failed", None)),
-        "runtime_db_readonly" => Some((
-            "runtime database is read-only",
-            Some("check database file and directory permissions"),
-        )),
-        "runtime_db_corrupt" => Some((
-            "runtime database integrity error",
-            Some("preserve database files and perform offline recovery"),
-        )),
-        "runtime_db_io_error" => Some((
-            "runtime database I/O error",
-            Some("check storage availability and inspect transaction outcome before retrying"),
-        )),
-        "runtime_db_aborted" => Some(("runtime database operation aborted", None)),
-        "runtime_db_quarantined" => Some((
-            "runtime database is quarantined",
-            Some("preserve database sidecars and perform offline recovery"),
-        )),
-        "runtime_db_error" => Some(("runtime database operation failed", None)),
-        "agent_mutation_busy" => Some((
-            "target agent mutation owner is temporarily busy",
-            Some("retry the request"),
-        )),
-        "agent_mutation_owner_replaced" => Some((
-            "target agent mutation owner was replaced",
-            Some("retry the request"),
-        )),
-        "agent_reconciliation_pending" => Some((
-            "target agent is awaiting reconciliation of a prior mutation",
-            Some("retry after reconciliation completes"),
-        )),
-        "runtime_commit_outcome_unknown" => Some((
-            "prior runtime mutation commit outcome is unknown",
-            Some("inspect current deletion status before resubmitting"),
-        )),
-        "runtime_post_commit_publication_failed" => Some((
-            "runtime mutation committed but derived publication failed",
-            Some("inspect current deletion status before resubmitting"),
-        )),
-        "runtime_invariant_violation" => Some((
-            "runtime invariant check failed",
-            Some("do not blindly retry; inspect agent state and recover"),
-        )),
-        "runtime_host_unavailable" => Some(("runtime host is no longer available", None)),
-        "runtime_task_cancelled" | "runtime_task_panicked" => Some((
-            "runtime background task did not complete",
-            Some("inspect current deletion status before resubmitting"),
-        )),
-        "agent_quarantined" => Some((
-            "target agent is temporarily unavailable",
-            Some("inspect agent quarantine state before retrying"),
-        )),
-        "io_error" => Some(("I/O operation failed", None)),
+        "runtime_db_outcome_unknown" => Some("runtime database operation outcome is unknown"),
+        "runtime_db_busy" => Some("runtime database is temporarily busy"),
+        "runtime_db_locked" => Some("runtime database is locked"),
+        "runtime_db_full" => Some("runtime database is full"),
+        "runtime_db_constraint" => Some("runtime database constraint failed"),
+        "runtime_db_readonly" => Some("runtime database is read-only"),
+        "runtime_db_corrupt" => Some("runtime database integrity error"),
+        "runtime_db_io_error" => Some("runtime database I/O error"),
+        "runtime_db_aborted" => Some("runtime database operation aborted"),
+        "runtime_db_quarantined" => Some("runtime database is quarantined"),
+        "runtime_db_error" => Some("runtime database operation failed"),
+        "agent_mutation_busy" => Some("target agent mutation owner is temporarily busy"),
+        "agent_mutation_owner_replaced" => Some("target agent mutation owner was replaced"),
+        "agent_reconciliation_pending" => {
+            Some("target agent is awaiting reconciliation of a prior mutation")
+        }
+        "runtime_commit_outcome_unknown" => {
+            Some("prior runtime mutation commit outcome is unknown")
+        }
+        "runtime_post_commit_publication_failed" => {
+            Some("runtime mutation committed but derived publication failed")
+        }
+        "runtime_invariant_violation" => Some("runtime invariant check failed"),
+        "runtime_host_unavailable" => Some("runtime host is no longer available"),
+        "runtime_task_cancelled" | "runtime_task_panicked" => {
+            Some("runtime background task did not complete")
+        }
+        "agent_quarantined" => Some("target agent is temporarily unavailable"),
+        "io_error" => Some("I/O operation failed"),
+        _ => None,
+    }
+}
+
+fn known_public_deletion_hint_for_code(
+    code: &str,
+    already_accepted: bool,
+    proven_not_accepted: bool,
+    proven_not_accepted_and_rolled_back: bool,
+) -> Option<&'static str> {
+    match code {
+        "runtime_db_outcome_unknown" => Some(if already_accepted {
+            "inspect current deletion status; deletion was already accepted"
+        } else {
+            "reconcile whether the operation already took effect before resubmitting"
+        }),
+        "runtime_db_busy" => Some(if already_accepted {
+            "inspect current deletion status; deletion was already accepted"
+        } else if proven_not_accepted_and_rolled_back {
+            "retry the operation after the confirmed rollback"
+        } else {
+            "inspect current deletion status before retrying"
+        }),
+        "runtime_db_locked" => Some(if already_accepted {
+            "inspect current deletion status; deletion was already accepted"
+        } else {
+            "inspect the original operation's transaction outcome before retrying"
+        }),
+        "runtime_db_full" => Some(if already_accepted {
+            "free disk space and inspect current deletion status"
+        } else {
+            "free disk space and inspect current deletion status before retrying"
+        }),
+        "runtime_db_readonly" => Some("check database file and directory permissions"),
+        "runtime_db_corrupt" => Some("preserve database files and perform offline recovery"),
+        "runtime_db_io_error" => Some(if already_accepted {
+            "check storage availability and inspect current deletion status"
+        } else {
+            "check storage availability and inspect transaction outcome before retrying"
+        }),
+        "runtime_db_quarantined" => Some("preserve database sidecars and perform offline recovery"),
+        "agent_mutation_busy" | "agent_mutation_owner_replaced" => Some(if already_accepted {
+            "inspect current deletion status; deletion was already accepted"
+        } else if proven_not_accepted {
+            "retry the request"
+        } else {
+            "inspect current deletion status before retrying"
+        }),
+        "agent_reconciliation_pending" => Some(if already_accepted || !proven_not_accepted {
+            "inspect current deletion status after reconciliation completes"
+        } else {
+            "retry after reconciliation completes"
+        }),
+        "runtime_commit_outcome_unknown"
+        | "runtime_post_commit_publication_failed"
+        | "runtime_task_cancelled"
+        | "runtime_task_panicked" => Some(if already_accepted {
+            "inspect current deletion status; deletion was already accepted"
+        } else {
+            "inspect current deletion status before resubmitting"
+        }),
+        "runtime_invariant_violation" => {
+            Some("do not blindly retry; inspect agent state and recover")
+        }
+        "agent_quarantined" => Some(if already_accepted {
+            "inspect agent quarantine and current deletion status"
+        } else {
+            "inspect agent quarantine state before retrying"
+        }),
         _ => None,
     }
 }
 
 fn is_known_public_deletion_diagnostic_code(code: &str) -> bool {
-    known_public_deletion_display_for_code(code).is_some()
+    known_public_deletion_message_for_code(code).is_some()
         || matches!(
             code,
             "agent_deleting"
@@ -520,18 +547,36 @@ impl LocalHttpError {
     }
 
     /// Return a copy whose human-readable `message`, `code`, and `hint` are
-    /// restricted to known static summaries and static recovery hints, preventing
-    /// raw SQL, paths, credentials, error chains, or poisoned server error codes
-    /// from being printed to CLI stderr on public non-force deletion failures.
+    /// restricted to known static summaries and context-consistent static
+    /// recovery hints, preventing raw SQL, paths, credentials, error chains,
+    /// poisoned server error codes, or misleading rollback/resubmit prompts on
+    /// already-accepted deletions.
     pub fn with_sanitized_public_deletion_display(&self) -> Self {
         let mut sanitized = self.clone();
+        let deletion_accepted = self.context.get("deletion_accepted").map(String::as_str);
+        let persistence_certainty = self
+            .context
+            .get("persistence_certainty")
+            .or_else(|| self.context.get("certainty"))
+            .map(String::as_str);
+        let already_accepted = deletion_accepted == Some("accepted")
+            || self.context.get("commit_state").map(String::as_str) == Some("committed");
+        let proven_not_accepted = !already_accepted && deletion_accepted == Some("not_accepted");
+        let proven_not_accepted_and_rolled_back =
+            proven_not_accepted && persistence_certainty == Some("definitely_not_committed");
         match self
             .code
             .as_deref()
             .map(str::trim)
-            .and_then(|code| known_public_deletion_display_for_code(code).map(|info| (code, info)))
+            .and_then(|code| known_public_deletion_message_for_code(code).map(|msg| (code, msg)))
         {
-            Some((known_code, (safe_message, safe_hint))) => {
+            Some((known_code, safe_message)) => {
+                let safe_hint = known_public_deletion_hint_for_code(
+                    known_code,
+                    already_accepted,
+                    proven_not_accepted,
+                    proven_not_accepted_and_rolled_back,
+                );
                 sanitized.code = Some(known_code.to_owned());
                 sanitized.message = safe_message.to_owned();
                 sanitized.hint = safe_hint.map(ToOwned::to_owned);

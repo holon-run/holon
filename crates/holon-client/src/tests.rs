@@ -1089,27 +1089,55 @@ fn local_http_error_captures_request_id_and_formats_redacted_deletion_diagnostic
         }
     }
 
-    // Known error codes preserve static messages and static recovery guidance while
-    // dropping poisoned server-provided message/hint strings.
-    for (known_code, expected_msg, expected_hint) in [
+    // Known error codes preserve static messages and context-consistent static recovery
+    // guidance while dropping poisoned server-provided message/hint strings.
+    // 1. Pre-acceptance / unknown-acceptance codes:
+    for (known_code, accepted_ctx, certainty_ctx, expected_msg, expected_hint) in [
         (
             "runtime_db_outcome_unknown",
+            "unknown",
+            "indeterminate",
             "runtime database operation outcome is unknown",
             "reconcile whether the operation already took effect before resubmitting",
         ),
         (
             "runtime_db_locked",
+            "unknown",
+            "indeterminate",
             "runtime database is locked",
             "inspect the original operation's transaction outcome before retrying",
         ),
         (
             "agent_reconciliation_pending",
+            "not_accepted",
+            "definitely_not_committed",
             "target agent is awaiting reconciliation of a prior mutation",
             "retry after reconciliation completes",
+        ),
+        (
+            "runtime_db_busy",
+            "not_accepted",
+            "definitely_not_committed",
+            "runtime database is temporarily busy",
+            "retry the operation after the confirmed rollback",
+        ),
+        (
+            "runtime_db_busy",
+            "unknown",
+            "unknown",
+            "runtime database is temporarily busy",
+            "inspect current deletion status before retrying",
         ),
     ] {
         let mut known_err = http_err.clone();
         known_err.code = Some(known_code.to_owned());
+        known_err
+            .context
+            .insert("deletion_accepted".into(), accepted_ctx.to_owned());
+        known_err.context.remove("commit_state");
+        known_err
+            .context
+            .insert("persistence_certainty".into(), certainty_ctx.to_owned());
         known_err.message = "SELECT * FROM /var/secret/msg.db Bearer sk-msg-99".into();
         known_err.hint = Some("inspect /var/secret/hint.db with Bearer sk-hint-99".into());
         let rendered = known_err
@@ -1121,9 +1149,51 @@ fn local_http_error_captures_request_id_and_formats_redacted_deletion_diagnostic
             rendered.contains(&format!("Hint: {expected_hint}")),
             "{rendered}"
         );
+        if !(accepted_ctx == "not_accepted" && certainty_ctx == "definitely_not_committed") {
+            assert!(!rendered.contains("confirmed rollback"), "{rendered}");
+        }
         for forbidden in ["/var/secret", "Bearer", "sk-msg-99", "sk-hint-99"] {
             assert!(!rendered.contains(forbidden), "{rendered}");
         }
+    }
+
+    // 2. Post-acceptance `read_after_submit` reader timeout (`runtime_db_busy` with
+    //    `deletion_accepted=accepted`, `commit_state=committed`, `persistence_certainty=unknown`)
+    //    MUST NOT claim a rollback occurred or instruct the operator to retry/resubmit.
+    let mut accepted_busy_err = http_err.clone();
+    accepted_busy_err.code = Some("runtime_db_busy".into());
+    accepted_busy_err.retryable = Some(true);
+    accepted_busy_err
+        .context
+        .insert("deletion_stage".into(), "read_after_submit".into());
+    accepted_busy_err
+        .context
+        .insert("deletion_accepted".into(), "accepted".into());
+    accepted_busy_err
+        .context
+        .insert("commit_state".into(), "committed".into());
+    accepted_busy_err
+        .context
+        .insert("persistence_certainty".into(), "unknown".into());
+    let accepted_busy_display = accepted_busy_err
+        .with_sanitized_public_deletion_display()
+        .to_string();
+    assert!(
+        accepted_busy_display.contains("runtime database is temporarily busy [runtime_db_busy]"),
+        "{accepted_busy_display}"
+    );
+    assert!(
+        accepted_busy_display
+            .contains("Hint: inspect current deletion status; deletion was already accepted"),
+        "{accepted_busy_display}"
+    );
+    for misleading in ["rollback", "retry", "resubmit"] {
+        assert!(
+            !accepted_busy_display
+                .to_ascii_lowercase()
+                .contains(misleading),
+            "accepted deletion display must not contain {misleading:?}: {accepted_busy_display}"
+        );
     }
 
     // Poisoned / unrecognized server-controlled `code` values (both multi-word SQL/path

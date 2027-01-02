@@ -1247,6 +1247,10 @@ fn public_deletion_diagnostic_context_separates_acceptance_certainty_taxonomy_an
         unmarked_reader_desc.safe_context["operation"],
         "deletion_response.resource_counts"
     );
+    assert_eq!(
+        unmarked_reader_desc.recovery_hint.as_deref(),
+        Some("inspect current deletion status; deletion was already accepted")
+    );
 
     let post_accept_non_sqlite = attach_public_deletion_diagnostic(
         anyhow::anyhow!(

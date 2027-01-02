@@ -2020,6 +2020,26 @@ fn apply_public_deletion_diagnostic_context(
         }
     };
 
+    if diag.deletion_accepted == DeletionAcceptanceCertainty::Accepted {
+        if matches!(
+            descriptor.code.as_str(),
+            "runtime_db_busy"
+                | "runtime_db_locked"
+                | "runtime_db_outcome_unknown"
+                | "agent_mutation_busy"
+                | "agent_mutation_owner_replaced"
+                | "agent_reconciliation_pending"
+        ) {
+            descriptor.recovery_hint =
+                Some("inspect current deletion status; deletion was already accepted".into());
+        }
+    } else if descriptor.code == "runtime_db_busy"
+        && (diag.deletion_accepted != DeletionAcceptanceCertainty::NotAccepted
+            || op_persistence_certainty != "definitely_not_committed")
+    {
+        descriptor.recovery_hint = Some("inspect current deletion status before retrying".into());
+    }
+
     let sqlite_codes = resolve_deletion_sqlite_codes(error);
     let error_category = classify_public_deletion_error_category(error, sqlite_codes);
 
