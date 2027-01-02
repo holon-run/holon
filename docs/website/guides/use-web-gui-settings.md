@@ -175,11 +175,12 @@ Connector Catalog — showing the installed-package count), and **Advanced**
     connector, or grant access to all agents (`*`) or one agent. Before
     deleting a connector, check how many bindings the dialog says it will remove.
     **Access covers the whole connector.** Selecting tools or events in the
-    binding dialog does not restrict that grant. To receive events, create
-    an [Inbox subscription](connect-event-inbox.md). See
-    [Connect MCP event sources and tools](connect-mcp-event-sources.md) and
-    [Connect HTTP APIs as agent tools](connect-http-connectors.md) for transport
-    and event semantics.
+    binding dialog does not restrict that grant. To receive events, open an
+    Event Inbox subscription (see
+    [Receive external events in the Event Inbox](connect-event-inbox.md) and
+    [Connect MCP event sources and tools](connect-mcp-event-sources.md)); see
+    [Connect HTTP APIs as agent tools](connect-http-connectors.md) for HTTP API
+    tool semantics.
 - **Credentials** — create write-only credential profiles for API keys and
   tokens, basic auth, custom HTTP headers, or named fields. The list shows each
   profile's kind, non-secret metadata, and the connectors that reference it.

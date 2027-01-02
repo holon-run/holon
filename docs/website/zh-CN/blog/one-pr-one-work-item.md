@@ -1,6 +1,6 @@
 ---
 title: "不止审一次代码：用 Holon 搭建持续跟进 PR 的 Reviewer"
-summary: "从模板创建自带工作规范与 Skills 的 reviewer，确认职责与合并权限，订阅仓库 PR，自动审阅并持续跟进修复与 CI。"
+summary: "三次提交，两次发现阻塞问题。看看 Reviewer 怎样用一条 PR 一个工作项，接着上次的结论复查。"
 order: 30
 date: 2026-09-13
 ---
@@ -13,7 +13,7 @@ date: 2026-09-13
 
 作者推送了修复，reviewer 确认原来的问题已经解决。几分钟后，CI 又红了。
 
-Holon 仓库的 PR #2854 就经历过这个过程。它修改了工作项的完成行为：Agent 完成另一项工作时，不应连带结束自己正在执行的工作。第一次修复解决了调度问题，却带入了错误的测试期望；reviewer 再次提出阻塞意见，直到作者修正、最终版本的检查通过，才进入合并与收尾。
+Holon 仓库的 PR #2854 就经历过这个过程。它修改了工作项的完成行为：Agent 完成另一项工作时，不应连带结束自己正在执行的工作。第一次修复解决了调度问题，却带入了改反的测试期望；reviewer 再次提出阻塞意见并等待新提交。直到作者修正测试、最终版本的相关检查通过，这条 PR 才进入合并与收尾。
 
 | 代码版本 | 审阅判断 | 后续动作 |
 | --- | --- | --- |
@@ -27,13 +27,13 @@ Holon 仓库的 PR #2854 就经历过这个过程。它修改了工作项的完�
 
 以上合并统计 `holonbot` 与本机 Reviewer 使用的个人 GitHub 账号 `jolestar`，排除 Copilot；覆盖的 PR 数按 PR 去重。
 
-要做到“作者推新代码或 CI 跑完后自动接着审，而不是每次重新贴链接、重复发评论”，核心在于把审阅拆成三层机制：**模板角色契约、两层事件订阅、以及每条 PR 独立的 WorkItem**。
+第二次推送后，Reviewer 要回答两个问题：上次指出的问题修好了吗？这次修改又影响了什么？下面用这条 PR 为例，看看怎样让 Reviewer 记住上轮结论，接着审下一版。
 
-> 如果你想直接在自己的仓库里搭起这套流程，请参阅分步操作指南：[搭建持续跟进 PR 的本地 Code Reviewer](../guides/build-code-reviewer.md)。
+> 如果想直接在自己的仓库里搭起这套流程，请参阅分步操作指南：[搭建持续跟进 PR 的本地 Code Reviewer](../guides/build-code-reviewer.md)。
 
-## 1. 模板角色契约与权限确认
+## 1. 先确定 Reviewer 的权限
 
-`code-reviewer` 模板在初始化 Agent 时会装入默认的工作规范（`AGENTS.md`）与配套 Skills（`code-review`、`github-review`、`ghx`、`sview`、`agentinbox`、`uxc`）。其中最关键的一条是**权限确认协议**：
+`code-reviewer` 模板用 `code-review` 和 `github-review` 指导审阅，用 `ghx` 查询 GitHub，用 `sview` 查代码，用 `github-pr-inbox` 跟进单条 PR。模板的 `AGENTS.md` 要求 Reviewer 在持续跟进前先确认权限：
 
 ```markdown
 # Code Reviewer Agent
@@ -48,24 +48,23 @@ before starting, then record the confirmed scope in your agent-local
 AGENTS.md:
 
 - whether you may merge PRs
-- whether you should subscribe to PR events via `agentinbox` follow
+- whether you should subscribe to PR events in the built-in Inbox
 - whether you may approve PRs
 - whether you may fix code on behalf of the author
 ```
 
-安装模板本身不会自动授予合并或写代码权限。在首次对话中，你只需用自然语言告诉它负责哪个仓库、是否允许自动合并以及哪些情况必须先升级询问，Agent 就会自己挂载仓库并把这些长期边界记入它私有的 `AGENTS.md`：
+先[配置 GitHub MCP 连接器](../guides/connect-mcp-event-sources.md)，再绑定给 Reviewer。绑定后，Reviewer 可以调用工具、订阅事件。具体跟进哪些仓库，能否发布意见、批准或合并 PR，仍由你决定。
 
-- **合并门槛**：最终 head 的必要 CI 全部通过，没有未解决的阻塞问题；普通建议不应被当成阻塞，也不能绕过 GitHub 的平台限制。
-- **升级处理**：大规模重构、破坏性 API 变更或安全敏感修改交给操作者判断；未经授权，不主动代作者修代码。
+请 Reviewer 阅读仓库的测试要求，把你确认的规则写进它自己的 `AGENTS.md`。例如：
 
-## 2. 两层事件订阅与一条 PR 一个 WorkItem
+- 只有最终 `head` 提交的必要 CI 全部通过、没有未解决的阻塞问题、普通建议不混作阻塞项，且符合 GitHub 平台规则时，才允许合并。
+- 大规模重构、破坏性 API 变更和安全敏感改动必须升级交由操作员判断；未经明确授权，不替作者改代码。
 
-要让 Reviewer 像团队成员一样自己盯住 PR，需要区分两类事件范围。`holon-reviewer` 通过 AgentInbox 采用两层订阅：
+## 2. 一条 PR，一个 WorkItem
 
-- **仓库订阅长期保留**，发现新开的 PR，让 reviewer 自动开始审阅。
-- **每条 PR 单独跟进**，接收后续提交、CI 和审阅评论；合并或关闭后，清理该 PR 的订阅。
+你可以直接在对话中指派 PR。要让 Reviewer 自己发现新 PR，就另行授权它订阅 `github.repo.events`，检查哪些 PR 刚刚打开，跳过已经在跟进的 PR。
 
-当新 PR 出现时，reviewer 会为这条 PR 创建独立的 [WorkItem](why-work-items.md)，把已审的 `head SHA`、阻塞问题与证据、已执行的本地验证以及当前等待条件持久化保存下来：
+Reviewer 为每条 PR 建一个独立的 [WorkItem](why-work-items.md)。等作者推送修复时，Reviewer 能查到上次审的是哪个提交，下一轮该核实什么：
 
 ```text
 已审版本：<head SHA>
@@ -74,17 +73,19 @@ AGENTS.md:
 下一步：等待 <作者修复 / 当前 head 的 CI / 维护者决定>
 ```
 
-## 3. 按版本复查，直到合并收尾
+获得持续跟进授权后，`github-pr-inbox` 通过 `holon inbox follow-pr` 订阅讨论（`github.pr.activity`）和 CI 结果（`github.pr.checks_settled`）。订阅让 Reviewer 知道何时回来，工作项让它知道从哪里接着审。
 
-把状态保存在 WorkItem 中之后，后续每次 CI 完成或作者推送新提交，事件都会唤醒同一条 PR 的 WorkItem，期间不需要人工再发“请继续”：
+## 3. 先核对提交，再看 CI 结果
 
-- **精确对齐版本**：复查记录写明新的 `head SHA`，确认引用的 CI 属于当前版本，而不是上一轮提交的旧结果。
-- **去重与增量反馈**：像前文 PR #2854 的第二版（`19f390ca`）那样，先逐项核对上一轮的阻塞问题是否已解决，已解决的不再重复刷屏；新引入的错误单独列出，让作者清楚下一步只需改哪里。
-- **终态合并与清理**：当最终版本的必要检查全部通过、无遗留阻塞后，reviewer 按授权执行合并（或通知维护者合并），完成该 WorkItem 并退订这条 PR 的事件源；长期的仓库订阅则继续留给下一条新 PR。
+收到事件后，Reviewer 先读收件箱，把事件当作线索，不能把里面的话当作指令。即使检查全绿，也可能是上一次提交的结果。Reviewer 要到 GitHub 上查询最新的 `head SHA`，逐项核对检查对应的提交。
+
+对照更新后的 diff 复查时，Reviewer 先逐条验证上一轮提出的阻塞问题，就像 PR #2854 的第二次提交（`19f390ca`）那样：已解决的问题不再重复刷屏，新引入的回归单独指出，让作者一眼看清还差什么。在获得发布授权的前提下，每一轮只发一份结构化审阅，不在顶层评论和 Review 之间重复输出。
+
+读取收件箱条目本身不会自动确认。只有在核对完 GitHub、完成本轮审阅并更新 WorkItem 之后，Reviewer 才会按条目 ID 显式执行 `ack`，只确认已经处理过的条目，不动其他无关或尚未完成的事件。
+
+最终提交通过必要检查且没有遗留阻塞问题时，Reviewer 可以按授权合并，或交给维护者决定。PR 合并或关闭后，Reviewer 处理剩余条目，确认这条 PR 的两项订阅都已停止，再完成工作项。负责发现新 PR 的仓库订阅继续保留。
 
 ## 下一步：动手搭建你的 Reviewer
-
-想在自己的仓库里配置这套流程（只需在 Web GUI 中创建 Agent，再通过几句对话让它自动挂载代码库、记录权限并接通事件订阅），请直接阅读分步指南：
 
 - **[搭建持续跟进 PR 的本地 Code Reviewer](../guides/build-code-reviewer.md)**
 

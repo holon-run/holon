@@ -71,6 +71,10 @@ Use [Reference](../reference/) for complete command syntax and schemas.
 
 ## Connectors & integrations
 
+- [Receive external events in the Event Inbox](./connect-event-inbox.md)
+  Choose an MCP subscription or webhook, follow a GitHub PR, and check that your agent received the event.
+  <!-- mdorigin:index kind=article -->
+
 - [Connect MCP event sources and tools](./connect-mcp-event-sources.md)
   Register an MCP connector, grant an agent access, and subscribe to events in the built-in Inbox. Call tools without exposing credentials.
   <!-- mdorigin:index kind=article -->
@@ -93,10 +97,6 @@ Use [Reference](../reference/) for complete command syntax and schemas.
 
 - [Wake Holon Agents on Web Page Changes with Self-Hosted changedetection.io](./changedetection-webhook-setup.md)
   Monitor web pages with self-hosted changedetection.io and wake Holon agents via webhook callbacks when changes are detected: Docker deployment, watch and notification configuration, and end-to-end verification.
-  <!-- mdorigin:index kind=article -->
-
-- [Unify external notifications and async events with Agent Inbox (Legacy)](./connect-event-inbox.md)
-  Maintain an existing @holon-run/agentinbox deployment. For new setups, use Holon's built-in Inbox with MCP connectors or webhooks.
   <!-- mdorigin:index kind=article -->
 
 ## Workspaces & development

@@ -298,15 +298,15 @@ holon onboard && holon daemon start
 <img class="home-reading-card__cover home-reading-card__cover--diagram" src="/assets/event-mcp-agent-loop-zh.svg" width="1000" height="436" alt="" loading="lazy" decoding="async">
 <span class="home-reading-card__category">01 · 架构设计</span>
 <h3>补齐 Agent 连接外部世界的另一半：从主动调工具到持续接事件</h3>
-<p>一个 PR 收到多条评审意见、十几项 CI 陆续跑完，什么时候该叫醒 Agent？解析内置连接器与 Event Inbox 的合并唤醒闭环。</p>
+<p>四条评论，十二项 CI 检查。什么时候该唤醒 Agent？回复前为什么还要查一次 GitHub？</p>
 <span class="home-reading-card__cta">阅读架构解析 →</span>
 </a>
 <a class="home-reading-card" href="/zh-CN/blog/one-pr-one-work-item">
 <img class="home-reading-card__cover" src="/assets/continuous-pr-reviewer-cover.webp" width="1600" height="900" alt="" loading="lazy" decoding="async">
 <span class="home-reading-card__category">02 · 持续工作流</span>
 <h3>不止审一次代码：搭建持续跟进 PR 的 Reviewer</h3>
-<p>从 code-reviewer 模板起步，约定职责与合并确认门槛，让同一个 Reviewer 持续跟进修订与 CI 直至合并。</p>
-<span class="home-reading-card__cta">配置持续审阅 →</span>
+<p>三次提交，两次发现阻塞问题。看看 Reviewer 怎样用一条 PR 一个工作项，接着上次的结论复查。</p>
+<span class="home-reading-card__cta">阅读案例 →</span>
 </a>
 <a class="home-reading-card" href="/zh-CN/blog/agents-in-a-small-team">
 <img class="home-reading-card__cover" src="/assets/team-shared-agents-cover.webp" width="1536" height="1024" alt="" loading="lazy" decoding="async">

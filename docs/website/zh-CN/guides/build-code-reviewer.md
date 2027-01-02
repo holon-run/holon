@@ -9,7 +9,7 @@ order: 88
 本指南演示如何基于 `code-reviewer` 模板搭建一个常驻的 GitHub Pull Request 审阅 Agent：你只需在 Web GUI 中创建 Agent，随后通过日常对话让它自己挂载代码仓库、记录审阅与合并边界、接通事件订阅，并在每次新提交或 CI 更新时自动复查。
 
 - 如果你只需要对单个 PR 执行一次命令行审阅，请使用[使用 `holon solve` 运行 GitHub 任务](./run-github-task.md)。
-- 如果你想先看这种模式在真实仓库中的运行效果（例如 PR #2854 的多轮复查过程与三个月 95% 的 PR 覆盖率），请参阅博客[《不止审一次代码：用 Holon 搭建持续跟进 PR 的 Reviewer》](../blog/one-pr-one-work-item.md)。
+- 想看看作者多次提交修复后，Reviewer 怎样复查？可以读读 [PR #2854 的审阅过程](../blog/one-pr-one-work-item.md)。
 
 ## 开始之前
 
@@ -100,7 +100,7 @@ order: 88
   - `github.pr.checks_settled`（`poll` 交付、`coalesced` 策略、终态 retire），用于收敛后的 CI 结果；
 - 被唤醒后读取待处理收件箱条目，先核对 GitHub 当前状态再行动，按条 ACK 已处理条目，并在 PR 合并或关闭后 retire 或移除临时订阅。
 
-> **范围**：`github-pr-inbox` 一次只跟进一条 PR，不会发现仓库里新开的 PR。新 PR 需要在对话中逐条指派，或接入单独授权的 external event source 才能实现仓库级新 PR 发现。
+**想让 Reviewer 自己发现新 PR？** `follow-pr` 需要指定 PR 编号。你可以在对话中逐条指派，也可以在 GitHub 连接器上授权 `github.repo.events`，为目标仓库[单独创建订阅](./connect-mcp-event-sources.md)。例如，订阅 `owner/repo` 时填入 `{"repo":"owner/repo","eventTypes":["PullRequestEvent"]}`。让 Reviewer 核对哪些 PR 是新开的，遇到已经在跟进的 PR 就沿用原来的工作项。
 
 ### 5. 验证自动复查与合并收尾
 
@@ -117,7 +117,7 @@ order: 88
 遇到异常时，优先在对话中直接让 `reviewer` 自检：
 
 - **跟进中的 PR 有了新评论或 CI 结果，但 reviewer 没有醒来**：
-  在对话中发送：“请运行 holon inbox status，检查 connector access 以及这条 PR 的 github.pr.activity 与 github.pr.checks_settled 订阅状态，并报告缺失的 connector access 或已暂停的订阅。”（仅有 connector access 不会自动投递事件，且内置 `github-pr-inbox` 路径只覆盖单条 PR；新开的 PR 需要逐条指派，或通过单独授权的 external event source 路由。）
+  在对话中发送：“请运行 holon inbox status，检查连接器访问权限和这条 PR 的 github.pr.activity 与 github.pr.checks_settled 订阅。告诉我缺少哪些权限，哪些订阅已暂停。”
 - **作者推了新代码，但审阅仍引用旧的 CI 结果**：
   在对话中发送：“请重新核对这条 PR 的最新 head SHA 以及对应版本的 CI 状态。”
 - **想调整审阅松紧度或收回自动合并权限**：

@@ -297,16 +297,16 @@ See how bidirectional event intake prevents notification floods, how to run a co
 <a class="home-reading-card" href="/blog/from-tool-calls-to-events">
 <img class="home-reading-card__cover home-reading-card__cover--diagram" src="/assets/event-mcp-agent-loop-en.svg" width="1000" height="436" alt="" loading="lazy" decoding="async">
 <span class="home-reading-card__category">01 · ARCHITECTURE</span>
-<h3>Completing the Other Half of Agent Connectivity: From Tool Calls to Continuous Events</h3>
-<p>When a PR collects review comments and a dozen CI checks finish one after another, when should the agent wake up? Inside Holon's Connectors and Event Inbox loop.</p>
+<h3>The Other Half of Agent Connectivity: From Calling Tools to Receiving Events</h3>
+<p>Four comments, twelve CI jobs. When should the agent wake up, and why should it check GitHub again before replying?</p>
 <span class="home-reading-card__cta">Read the architecture post →</span>
 </a>
 <a class="home-reading-card" href="/blog/one-pr-one-work-item">
 <img class="home-reading-card__cover" src="/assets/continuous-pr-reviewer-cover.webp" width="1600" height="900" alt="" loading="lazy" decoding="async">
 <span class="home-reading-card__category">02 · WORKFLOW</span>
 <h3>Build a reviewer that follows PRs through</h3>
-<p>Set up the code-reviewer template, agree on merge gates, and follow revisions and CI checks through to the final merge decision.</p>
-<span class="home-reading-card__cta">Set up continuous review →</span>
+<p>Three commits, two blocking findings. See how a reviewer uses one WorkItem per PR to pick up where it left off.</p>
+<span class="home-reading-card__cta">Read the case study →</span>
 </a>
 <a class="home-reading-card" href="/blog/agents-in-a-small-team">
 <img class="home-reading-card__cover" src="/assets/team-shared-agents-cover.webp" width="1536" height="1024" alt="" loading="lazy" decoding="async">

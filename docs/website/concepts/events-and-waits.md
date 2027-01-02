@@ -25,9 +25,8 @@ satisfied.
 
 An operator message can start or redirect work. A command result can resume
 work that was waiting for a test. A timer can make a scheduled check due.
-External events can announce changes outside Holon through MCP subscriptions,
-built-in Inbox webhooks, or compatibility callbacks. Agents can also enqueue
-their own follow-up work.
+External events can announce changes outside Holon through MCP subscriptions
+or built-in Inbox webhooks. Agents can also enqueue their own follow-up work.
 
 These inputs retain their origins. A timer firing is not a new human request;
 an Inbox entry or webhook does not replace the operator's scope. Scheduling
@@ -35,14 +34,13 @@ urgency and instruction authority remain separate.
 
 ## External event paths
 
-Holon receives external events through four distinct paths:
+Holon receives external events into an agent's built-in Event Inbox through two
+paths:
 
 | Path | How events enter Holon | When to use it |
 |---|---|---|
-| MCP event subscriptions | Runtime host runs a background `stream` or `poll` worker against a bound MCP connector (`io.modelcontextprotocol/events`) and commits events with checkpoints into the agent's Inbox. | Default choice when an official catalog package or MCP server provides structured feeds, replayable cursors, and matching tools. |
-| Built-in Inbox webhooks | External services POST to an agent's named capability-token Inbox webhook URL. Holon buffers payloads durably, deduplicates by delivery ID, and coalesces wakes. | Default choice for direct HTTP webhooks from CI systems, monitoring tools, or custom services without an MCP server. |
-| Direct callbacks (deprecated) | Compatibility wake route forwards into the Event Inbox ledger and asynchronous wake bridge. Legacy direct enqueue and generic webhook routes are retired. | Existing integrations during migration only. Use built-in Inbox webhooks for new HTTP webhook setups. |
-| Legacy external Agent Inbox (`@holon-run/agentinbox`) | A separate Node.js daemon hosts shared sources and sends wake signals to Holon. | Existing external-service deployments only. New setups default to Holon's built-in Inbox with MCP connectors or Inbox webhooks. |
+| MCP event subscriptions | Runtime host runs a background `stream` or `poll` worker against a bound MCP connector (`io.modelcontextprotocol/events`) and commits events with checkpoints into the agent's Inbox. | When an official catalog package or MCP server provides structured feeds, replayable cursors, and matching tools. |
+| Built-in Inbox webhooks | External services POST to an agent's named capability-token Inbox webhook URL. Holon buffers payloads durably, deduplicates by delivery ID, and coalesces wakes. | When CI systems, monitoring tools, or custom services send HTTP webhooks directly without an MCP server. |
 
 MCP event subscriptions depend on an operator-registered connector and an
 explicit agent binding, described in
@@ -54,11 +52,12 @@ Task-scoped MCP subscriptions can also retire automatically on terminal
 lifecycle events or TTL expiry, and persisted active subscriptions resume on
 daemon startup.
 
-For setup steps, see
+For setup steps, start with
+[Receive external events in the Event Inbox](../guides/connect-event-inbox.md),
+or go straight to
 [Connect MCP event sources and tools](../guides/connect-mcp-event-sources.md),
-the [official connector catalog](/connectors/),
-[Connect external events](../guides/connect-external-events.md), and
-[Unify external notifications with Agent Inbox (Legacy)](../guides/connect-event-inbox.md).
+the [official connector catalog](/connectors/), or
+[Connect external events](../guides/connect-external-events.md).
 
 <a id="the-agents-waitfor-cycle"></a>
 
@@ -109,8 +108,8 @@ delivery modes:
 
 | Mode | What the agent receives |
 |---|---|
-| `wake_hint` | A signal to recheck outside state or inspect buffered Inbox entries. The raw callback payload is not delivered as a model-visible conversation message. |
-| `enqueue_message` | A queued message carrying external content with provenance preserved (defined in the wake specification; direct HTTP enqueue callback routes have been retired in favor of durable Event Inbox buffering). |
+| `wake_hint` | A signal to recheck outside state or inspect buffered Inbox entries. Raw webhook or event payloads are not delivered as model-visible conversation messages. |
+| `enqueue_message` | A queued message carrying external content with provenance preserved, as defined in the wake specification. |
 
 Use a wake signal when the source of truth can be queried, such as CI status.
 When payload details matter, buffer them in the built-in Event Inbox through an
@@ -119,15 +118,16 @@ injecting raw HTTP bodies straight into the conversation queue. In every case,
 receiving a notification is evidence of delivery, not proof that the external
 operation succeeded.
 
-For webhook and callback setup, see
-[Connect external events](../guides/connect-external-events.md) and
+For Event Inbox and webhook setup, see
+[Receive external events in the Event Inbox](../guides/connect-event-inbox.md),
+[Connect external events](../guides/connect-external-events.md), and
 [Events and timers reference](../reference/events-and-timers.md).
 
 <a id="default-ingress-capability"></a>
 
-An agent's named Inbox webhook or default ingress capability can be reused
-across objectives. Individual WorkItems record their own waits. There is no
-need to create and revoke a webhook or callback for each ordinary wait cycle.
+An agent's named Inbox webhook can be reused across objectives. Individual
+WorkItems record their own waits. There is no need to create and revoke a
+webhook for each ordinary wait cycle.
 
 <a id="scheduled-timers"></a>
 
@@ -174,23 +174,22 @@ recovery case; see [Context continuity](./context-continuity.md).
 
 ## Access and authority
 
-Inbox webhook URLs and legacy callback URLs contain capability secrets.
-Possession allows delivering events or triggering wakes on that endpoint, so
-keep them out of public reports, chat transcripts, and source control. The URL
-does not grant the sender operator authority, and every Inbox entry or plugin
-hint remains untrusted external evidence (`integration_signal`). Rotate or
-revoke a webhook or callback URL when access should end, rather than using
-revocation as routine wait cleanup.
+Inbox webhook URLs contain capability secrets. Possession allows delivering
+events to that endpoint, so keep them out of public reports, chat transcripts,
+and source control. The URL does not grant the sender operator authority, and
+every Inbox entry or server hint remains untrusted external evidence
+(`integration_signal`). Rotate or revoke a webhook URL when access should end,
+rather than using revocation as routine wait cleanup.
 
 <a id="agent-stop-auto-revocation"></a>
 
-Stopping an agent revokes its legacy external triggers; before reconnecting a
-legacy integration, inspect the current status and replace any revoked URL.
-Deleting an agent cancels its active MCP subscription workers, and revoking
-connector access stops subscriptions that depend on that connector. See
-[Connect external events](../guides/connect-external-events.md) and
-[Events and timers reference](../reference/events-and-timers.md) for webhook
-and trigger lifecycle details.
+Stopping an agent pauses wake handling without revoking its built-in Inbox
+webhooks; revoke a webhook explicitly to stop deliveries. Deleting an agent
+removes its Inbox entries and webhooks and cancels its active MCP subscription
+workers. Revoking connector access stops subscriptions that depend on that
+connector. See [Connect external events](../guides/connect-external-events.md)
+and [Events and timers reference](../reference/events-and-timers.md) for
+lifecycle details.
 
 <a id="see-also"></a>
 
@@ -198,9 +197,9 @@ and trigger lifecycle details.
 
 - [Connectors and access](./connectors-and-access.md)
 - [Official connector catalog](/connectors/)
+- [Receive external events in the Event Inbox](../guides/connect-event-inbox.md)
 - [Connect MCP event sources and tools](../guides/connect-mcp-event-sources.md)
 - [Connect external events](../guides/connect-external-events.md)
-- [Unify external notifications with Agent Inbox (Legacy)](../guides/connect-event-inbox.md)
 - [Schedule one-time or recurring work](../guides/schedule-agent-work.md)
 - [Events and timers reference](../reference/events-and-timers.md)
 - [HTTP control plane reference](../reference/http-control-plane.md)

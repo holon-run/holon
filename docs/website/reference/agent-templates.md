@@ -113,8 +113,8 @@ license to implement features or to own releases.
   GitHub repositories, plus `ghx`, `sview`, and a pinned `mermaid-diagrams`
   skill. Polish and diagrams come after the facts are correct. The diagram
   skill covers Mermaid syntax, not a Mermaid API. For authorized single-PR
-  follow-up, use the runtime's built-in Inbox with a bound GitHub MCP
-  connector (the [`github-pr-inbox`](https://github.com/holon-run/holon/blob/main/skills/github-pr-inbox/SKILL.md)
+  follow-up, use the runtime's built-in [Event Inbox](/guides/connect-event-inbox.md)
+  with a bound GitHub MCP connector (the [`github-pr-inbox`](https://github.com/holon-run/holon/blob/main/skills/github-pr-inbox/SKILL.md)
   workflow, which is not pre-installed by this template).
 - **Verify, then write.** Correct facts against code, CLI help, and generated
   pages before polishing. If the repo has locales: English, then remove AI
@@ -254,9 +254,11 @@ deliverables without unilateral store publishing or live metadata releases.
 `community-steward` maintains contributor onboarding, community evidence,
 recurring themes, escalation queues, and periodic health briefs across
 repository material and authorized channel exports. It is read-only and
-draft-first by default: Discord and Telegram may be connected through
-`uxc` or a bound connector into the built-in Inbox, but sending, moderation,
-and channel changes require separate explicit authorization.
+draft-first by default: Discord and Telegram can be accessed through an
+authorized `uxc` interface (pre-installed from `holon-run/uxc`) or a bound
+connector with [Event Inbox](/guides/connect-event-inbox.md) subscriptions,
+but sending, moderation, and channel changes require separate explicit
+authorization.
 
 ## Security review
 
@@ -614,9 +616,10 @@ Two skill reference kinds are supported:
 Holon skills are referenced the same way as any other GitHub-hosted skill, for
 example `repo = "holon-run/holon"` and `path = "skills/ghx"`.
 
-Holon's built-in Inbox is a runtime capability, so templates do not declare it
-in `skills.toml`. For authorized single-PR follow-up over a bound GitHub MCP
-connector, Holon provides the [`github-pr-inbox`](https://github.com/holon-run/holon/blob/main/skills/github-pr-inbox/SKILL.md)
+Holon's built-in [Event Inbox](/guides/connect-event-inbox.md) is a runtime
+capability, so templates do not declare it in `skills.toml`. For authorized
+single-PR follow-up over a bound GitHub MCP connector, Holon provides the
+[`github-pr-inbox`](https://github.com/holon-run/holon/blob/main/skills/github-pr-inbox/SKILL.md)
 skill, which is pre-installed by the `code-reviewer`, `github-solver`, and
 `software-developer` templates.
 

@@ -37,6 +37,7 @@
 - [Organize Agent Roles](https://holon.run/guides/organize-agent-skills-and-roles.md): Give persistent agents separate responsibilities.
 - [Delegate Work](https://holon.run/guides/delegate-work.md): Choose a workspace, verify a child's results, and clean up.
 - [Build a Local PR Code Reviewer](https://holon.run/guides/build-code-reviewer.md): Continuous event-driven PR review with `code-reviewer`.
+- [Receive external events in the Event Inbox](https://holon.run/guides/connect-event-inbox.md): Choose an MCP subscription or webhook, follow a GitHub PR, and check delivery.
 - [Connect External Events](https://holon.run/guides/connect-external-events.md): Receive HTTP webhooks in the built-in Inbox and verify delivery.
 - [Connect MCP Event Sources and Tools](https://holon.run/guides/connect-mcp-event-sources.md): Grant connector-wide access, subscribe to selected events, and call tools through the host.
 - [Build an AgentInbox plugin](https://holon.run/guides/develop-agentinbox-plugin.md): Implement a local MCP polling server in Python and verify delivery to an agent's inbox.

@@ -32,7 +32,7 @@ order: 4
 <img src="/assets/from-tool-calls-to-events-cover.svg" width="1200" height="630" style="object-fit: cover" alt="" loading="lazy" decoding="async">
 <div><span class="blog-category">架构设计 · 2026-12-27</span>
 <h3>补齐 Agent 连接外部世界的另一半：从主动调工具到持续接事件</h3>
-<p>一个 PR 收到多条评审意见，十几项 CI 检查陆续跑完，什么时候该叫醒 Agent？从 UXC 和 AgentInbox 说起，看看 Holon 如何接收事件、合并唤醒，再让 Agent 接着干。</p>
+<p>四条评论，十二项 CI 检查。什么时候该唤醒 Agent？回复前为什么还要查一次 GitHub？</p>
 <span class="blog-read">阅读文章 <span aria-hidden="true">→</span></span></div>
 </a>
 <a class="blog-story" href="/zh-CN/blog/qwen4-local-agent-benchmark">
@@ -86,10 +86,10 @@ order: 4
 </a>
 <a class="blog-story" href="/zh-CN/blog/one-pr-one-work-item">
 <img src="/assets/continuous-pr-reviewer-cover.webp" width="1600" height="900" alt="" loading="lazy" decoding="async">
-<div><span class="blog-category">操作指南 · 2026-09-13</span>
+<div><span class="blog-category">持续工作流 · 2026-09-13</span>
 <h3>不止审一次代码：搭建持续跟进 PR 的 Reviewer</h3>
-<p>从 code-reviewer 模板开始，确认权限，订阅仓库 PR。让同一个 reviewer 跟进修订与 CI，直到可以做出合并决定。</p>
-<span class="blog-read">配置持续审阅 <span aria-hidden="true">→</span></span></div>
+<p>三次提交，两次发现阻塞问题。看看 Reviewer 怎样用一条 PR 一个工作项，接着上次的结论复查。</p>
+<span class="blog-read">阅读案例 <span aria-hidden="true">→</span></span></div>
 </a>
 <a class="blog-story" href="/zh-CN/blog/agents-in-a-small-team">
 <img src="/assets/team-shared-agents-cover.webp" width="1536" height="1024" alt="" loading="lazy" decoding="async">
@@ -124,7 +124,7 @@ order: 4
   <!-- mdorigin:index kind=article -->
 
 - [不止审一次代码：用 Holon 搭建持续跟进 PR 的 Reviewer](./one-pr-one-work-item.md)
-  从模板创建自带工作规范与 Skills 的 reviewer，确认职责与合并权限，订阅仓库 PR，自动审阅并持续跟进修复与 CI。
+  三次提交，两次发现阻塞问题。看看 Reviewer 怎样用一条 PR 一个工作项，接着上次的结论复查。
   <!-- mdorigin:index kind=article -->
 
 - [从个人 AI 工具到团队协作：一个小团队的 Agent Native 实践](./agents-in-a-small-team.md)

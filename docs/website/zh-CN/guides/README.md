@@ -66,6 +66,10 @@ order: 30
 
 ## 连接器与集成
 
+- [通过 Event Inbox 接收外部事件](./connect-event-inbox.md)
+  按来源选择 MCP 订阅或 Webhook，跟进一条 GitHub PR，检查投递并确认已处理的事件。
+  <!-- mdorigin:index kind=article -->
+
 - [接入 MCP 事件源与工具](./connect-mcp-event-sources.md)
   注册 MCP 连接器，向 Agent 授权，通过内置 Inbox 订阅事件，并在不暴露凭据的前提下调用工具。
   <!-- mdorigin:index kind=article -->
@@ -88,10 +92,6 @@ order: 30
 
 - [用自托管 changedetection.io 让网页变更唤醒 Holon agent](./changedetection-webhook-setup.md)
   自托管 changedetection.io 监控任意网页，检出变更后通过 webhook 回调唤醒 Holon agent：Docker 部署、watch 与通知配置、端到端验证，全程本地闭环。
-  <!-- mdorigin:index kind=article -->
-
-- [用外部 Agent Inbox 服务收口通知与异步事件（旧版）](./connect-event-inbox.md)
-  维护已部署的独立 @holon-run/agentinbox 服务。新部署请通过 MCP 连接器或 Webhook 将事件接入 Holon 内置 Inbox。
   <!-- mdorigin:index kind=article -->
 
 ## 工作区与开发工作流

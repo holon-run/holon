@@ -32,7 +32,7 @@ order: 4
 <img src="/assets/from-tool-calls-to-events-cover.svg" width="1200" height="630" style="object-fit: cover" alt="" loading="lazy" decoding="async">
 <div><span class="blog-category">ARCHITECTURE · 2026-12-27</span>
 <h3>The Other Half of Agent Connectivity: From Calling Tools to Receiving Events</h3>
-<p>A pull request gets several review comments and a dozen CI results. When should the agent wake up? We trace how UXC and AgentInbox became part of Holon and how the runtime batches events before resuming work.</p>
+<p>Four comments, twelve CI jobs. When should the agent wake up, and why should it check GitHub again before replying?</p>
 <span class="blog-read">Read the article <span aria-hidden="true">→</span></span></div>
 </a>
 <a class="blog-story" href="/blog/qwen4-local-agent-benchmark">
@@ -86,10 +86,10 @@ order: 4
 </a>
 <a class="blog-story" href="/blog/one-pr-one-work-item">
 <img src="/assets/continuous-pr-reviewer-cover.webp" width="1600" height="900" alt="" loading="lazy" decoding="async">
-<div><span class="blog-category">HANDS-ON GUIDE · 2026-09-13</span>
+<div><span class="blog-category">WORKFLOW · 2026-09-13</span>
 <h3>Build a reviewer that follows PRs through</h3>
-<p>Set up the code-reviewer template, agree on permissions, and subscribe to PRs. Follow revisions and CI through to the merge decision.</p>
-<span class="blog-read">Set up continuous review <span aria-hidden="true">→</span></span></div>
+<p>Three commits, two blocking findings. See how a reviewer uses one WorkItem per PR to pick up where it left off.</p>
+<span class="blog-read">Read the case study <span aria-hidden="true">→</span></span></div>
 </a>
 <a class="blog-story" href="/blog/agents-in-a-small-team">
 <img src="/assets/team-shared-agents-cover.webp" width="1536" height="1024" alt="" loading="lazy" decoding="async">
@@ -124,7 +124,7 @@ order: 4
   <!-- mdorigin:index kind=article -->
 
 - [Beyond a one-time review: build a reviewer that follows PRs with Holon](./one-pr-one-work-item.md)
-  Create a reviewer with built-in working rules and Skills, set its responsibilities and merge permissions, and have it discover PRs and follow fixes and CI updates.
+  Three commits, two blocking findings. See how a reviewer uses one WorkItem per PR to pick up where it left off.
   <!-- mdorigin:index kind=article -->
 
 - [From personal AI tools to team collaboration: an agent-native case study](./agents-in-a-small-team.md)

@@ -46,10 +46,10 @@ records any standing boundaries in its `AGENTS.md`. See
 
 After tests pass and you approve opening or updating the PR:
 
-- **Track review & CI across turns:** Ask the agent to track the PR via a
-  [long-lived WorkItem](run-long-lived-task.md) or connect GitHub events via
-  [Agent Inbox](connect-event-inbox.md) so it wakes only when reviews or CI
-  checks arrive.
+- **Track review and CI:** Once you bind a GitHub MCP connector, ask the agent
+  to use `holon inbox follow-pr` to subscribe to discussion and CI results for
+  this PR in the [Event Inbox](connect-event-inbox.md). Have it record each
+  round in a [WorkItem](run-long-lived-task.md).
 - **Verify deliverables:** Check the PR URL, head commit SHA, and local test
   output reported in the brief—do not rely on summary prose alone.
 - **Clean up after merge:** Once the PR merges, ask the agent to verify the
@@ -216,7 +216,7 @@ Report an unresolved blocker rather than claiming the issue is fixed.
 
 - [Build a local Code Reviewer that follows PRs](build-code-reviewer.md)
 - [Work with workspaces and Git worktrees](work-with-workspaces.md)
-- [Connect external events with Agent Inbox](connect-event-inbox.md)
+- [Receive external events in the Event Inbox](connect-event-inbox.md)
 - [Run a long-lived task](run-long-lived-task.md)
 - [CLI reference](../reference/cli.md)
 - [Troubleshooting](troubleshooting.md)
