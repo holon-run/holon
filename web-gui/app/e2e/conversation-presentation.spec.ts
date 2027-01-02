@@ -14,6 +14,33 @@ const activity = (index: number, summary: string): ConversationActivity => ({
   revision: 1, summary,
 });
 
+test("agent mentions switch conversations in place and preserve the sender's draft", async ({ page, context, request }, info) => {
+  const session = sessionFor(info, "mentions");
+  const control = (path: string) => `${path}?session=${encodeURIComponent(session)}`;
+  await context.addCookies([{ name: "holon_e2e_session", value: session, domain: "127.0.0.1", path: "/" }]);
+  const target = "holon-web";
+  expect((await request.post(control("/__e2e__/configure"), { data: { visibleAgentIds: [agentId, target] } })).ok()).toBe(true);
+  for (const [id, preview] of [[agentId, "请联系@agent:holon-web。"], [target, "Target conversation"]]) {
+    expect((await request.post(control("/__e2e__/conversation"), { data: {
+      agentId: id, turns: [turn(id, 1, { inputs: [{ message_id: `msg-${id}`, preview }] })],
+    } })).ok()).toBe(true);
+  }
+  await page.goto(`/agents/${agentId}/conversation`);
+  const draft = page.locator(".composer textarea");
+  await draft.fill("unsent");
+  const link = page.getByRole("link", { name: "@agent:holon-web" });
+  await expect(link).toHaveAttribute("href", `/agents/${target}/conversation`);
+  const navigations: string[] = [];
+  page.on("request", (req) => { if (req.isNavigationRequest()) navigations.push(req.url()); });
+  await link.click();
+  await expect(page.getByText("Target conversation", { exact: true })).toBeVisible();
+  await expect(draft).toHaveValue("");
+  await page.goBack();
+  await expect(link).toBeVisible();
+  await expect(draft).toHaveValue("unsent");
+  expect(navigations).toEqual([]);
+});
+
 for (const targetState of ["deleted", "replaced"] as const) {
   test(`retained parent task output does not open a ${targetState} target conversation`, async ({ page, context, request }, info) => {
     const session = sessionFor(info, "parent-task-result");

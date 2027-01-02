@@ -1962,6 +1962,7 @@ export function App() {
             key={activeAgent.id}
             agent={activeAgent}
             agents={visibleAgents}
+            onOpenAgent={navigateAgent}
             sendDisabledReason={sendDisabledReason}
             onStartAgent={management && inputStopped && !inputInitializing && rosterAgent?.id === activeAgent.id
               && rosterAgent.incarnation === activeAgent.incarnation

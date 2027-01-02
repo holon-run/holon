@@ -20,6 +20,34 @@ vi.mock("./file-references/use-references", () => ({
 }));
 
 import { MarkdownContent } from "./MarkdownContent";
+import { AgentMentionContext } from "./agent-mentions";
+
+describe("conversation agent mentions", () => {
+  const render = (text: string) => renderToStaticMarkup(
+    <AgentMentionContext.Provider value={{ ids: new Set(["holon-web", "Build_2.bot"]) }}>
+      <MarkdownContent text={text} />
+    </AgentMentionContext.Provider>,
+  );
+
+  it("links visible IDs in prose while preserving punctuation and formatting", () => {
+    const html = render("请问@agent:holon-web，**@agent:Build_2.bot** or @agent:holon-web.");
+    expect(html).toContain('请问<a href="/agents/holon-web/conversation">@agent:holon-web</a>，');
+    expect(html).toContain('<strong><a href="/agents/Build_2.bot/conversation">@agent:Build_2.bot</a></strong>');
+    expect(html).toContain("@agent:holon-web</a>.</p>");
+  });
+
+  it("leaves unknown IDs, embedded tokens, code and existing links alone", () => {
+    const html = render([
+      "@agent:holon-web-old me@agent:holon-web @@agent:holon-web /@agent:holon-web @agent:holon-web/path",
+      "`@agent:holon-web` [**@agent:holon-web**](https://example.org)",
+      "```\n@agent:holon-web\n```",
+    ].join("\n\n"));
+    expect(html).not.toContain("/agents/");
+    expect(html).toContain('href="https://example.org"');
+    expect(html).toContain("<code>@agent:holon-web</code>");
+    expect(html).toContain("@agent:holon-web-old");
+  });
+});
 
 describe("MarkdownContent GFM formatting", () => {
   it.each([

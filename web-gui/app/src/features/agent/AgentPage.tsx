@@ -17,6 +17,7 @@ import {
 import { createPortal } from "react-dom";
 
 import { ModelList } from "../../components/models/ModelList";
+import { AgentMentionContext } from "../../components/agent-mentions";
 import { modelSourceLabel } from "../../lib/model-presentation";
 import { rememberModel } from "../../lib/model-preferences";
 import { Button } from "../../components/ui/Button";
@@ -74,6 +75,7 @@ const ACP_THINKING_DEFAULT_VALUE = "__acp_default__";
 interface AgentPageProps {
   agent: AgentSummary;
   agents?: AgentSummary[];
+  onOpenAgent?: (id: string) => void;
   parentAgentId?: string;
   parentAgentName?: string;
   parentTaskId?: string;
@@ -234,6 +236,7 @@ function ComposerInputNotice({ reason, onStart }: { reason: string; onStart?: ()
 export function AgentPage({
   agent,
   agents = [],
+  onOpenAgent,
   parentAgentId,
   parentAgentName,
   parentTaskId,
@@ -488,6 +491,10 @@ export function AgentPage({
     return t(value === "default" ? "agent.speedStandard" : "agent.speedAuto");
   };
   const speedLabel = serviceTierLabel(speedValue);
+  const mentions = useMemo(() => ({
+    ids: new Set(agents.map(({ id }) => id)),
+    onOpenAgent,
+  }), [agents, onOpenAgent]);
   const activeModelOption = useMemo(() => modelCatalog.options.find((option) => option.routeRef === activeAgent.model), [activeAgent.model, modelCatalog.options]);
   const selectionLabel = selectedModelOption ? `${selectedModelOption.displayName} · ${modelSourceLabel(selectedModelOption)}` : activeAgent.modelSelection ?? activeAgent.model;
   const activeModelSupportsReasoning = activeModelOption?.supportsReasoningEffort ?? Boolean(activeAgent.modelReasoningEffort);
@@ -1170,28 +1177,30 @@ export function AgentPage({
                 />
               ) : null}
               {conversation ? (
-                <ConversationTimeline
-                  model={conversation.model}
-                  locatedAnchor={location?.kind === "ready" ? location.anchor : undefined}
-                  revealTarget={location?.kind === "ready" && location.anchor && positionedRequest !== location.requestId
-                    ? { anchor: location.anchor, turnId: location.turnId } : undefined}
-                  onOpenWorkItemId={conversation.onOpenWorkItemId}
-                  onOpenTask={onOpenTask}
-                  toolDetails={conversation.toolDetails}
-                  selectedActivityId={conversation.selectedActivityId}
-                  onLoadToolDetail={conversation.onLoadToolDetail}
-                  onInspectActivity={conversation.onInspectActivity}
-                  onLoadMessageText={conversation.onLoadMessageText}
-                  onLoadBrief={conversation.onLoadBrief}
-                  onLoadDetail={conversation.onLoadDetail}
-                  onLoadOlderActivities={conversation.onLoadOlderActivities}
-                  onRetry={conversation.onRetry}
-                  onPreviewTurnDeletion={conversation.onPreviewTurnDeletion}
-                  onDeleteTurnContent={conversation.onDeleteTurnContent}
-                  briefRecord={conversation.briefRecord}
-                  briefLoadState={conversation.briefLoadState}
-                  detailLoadState={conversation.detailLoadState}
-                />
+                <AgentMentionContext.Provider value={mentions}>
+                  <ConversationTimeline
+                    model={conversation.model}
+                    locatedAnchor={location?.kind === "ready" ? location.anchor : undefined}
+                    revealTarget={location?.kind === "ready" && location.anchor && positionedRequest !== location.requestId
+                      ? { anchor: location.anchor, turnId: location.turnId } : undefined}
+                    onOpenWorkItemId={conversation.onOpenWorkItemId}
+                    onOpenTask={onOpenTask}
+                    toolDetails={conversation.toolDetails}
+                    selectedActivityId={conversation.selectedActivityId}
+                    onLoadToolDetail={conversation.onLoadToolDetail}
+                    onInspectActivity={conversation.onInspectActivity}
+                    onLoadMessageText={conversation.onLoadMessageText}
+                    onLoadBrief={conversation.onLoadBrief}
+                    onLoadDetail={conversation.onLoadDetail}
+                    onLoadOlderActivities={conversation.onLoadOlderActivities}
+                    onRetry={conversation.onRetry}
+                    onPreviewTurnDeletion={conversation.onPreviewTurnDeletion}
+                    onDeleteTurnContent={conversation.onDeleteTurnContent}
+                    briefRecord={conversation.briefRecord}
+                    briefLoadState={conversation.briefLoadState}
+                    detailLoadState={conversation.detailLoadState}
+                  />
+                </AgentMentionContext.Provider>
               ) : (
                 <div className="conversation-loading" role="status" aria-label={t("common.loading")}>
                   <LoaderCircle size={24} className="spin" />

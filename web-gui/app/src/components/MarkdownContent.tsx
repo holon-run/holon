@@ -8,6 +8,7 @@ import { useFileIdentity, useReferences } from "./file-references/use-references
 import { filePreviewUrl, parseCodeLineFragment, type FileTarget } from "./file-references/references";
 import { normalizeTexDelimiters, rehypeHolonKatex, remarkHolonMath } from "./markdown-math";
 import { remarkHolonGfm } from "./remark-holon-gfm";
+import { AgentMention, remarkAgentMentions } from "./agent-mentions";
 
 interface MarkdownContentProps {
   text: string;
@@ -181,6 +182,8 @@ const MarkdownReferenceContext = createContext<RenderReference | undefined>(unde
 const markdownComponents: Components = {
   a: function MarkdownLink({ children, href, node, ...props }) {
     const renderReference = useContext(MarkdownReferenceContext);
+    const candidate = node?.properties["data-agent-mention"];
+    if (typeof candidate === "string") return <AgentMention candidate={candidate} />;
     const key = node?.properties["data-file-reference"];
     if (typeof key === "string" && renderReference) return renderReference(key, children, false, undefined, props);
     return <a {...props} href={href} rel="noopener noreferrer" target="_blank">{children}</a>;
@@ -253,7 +256,8 @@ function MarkdownContentView({ text, citations, compact = false, baseFile, fragm
       {fragmentError ? <p role="status" className="inspector-muted">{fragmentError}</p> : null}
       <MarkdownReferenceContext.Provider value={renderReference}>
         <ReactMarkdown
-          remarkPlugins={[remarkHolonGfm, [remarkFileReferences, { base, prefix }], remarkHolonMath]}
+          remarkPlugins={[remarkHolonGfm, [remarkFileReferences, { base, prefix }], remarkHolonMath,
+            ...(visibleText.includes("@agent:") ? [remarkAgentMentions] : [])]}
           rehypePlugins={[rehypeHolonKatex]}
           components={markdownComponents}
         >
