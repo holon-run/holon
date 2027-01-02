@@ -71,6 +71,18 @@ for (const prefix of ["", "/zh-CN"]) {
   const directory = await fetchRoute(`${prefix}/connectors/`);
   const directoryText = await directory.text();
   assert.ok(directoryText.includes("connector-directory"), `${prefix}: directory page renders`);
+  const guideLinks = directoryText.match(/<p class="connector-guide-links">([\s\S]*?)<\/p>/)?.[1];
+  for (const route of [
+    "/concepts/connectors-and-access",
+    "/guides/connect-mcp-event-sources",
+    "/guides/connect-http-connectors",
+  ]) {
+    const target = prefix + route;
+    assert.ok(guideLinks?.includes(`href="${target}"`), `Catalog links to ${target}`);
+    const page = await (await fetchRoute(target)).text();
+    const content = page.split('id="docs-content"')[1];
+    assert.ok(content?.includes(`href="${prefix}/connectors/"`), `${target} links back to its catalog`);
+  }
   assert.ok(!directoryText.includes('class="catalog-page"'), `${prefix}: no duplicate default listing below the connector directory`);
   assert.ok(directoryText.includes("data-connector-category-filters"), `${prefix}: directory page renders category filters`);
   assert.ok(directoryText.includes('data-connector-category=""'), `${prefix}: directory page includes All category filter`);
@@ -87,6 +99,9 @@ for (const prefix of ["", "/zh-CN"]) {
     assert.ok(detailText.includes('class="connector-detail"'), `${prefix}: detail page renders detail markup`);
     assert.ok(detailText.includes("connector-categories"), `${prefix}: ${connector.id} detail renders category tags`);
     assert.ok(detailText.includes("connector-facts"), `${prefix}: detail page lists connector facts`);
+    const guide = connector.protocol === "mcp" ? "connect-mcp-event-sources" : "connect-http-connectors";
+    assert.ok(detailText.split('class="connector-detail"')[1]?.includes(`href="${prefix}/guides/${guide}"`),
+      `${prefix}: ${connector.id} links to its setup guide`);
     for (const version of connector.versions) {
       assert.ok(detailText.includes(version.version),
         `${prefix}: ${connector.id} detail lists version ${version.version}`);

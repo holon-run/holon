@@ -67,11 +67,11 @@ order: 30
 ## 连接器与集成
 
 - [接入 MCP 事件源与工具](./connect-mcp-event-sources.md)
-  注册 MCP 连接器，为 Agent 绑定受限访问权限，将事件以流式或轮询方式写入 inbox，并在不暴露凭据的前提下调用已绑定工具。
+  注册 MCP 连接器，向 Agent 授权，通过内置 Inbox 订阅事件，并在不暴露凭据的前提下调用工具。
   <!-- mdorigin:index kind=article -->
 
 - [将 HTTP API 接入为 Agent 工具](./connect-http-connectors.md)
-  将 OpenAPI、GraphQL 或 JSON-RPC 服务注册为连接器，将其操作绑定到 Agent，并在不暴露凭据的前提下调用。
+  将 OpenAPI、GraphQL 或 JSON-RPC 服务注册为连接器，授权 Agent 使用该连接器，并在不暴露凭据的前提下调用。
   <!-- mdorigin:index kind=article -->
 
 - [开发 AgentInbox 插件](./develop-agentinbox-plugin.md)
@@ -79,7 +79,7 @@ order: 30
   <!-- mdorigin:index kind=article -->
 
 - [为 Agent 配置外部事件 Webhook：从 GitHub 到即时通讯通知响应](./connect-external-events.md)
-  在自然语言对话中让 Agent 配置外部 Webhook 回调，利用事件驱动与唤醒机制实现零 Token 挂起等待，并在收到外部通知后安全核验与闭环执行。
+  向内置收件箱发送 Webhook，验证投递、确认单条消息，并轮换或吊销回调地址。
   <!-- mdorigin:index kind=article -->
 
 - [用自托管 GlitchTip 把错误告警唤醒 Holon](./glitchtip-error-alerts.md)
@@ -91,7 +91,7 @@ order: 30
   <!-- mdorigin:index kind=article -->
 
 - [用外部 Agent Inbox 服务收口通知与异步事件（旧版）](./connect-event-inbox.md)
-  针对外部 @holon-run/agentinbox 服务的旧版集成说明；新配置请优先使用 Holon 内置 Inbox 与已绑定的 MCP 事件连接器。
+  维护已部署的独立 @holon-run/agentinbox 服务。新部署请通过 MCP 连接器或 Webhook 将事件接入 Holon 内置 Inbox。
   <!-- mdorigin:index kind=article -->
 
 ## 工作区与开发工作流

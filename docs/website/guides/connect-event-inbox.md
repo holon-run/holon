@@ -1,31 +1,34 @@
 ---
 title: "Unify external notifications and async events with Agent Inbox (Legacy)"
-summary: Legacy guide for the external @holon-run/agentinbox service; for new setups use Holon's built-in Inbox with bound MCP event connectors.
+summary: Maintain an existing @holon-run/agentinbox deployment. For new setups, use Holon's built-in Inbox with MCP connectors or webhooks.
 order: 125
 ---
 
 # Unify external notifications and async events with Agent Inbox
 
-> **Legacy external-service guide:** This page covers the existing integration with the external `@holon-run/agentinbox` service. For new event subscriptions, Holon defaults to the runtime's built-in Inbox with a bound MCP connector; see [Connect MCP event sources and tools](./connect-mcp-event-sources.md).
+> **Legacy external-service guide (existing deployments only):** This page is kept solely for operators maintaining or migrating an **existing** standalone `@holon-run/agentinbox` deployment. **Do not install `@holon-run/agentinbox` for new Holon setups.**
 
-Use this guide when an agent needs to watch ongoing or bursty external notifications—such as GitHub PR reviews and CI runs, team chat mentions, or mailbox threads—without flooding its conversation queue or duplicating webhook connectors inside each runtime.
+For new integrations, choose the built-in Holon path that matches your source:
 
-Direct webhooks covered in [Connect external events](connect-external-events.md) work well for one-to-one callbacks (such as a single pipeline or alert endpoint waking one parked task). When multiple agents share the same repositories or mailboxes, or when events arrive in bursts that need filtering, deduplication, and batch triage, use **Agent Inbox** (`agentinbox`) as the shared local ingress layer.
-
-> **Built-in single-agent Inbox Webhook:** If you only need durable webhook buffering, delivery-ID deduplication, quiet-window wake coalescing, and `read`/`ack` cursor tracking for one Holon agent without running the Node.js `agentinbox` service, Holon includes built-in `holon inbox webhook` and `holon inbox status|read|ack` commands. See [Events and timers](/reference/events-and-timers.md#inbox-webhooks-and-consumption).
+- **MCP event sources into Holon's built-in Inbox (default):** For GitHub, Email, Telegram, Feishu, WeCom, Gitea, and other MCP event sources, install an official package from the [official connector catalog](/connectors/) or register a manual MCP server and subscribe into Holon's built-in Inbox. See [Connect MCP event sources and tools](connect-mcp-event-sources.md).
+- **HTTP API tools only:** For OpenAPI, GraphQL, or JSON-RPC APIs without inbound event subscriptions, see [Connect HTTP APIs as agent tools](connect-http-connectors.md).
+- **HTTP push:** Use an [Inbox webhook](connect-external-events.md) without a separate Node.js service.
+- **Runtime concepts:** See [Connectors and access](../concepts/connectors-and-access.md) and [Events, waits, and wakeups](../concepts/events-and-waits.md).
 
 ## Applicable scenarios
 
-- A standing review or docs agent tracks ongoing GitHub repository activity and temporary per-PR CI/review threads, then cleans up each PR subscription after merge.
-- Multiple local agents need filtered slices from one shared repository, Feishu app connection, or email mailbox without configuring separate connectors or polling loops per agent.
-- An inbox receives bursty or noisy notifications (CI workflow fan-out, automated marketing emails, or chat chatter) that should wake the agent with a lightweight `wake_hint`, be read in bounded batches, and stay gated behind `AGENTS.md` approval rules.
+Use this legacy reference only in the following situations:
+
+- You already maintain an **existing** host running the standalone `@holon-run/agentinbox` daemon alongside Holon and need to inspect, rebind, or troubleshoot its agent targets and subscriptions.
+- You are auditing existing `agentinbox` sources, digest policies, or `AGENTS.md` triage boundaries while migrating to Holon's built-in Inbox with MCP connectors ([Connect MCP event sources and tools](connect-mcp-event-sources.md)) or built-in Inbox webhooks ([Events and timers: Inbox webhooks and consumption](../reference/events-and-timers.md#inbox-webhooks-and-consumption)).
+- **Not for new setups:** If you are connecting GitHub, Email, Feishu, or webhook notifications for the first time (whether for one agent or multiple agents), do not install `@holon-run/agentinbox`—start with [Connect MCP event sources and tools](connect-mcp-event-sources.md) or [Connect external events](connect-external-events.md).
 
 ## Prerequisites
 
 - A running Holon runtime with the [Web GUI](use-web-gui.md) open and a working model route ([Configure models](configure-models.md)).
-- Node.js (22.23.4+, 24.22.1+, or 26.12.1+) and `@holon-run/agentinbox` installed on the host (`npm install -g @holon-run/agentinbox`).
-- For GitHub, Feishu, or email adapters: `uxc` installed on the host with the relevant provider credential (for example `gh` authenticated locally before importing into `uxc`).
-- An active long-lived agent—either created from a template that already includes `agentinbox` (such as `code-reviewer`, `docs-steward`, `issue-triager`, or `email-assistant`), or an existing agent where you enable the `agentinbox` skill in conversation.
+- An existing host deployment running Node.js (22.23.4+, 24.22.1+, or 26.12.1+) with `@holon-run/agentinbox` already installed (do not install `@holon-run/agentinbox` for new deployments; use Holon's built-in Inbox and MCP connectors instead).
+- For existing GitHub, Feishu, or email adapters: `uxc` already installed on the host with the relevant provider credential (for example `gh` authenticated locally before importing into `uxc`).
+- An existing long-lived agent configured with the legacy `agentinbox` skill.
 
 ---
 
@@ -95,15 +98,15 @@ If a repository runs many CI workflows per push, you can also ask the agent to t
 
 ## Agent Inbox vs. direct webhooks
 
-| Dimension | Direct Webhook (`holon agent trigger`) | Built-in Inbox Webhook (`holon inbox webhook`) | External Agent Inbox (`@holon-run/agentinbox`) |
-|---|---|---|---|
-| **Best for** | Stateless one-off wakeups (single CI hook, changedetection.io, GlitchTip) | Per-agent webhook buffering, deduplication, and coalesced wakes without extra services | Ongoing, multi-source, filtered, or shared notifications (GitHub, Email, Feishu) |
-| **Connector hosting** | External service posts directly to Holon's callback URL | External service posts directly to `/api/inbox/webhooks/:token` | Local `agentinbox` daemon hosts shared sources via `uxc` adapters |
-| **Multi-agent sharing** | Each agent exposes its own wake URL | Each agent owns its own inbox ledger and webhook bindings | One shared source serves multiple agents with separate subscription filters |
-| **Burst & noise handling** | Wakes immediately on every POST | Deduplicates by delivery ID, coalesces over quiet windows, and supports bounded `read` / `ack` | Supports structured filters, digest grouping, bounded batch reads, and `--through` acks |
-| **Outbound reply handles** | Agent uses its own CLI/API tools | Agent uses its own CLI/API tools | Includes source-scoped `DeliveryHandle` / `inbox` metadata when authorized |
+| Dimension | Deprecated callback | Built-in Inbox Webhook (`holon inbox webhook`) | Built-in MCP + Inbox (`holon inbox sub` / `follow`) | External Agent Inbox (`@holon-run/agentinbox`, Legacy) |
+|---|---|---|---|---|
+| **Best for** | Existing callbacks during migration | Push webhooks needing durable buffering, deduplication, and coalesced wakes without extra services | **Default for new setups** — ongoing or task-scoped event streams and tools (GitHub, Email, Telegram, Feishu, WeCom, Gitea, and other MCP sources) | **Existing standalone deployments only** (not recommended for new installations) |
+| **Connector hosting** | External service posts directly to Holon's callback URL | External service posts directly to `/api/inbox/webhooks/:token` | Holon runtime host manages MCP connectors (`stdio` or `streamable_http`) and host-side credentials | Separate local `agentinbox` Node.js daemon hosts shared sources via `uxc` adapters |
+| **Multi-agent sharing** | Each agent exposes its own wake URL | Each agent owns its own inbox ledger and webhook bindings | One connector instance can be shared across agents via `connectors.access`, with per-agent subscriptions (plus automatic Replayable Source Stream coalescing for verified GitHub sources) | Legacy shared daemon serves multiple agents with separate subscription filters |
+| **Burst & noise handling** | Asynchronous delivery through the Inbox | Deduplicates by delivery ID, coalesces over quiet windows, and supports bounded `read` / `ack` | Durable inbox ledger, `--receive-filter` / `--wake-filter`, coalesced or quiet policies, `--retire-on-terminal`, `--ttl`, and bounded `read` / `ack` | Structured filters, digest grouping, bounded batch reads, and `--through` acks |
+| **Outbound tool / reply actions** | Agent uses its own CLI/API tools | Agent uses its own CLI/API tools | Host-proxied `holon connector call` without exposing raw credentials to agent shells | Includes source-scoped `DeliveryHandle` / `inbox` metadata when authorized |
 
-Both paths use Holon's `wake_hint` ingress and enforce the same trust boundary: external payloads never grant operator authority.
+All paths enforce Holon's same trust boundary: external payloads and wake signals never grant operator authority. For new setups, choose between built-in MCP + Inbox ([Connect MCP event sources and tools](connect-mcp-event-sources.md)), built-in Inbox webhooks ([Events and timers: Inbox webhooks and consumption](../reference/events-and-timers.md#inbox-webhooks-and-consumption)), or direct webhooks ([Connect external events](connect-external-events.md)). See [Connectors and access](../concepts/connectors-and-access.md) and [Events, waits, and wakeups](../concepts/events-and-waits.md).
 
 ---
 
@@ -167,9 +170,14 @@ agentinbox subscription remove <subscriptionId>
 
 ## Related links
 
-- [Connect external events: Webhooks from GitHub to incident alerts](connect-external-events.md) — Direct 1-to-1 Webhook wakeups
-- [Discover, enable, and verify agent skills](use-skills.md) — Installing and enabling skills such as `agentinbox`
+- [Connect MCP event sources and tools](connect-mcp-event-sources.md) — Recommended default for MCP event subscriptions into Holon's built-in Inbox
+- [Official connector catalog](/connectors/) — Official MCP and HTTP connector packages
+- [Connect HTTP APIs as agent tools](connect-http-connectors.md) — On-demand OpenAPI, GraphQL, and JSON-RPC API tools
+- [Connect external events: Webhooks from GitHub to incident alerts](connect-external-events.md)
+- [Events and timers: Inbox webhooks and consumption](../reference/events-and-timers.md#inbox-webhooks-and-consumption) — Built-in Inbox webhooks (`holon inbox webhook`) without an external service
+- [Connectors and access](../concepts/connectors-and-access.md) — Connector instances, `connectors.access`, and built-in Inbox subscriptions
+- [Events, waits, and wakeups](../concepts/events-and-waits.md) — Event-driven runtime model
+- [Trust Boundaries and Authorization](../concepts/trust-boundaries.md) — Safe handling of untrusted external inputs
+- [Discover, enable, and verify agent skills](use-skills.md) — Installing and enabling agent skills
 - [Schedule recurring agent checks and timers](schedule-agent-work.md) — Time-based patrols and reminders
 - [Troubleshoot a stuck or unresponsive agent task](troubleshooting.md) — Diagnosing paused tasks and missing wakes
-- [Events, Waits, and Resumption](/concepts/events-and-waits.md) — Event-driven runtime model
-- [Trust Boundaries and Authorization](/concepts/trust-boundaries.md) — Safe handling of untrusted external inputs

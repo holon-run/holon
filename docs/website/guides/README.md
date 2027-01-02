@@ -72,11 +72,11 @@ Use [Reference](../reference/) for complete command syntax and schemas.
 ## Connectors & integrations
 
 - [Connect MCP event sources and tools](./connect-mcp-event-sources.md)
-  Register an MCP connector, bind an agent with scoped access, stream or poll its events into the inbox, and call bound tools without exposing credentials.
+  Register an MCP connector, grant an agent access, and subscribe to events in the built-in Inbox. Call tools without exposing credentials.
   <!-- mdorigin:index kind=article -->
 
 - [Connect HTTP APIs as agent tools](./connect-http-connectors.md)
-  Register an OpenAPI, GraphQL, or JSON-RPC service as a connector, bind its operations to an agent, and call them without exposing credentials.
+  Register an OpenAPI, GraphQL, or JSON-RPC service as a connector and let an agent call it without exposing credentials.
   <!-- mdorigin:index kind=article -->
 
 - [Build an AgentInbox plugin](./develop-agentinbox-plugin.md)
@@ -84,7 +84,7 @@ Use [Reference](../reference/) for complete command syntax and schemas.
   <!-- mdorigin:index kind=article -->
 
 - [Connect external events: Webhooks from GitHub to incident alerts](./connect-external-events.md)
-  Configure external Webhook callbacks in natural dialogue, suspend tasks with zero token consumption, and resume securely on external events.
+  Send a webhook to the built-in Inbox, verify delivery, acknowledge one entry, and rotate or revoke the URL.
   <!-- mdorigin:index kind=article -->
 
 - [Wake Holon Agents on Error Alerts with Self-Hosted GlitchTip](./glitchtip-error-alerts.md)
@@ -96,7 +96,7 @@ Use [Reference](../reference/) for complete command syntax and schemas.
   <!-- mdorigin:index kind=article -->
 
 - [Unify external notifications and async events with Agent Inbox (Legacy)](./connect-event-inbox.md)
-  Legacy guide for the external @holon-run/agentinbox service; for new setups use Holon's built-in Inbox with bound MCP event connectors.
+  Maintain an existing @holon-run/agentinbox deployment. For new setups, use Holon's built-in Inbox with MCP connectors or webhooks.
   <!-- mdorigin:index kind=article -->
 
 ## Workspaces & development
