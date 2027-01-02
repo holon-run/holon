@@ -43,15 +43,26 @@ use uxc_mcp::{
 
 #[tokio::test]
 async fn live_only_expiry_resumes_then_rebases_and_stops_on_cursorless_rejection() {
-    exercise_expiry(false).await;
+    exercise_expiry(ExpiryCase::LiveOnly).await;
 }
 
 #[tokio::test]
 async fn telegram_resumes_rebases_and_notifies_via_local_wake_after_terminal_exit() {
-    exercise_expiry(true).await;
+    exercise_expiry(ExpiryCase::Telegram).await;
 }
 
-async fn exercise_expiry(telegram: bool) {
+#[tokio::test]
+async fn telegram_brief_active_then_eof_marks_recovery_degraded_and_notifies() {
+    exercise_expiry(ExpiryCase::TelegramEof).await;
+}
+
+enum ExpiryCase {
+    LiveOnly,
+    Telegram,
+    TelegramEof,
+}
+
+async fn exercise_expiry(case: ExpiryCase) {
     use super::tests::{entry_count, persist_fixture};
     use crate::mcp::{McpSubscriptionReasonCode as Reason, McpSubscriptionRecovery as Recovery};
     use axum::{
@@ -59,6 +70,7 @@ async fn exercise_expiry(telegram: bool) {
         Json, Router,
     };
 
+    let telegram = !matches!(case, ExpiryCase::LiveOnly);
     let event = if telegram {
         "telegram.bot.updates"
     } else {
@@ -216,7 +228,26 @@ async fn exercise_expiry(telegram: bool) {
     assert_eq!(diagnosis.reason_code, Reason::CursorExpired);
     assert_eq!(diagnosis.automatic_recovery, Recovery::Possible);
     assert!(!after.last_error.unwrap().contains("secret"));
+    let health = "local:mcp-health:default";
     active(sid, "new");
+    if matches!(case, ExpiryCase::TelegramEof) {
+        // Leave the replacement stream waiting for /active: a brief handshake
+        // without business progress must not clear the outage.
+        send_frame(&state, sid, FakeStreamFrame::Eof);
+        opened(2).await;
+        let offline = get_binding(&host, "default", &id).await;
+        assert_eq!(offline.remote_checkpoint.as_deref(), Some("new"));
+        assert_eq!(offline.spec.status, BindingStatus::Degraded);
+        assert!(offline.gap_detected);
+        wait_until_async(WAIT, || async {
+            entry_count(&host, "default", health).await == 1
+        })
+        .await;
+        cancel.cancel();
+        worker.await.unwrap();
+        server.abort();
+        return;
+    }
     send_frame(
         &state,
         sid,
@@ -235,7 +266,6 @@ async fn exercise_expiry(telegram: bool) {
     assert_eq!(recovered.generation, binding.generation);
     assert_eq!(doctor().await.reason_code, Reason::Healthy);
     assert!(doctor().await.next_step.contains("gap"));
-    let health = "local:mcp-health:default";
     assert_eq!(entry_count(&host, "default", health).await, 0);
     cancel.cancel();
     worker.await.unwrap();

@@ -6,7 +6,7 @@ use holon_config::{persisted_config_path, with_persisted_config_read_lock};
 use holon_inbox::{BindingScope, Receipt};
 use tokio::time::Instant;
 
-#[cfg(test)]
+#[cfg(all(test, holon_lib_test_shard = "d"))]
 mod tests;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
