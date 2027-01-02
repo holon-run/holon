@@ -1338,3 +1338,146 @@ fn oversized_agent_and_user_global_agents_md_emit_deterministic_notices_and_clea
         prompt_cache_scope_fingerprint(&session, &execution, &after_compaction, &[], &[]);
     assert_ne!(scope1, scope_after);
 }
+
+#[test]
+fn shell_enabled_system_sections_omit_hidden_management_tools_while_no_shell_keeps_native_guidance()
+{
+    use crate::{
+        fingerprint::shared_prefix_fingerprint, render_sections, shared_prefix_len, PromptLayout,
+    };
+    use holon_domain::tool_names as tn;
+
+    let spec = |name: &str| ToolSpec {
+        name: name.into(),
+        description: String::new(),
+        input_schema: serde_json::json!({}),
+        freeform_grammar: None,
+    };
+    let hidden_tools = [
+        tn::TASK_STATUS,
+        tn::TASK_INPUT,
+        tn::TASK_STOP,
+        tn::LIST_TASKS,
+        tn::GET_AGENT,
+        tn::LIST_SUBAGENTS,
+    ];
+    let shell_tools: Vec<ToolSpec> = [
+        tn::EXEC_COMMAND,
+        tn::EXEC_COMMAND_BATCH,
+        tn::APPLY_PATCH,
+        tn::WAIT_FOR,
+        tn::INVOKE_AGENT,
+        tn::SEND_AGENT_MESSAGE,
+        tn::CREATE_WORK_ITEM,
+        tn::UPDATE_WORK_ITEM,
+        tn::COMPLETE_WORK_ITEM,
+        tn::MEMORY_SEARCH,
+        tn::MEMORY_GET,
+        tn::WEB_SEARCH,
+        tn::WEB_FETCH,
+    ]
+    .into_iter()
+    .map(spec)
+    .collect();
+
+    let shell_sections = build_system_sections(
+        &sample_identity(),
+        &sample_message(),
+        Path::new("/repo"),
+        &LoadedAgentsMd::default(),
+        &LoadedAgentMemory::default(),
+        &SkillsRuntimeView::default(),
+        &shell_tools,
+        ToolPromptContext::default(),
+    );
+    let rendered_shell = render_sections(&shell_sections);
+    for hidden in hidden_tools {
+        assert!(
+            !rendered_shell.contains(hidden),
+            "shell-enabled system_sections must not reference hidden native tool `{hidden}`"
+        );
+    }
+
+    let work = shell_sections
+        .iter()
+        .find(|s| s.name == "work_and_verification")
+        .expect("work_and_verification section");
+    assert_eq!(work.stability, PromptStability::Stable);
+    assert_eq!(work.layout, PromptLayout::SharedPrefix);
+    assert!(work.content.contains("`holon task status`"));
+    assert!(work
+        .content
+        .contains("bounded read-only `holon tail --agent`"));
+    assert!(work
+        .content
+        .contains("never `holon agent get` for transcript dumps"));
+
+    let invocation = shell_sections
+        .iter()
+        .find(|s| s.name == "tool_agent_invocation")
+        .expect("tool_agent_invocation section");
+    assert!(invocation.content.contains("`holon task status`"));
+    assert!(invocation.content.contains("`holon task input`"));
+    assert!(invocation.content.contains("`holon task stop`"));
+
+    // SharedPrefix stays byte-identical across different agents with the same shell tool profile.
+    let other_shell_sections = build_system_sections(
+        &sample_child_identity(),
+        &sample_message(),
+        Path::new("/other-repo"),
+        &LoadedAgentsMd::default(),
+        &LoadedAgentMemory::default(),
+        &SkillsRuntimeView::default(),
+        &shell_tools,
+        ToolPromptContext::default(),
+    );
+    assert_eq!(
+        shared_prefix_fingerprint(&shell_sections),
+        shared_prefix_fingerprint(&other_shell_sections)
+    );
+    assert_eq!(
+        render_sections(&shell_sections[..shared_prefix_len(&shell_sections)]),
+        render_sections(&other_shell_sections[..shared_prefix_len(&other_shell_sections)])
+    );
+
+    // No-shell profile exposing native task/agent tools retains native tool names.
+    let no_shell_tools: Vec<ToolSpec> = [
+        tn::WAIT_FOR,
+        tn::INVOKE_AGENT,
+        tn::SEND_AGENT_MESSAGE,
+        tn::TASK_STATUS,
+        tn::TASK_INPUT,
+        tn::TASK_STOP,
+        tn::LIST_TASKS,
+        tn::GET_AGENT,
+        tn::LIST_SUBAGENTS,
+    ]
+    .into_iter()
+    .map(spec)
+    .collect();
+    let no_shell_sections = build_system_sections(
+        &sample_identity(),
+        &sample_message(),
+        Path::new("/repo"),
+        &LoadedAgentsMd::default(),
+        &LoadedAgentMemory::default(),
+        &SkillsRuntimeView::default(),
+        &no_shell_tools,
+        ToolPromptContext::default(),
+    );
+    let no_shell_work = no_shell_sections
+        .iter()
+        .find(|s| s.name == "work_and_verification")
+        .expect("no-shell work_and_verification section");
+    assert!(no_shell_work.content.contains("`TaskStatus`"));
+    assert!(no_shell_work
+        .content
+        .contains("never `GetAgent` for transcript dumps"));
+    let no_shell_invocation = no_shell_sections
+        .iter()
+        .find(|s| s.name == "tool_agent_invocation")
+        .expect("no-shell tool_agent_invocation section");
+    assert!(no_shell_invocation.content.contains("`TaskStatus`"));
+    assert!(no_shell_invocation.content.contains("`TaskInput`"));
+    assert!(no_shell_invocation.content.contains("`TaskStop`"));
+}

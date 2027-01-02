@@ -372,6 +372,7 @@ fn build_full_rendered_prompt(params: AssembleParams<'_>) -> RenderedPrompt {
         current_work_item: work_queue.current.as_ref(),
         active_task_count: params.active_tasks.len(),
         active_tasks: params.active_tasks,
+        task_inspection_surface: crate::render::tasks::TaskInspectionSurface::HolonCli,
         plan_observations: &plans,
         notes: params.notes,
         current_turn: params.current_turn,
