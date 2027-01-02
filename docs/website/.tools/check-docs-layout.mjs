@@ -26,6 +26,32 @@ async function fetchPage(route, accept = "text/html") {
   return response.text();
 }
 
+function checkGuideIndex(pages, sidebar, html, markdown) {
+  const root = pages[0].href;
+  const expected = [];
+  let previous;
+  for (const { subgroup, href } of pages.slice(1)) {
+    assert.ok(subgroup, href);
+    if (subgroup !== previous) expected.push(subgroup);
+    expected.push(href);
+    previous = subgroup;
+  }
+  const section = sidebar.split('<section class="docs-nav__group"')
+    .find(part => part.includes(`href="${root}"`));
+  const catalog = html.match(/<section class="catalog-page"[^>]*>([\s\S]*?)<\/section>/g);
+  assert.equal(catalog?.length, 1, root);
+  const index = markdown.match(/<!-- INDEX:START -->([\s\S]*?)<!-- INDEX:END -->/)?.[1];
+  assert.ok(index, root);
+  for (const fragment of [section, catalog[0]]) {
+    const items = [...fragment.matchAll(/<h2>([^<]+)<\/h2>|class="docs-nav__subhead"[^>]*>([^<]+)<|href="([^"]+)"/g)]
+      .map(([, heading, label, href]) => href ?? (heading ?? label).replaceAll("&amp;", "&"));
+    assert.deepEqual(fragment === section ? items.slice(2) : items, expected, root);
+  }
+  const items = [...index.matchAll(/^## (.+)$|^- \[.*\]\(\.\/([^/]+)\.md\)$/gm)]
+    .map(([, heading, slug]) => heading ?? root + slug);
+  assert.deepEqual(items, expected, `Markdown guide order: ${root}`);
+}
+
 let pages = 0;
 let indexes = 0;
 for (const [locale, groups] of Object.entries(navigation)) {
@@ -65,6 +91,7 @@ for (const [locale, groups] of Object.entries(navigation)) {
         assert.ok(html.includes(`id="${id}"`), `TOC target exists: ${entry.href}#${id}`);
       }
       const markdown = await fetchPage(entry.href, "text/markdown");
+      if (entry.href.endsWith("/guides/")) checkGuideIndex(group.pages, sidebar, html, markdown);
       assert.ok(!markdown.includes('class="docs-layout'), "Markdown negotiation remains unchanged");
       pages++;
     }
