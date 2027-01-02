@@ -189,14 +189,11 @@ fn parse_kib_field(raw: &str) -> Option<u64> {
 /// when neither Linux `close_range(..., CLOSE_RANGE_CLOEXEC)` nor `/proc/self/fd` (`SYS_getdents64`)
 /// is available. If the process's hard FD limit exceeds this ceiling without bulk/directory FD
 /// discovery, `WorkerSubprocess::spawn` fails closed and refuses to start rather than truncating at 1024.
-pub const MAX_FALLBACK_FD_SCAN: u64 = 262_144;
-
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FdIsolationOptions {
     pub allow_close_range: bool,
     pub allow_proc_fd: bool,
-    pub max_fallback_scan: u64,
 }
 
 impl Default for FdIsolationOptions {
@@ -204,7 +201,6 @@ impl Default for FdIsolationOptions {
         Self {
             allow_close_range: true,
             allow_proc_fd: true,
-            max_fallback_scan: MAX_FALLBACK_FD_SCAN,
         }
     }
 }
@@ -212,11 +208,11 @@ impl Default for FdIsolationOptions {
 /// Default synchronous `try_wait` reap window (`500 ms`) after sending `SIGKILL`.
 /// If the kernel has not finished tearing down the process within this window, sole ownership
 /// of `Child` is transferred to `DeferredReaper` (never dropped unreaped).
-pub const DEFAULT_SYNC_REAP_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const DEFAULT_SYNC_REAP_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Distinguishable reaping outcome for a terminated Worker subprocess.
+/// Distinguishable internal reaping outcome for a terminated Worker subprocess.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReapStatus {
+pub(crate) enum ReapStatus {
     /// Child is still active (`kill_and_reap` has not been invoked yet).
     Running,
     /// `wait` / `try_wait` returned `Ok(Some(_))`; OS PID was synchronously reaped.
@@ -386,19 +382,20 @@ impl DeferredReaper {
 
 /// Performs one non-blocking `try_wait` sweep across any deferred-reap children and returns
 /// the number of children still awaiting kernel exit confirmation.
-pub fn sweep_deferred_reaper() -> usize {
+pub(crate) fn sweep_deferred_reaper() -> usize {
     deferred_reaper().sweep_once()
 }
 
 /// Controlled transport errors (only numeric/enum fields; zero raw payloads or stderr text).
 ///
 /// Platform support contract:
-/// - **Linux**: full support (`O_NONBLOCK` + `poll(POLLOUT)` bounded pipe writes; `close_range(CLOSE_RANGE_CLOEXEC)`
-///   -> `/proc/self/fd` `SYS_getdents64` -> bounded full `RLIMIT_NOFILE` FD isolation; `PR_SET_PDEATHSIG`).
-/// - **Other Unix (macOS / BSD)**: `O_NONBLOCK` + `poll(POLLOUT)` bounded pipe writes and full `[3, rlim_max)`
-///   `FD_CLOEXEC` scan supported ONLY when hard `RLIMIT_NOFILE <= 262,144` (otherwise refuses to start).
-/// - **Non-Unix**: neither `O_NONBLOCK` + `poll(POLLOUT)` bounded writes nor `FD_CLOEXEC` isolation is
-///   implemented; `WorkerSubprocess::spawn` fails closed with `BoundedIoUnsupported` / `FdIsolationUnsupported`.
+/// - **Linux**: full support (`O_NONBLOCK` + `poll(POLLOUT)` bounded pipe writes; provably complete
+///   FD `CLOEXEC` isolation via `close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC)` or `/proc/self/fd`
+///   `SYS_getdents64`; `PR_SET_PDEATHSIG`).
+/// - **Other Unix / Non-Unix**: where provable full-table FD isolation (`close_range` or `/proc/self/fd`)
+///   or non-blocking bounded pipe writes are unavailable, `WorkerSubprocess::spawn` fails closed and
+///   refuses to start (`SpawnFailed` / `BoundedIoUnsupported`) rather than relying on `RLIMIT_NOFILE`
+///   heuristics (since previously opened high FDs survive later `setrlimit` reductions).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerTransportError {
     SpawnFailed {
@@ -631,7 +628,8 @@ impl WorkerSubprocess {
         self.reap_status == ReapStatus::Reaped
     }
 
-    pub fn reap_status(&self) -> ReapStatus {
+    #[allow(dead_code)]
+    pub(crate) fn reap_status(&self) -> ReapStatus {
         self.reap_status
     }
 
@@ -656,9 +654,9 @@ impl WorkerSubprocess {
         self.send_frame_until_deadline(frame, deadline, timeout.as_millis() as u64, cancel)
     }
 
-    /// Sends a frame over non-blocking `stdin` against a shared absolute `deadline`, re-checking
-    /// `Instant::now() >= deadline` before returning `Ok(())`.
-    pub fn send_frame_until_deadline(
+    /// Sends a frame over non-blocking `stdin` against a shared absolute `deadline`, covering
+    /// wire encoding + writes and re-checking `Instant::now() >= deadline` before returning `Ok(())`.
+    pub(crate) fn send_frame_until_deadline(
         &mut self,
         frame: &HostToWorkerFrame,
         deadline: Instant,
@@ -775,7 +773,7 @@ impl WorkerSubprocess {
 
     /// Receives a frame from `stdout` against a shared absolute `deadline`, re-checking
     /// `Instant::now() >= deadline` right before accepting and returning `Ok(frame)`.
-    pub fn recv_frame_until_deadline(
+    pub(crate) fn recv_frame_until_deadline(
         &mut self,
         deadline: Instant,
         timeout_ms: u64,
@@ -827,7 +825,7 @@ impl WorkerSubprocess {
     }
 
     /// Attempts a brief bounded `Shutdown` frame write + bounded exit poll, then forcibly `SIGKILL`s & reaps.
-    pub fn graceful_shutdown_or_kill(&mut self) -> ReapStatus {
+    pub(crate) fn graceful_shutdown_or_kill(&mut self) -> ReapStatus {
         if self.reap_status == ReapStatus::Running {
             if let Ok(wire) =
                 encode_bounded_frame(&HostToWorkerFrame::Shutdown, self.step_frame_max_bytes)
@@ -854,7 +852,7 @@ impl WorkerSubprocess {
                 return ReapStatus::Reaped;
             }
         }
-        self.kill_and_reap()
+        self.kill_and_reap_status()
     }
 
     fn join_io_threads_bounded(&mut self) {
@@ -887,7 +885,11 @@ impl WorkerSubprocess {
     /// bounded `stdout` channel BEFORE joining reader threads, and either marks `ReapStatus::Reaped`
     /// when `try_wait()` confirms exit, or transfers sole `Child` ownership to `DeferredReaper`
     /// as `ReapStatus::DeferredToReaper` (never dropping `Child` unreaped).
-    pub fn kill_and_reap(&mut self) -> ReapStatus {
+    pub fn kill_and_reap(&mut self) -> bool {
+        self.kill_and_reap_status() == ReapStatus::Reaped
+    }
+
+    pub(crate) fn kill_and_reap_status(&mut self) -> ReapStatus {
         self.stdin_pipe.take();
         self.frame_rx.take();
 
@@ -1088,11 +1090,11 @@ fn poll_fd_writable(fd: libc::c_int, timeout: Duration) {
 pub(crate) trait FdSyscallOps {
     /// Attempts kernel bulk `close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC)`.
     /// Returns `Ok(true)` if supported and succeeded, `Ok(false)` if unavailable/rejected so
-    /// caller must fall back to full enumeration.
+    /// caller must fall back to `/proc/self/fd` enumeration.
     fn try_close_range_cloexec(&mut self) -> io::Result<bool>;
 
-    /// Attempts to enumerate every currently open FD `>= 3` (e.g., via Linux `/proc/self/fd`
-    /// `SYS_getdents64` using a stack buffer) and invoke `visit(fd)`.
+    /// Enumerates every currently open FD `>= 3` from the kernel's actual open-file table
+    /// (via Linux `/proc/self/fd` `SYS_getdents64` using a stack buffer) and invokes `visit(fd)`.
     /// Returns `Ok(true)` if full enumeration completed, `Ok(false)` if `/proc/self/fd` is not
     /// mounted/supported on this target, or `Err(e)` on any `visit(fd)` or read error.
     fn try_enumerate_open_fds(
@@ -1100,44 +1102,27 @@ pub(crate) trait FdSyscallOps {
         visit: &mut dyn FnMut(&mut Self, libc::c_int) -> io::Result<()>,
     ) -> io::Result<bool>;
 
-    /// Returns the process's hard FD ceiling (`RLIMIT_NOFILE.rlim_max`), or `None` if unbounded
-    /// (`RLIM_INFINITY`) / unknown.
-    fn query_hard_fd_ceiling(&mut self) -> io::Result<Option<u64>>;
-
     fn fcntl_getfd(&mut self, fd: libc::c_int) -> io::Result<libc::c_int>;
 
     fn fcntl_setfd(&mut self, fd: libc::c_int, flags: libc::c_int) -> io::Result<()>;
 }
 
 #[cfg(unix)]
-fn mark_single_fd_cloexec<O: FdSyscallOps>(
-    ops: &mut O,
-    fd: libc::c_int,
-    allow_ebadf: bool,
-) -> io::Result<()> {
-    match ops.fcntl_getfd(fd) {
-        Ok(flags) => {
-            if (flags & libc::FD_CLOEXEC) == 0 {
-                ops.fcntl_setfd(fd, flags | libc::FD_CLOEXEC)?;
-            }
-            Ok(())
-        }
-        Err(e) => {
-            if allow_ebadf && e.raw_os_error() == Some(libc::EBADF) {
-                Ok(())
-            } else {
-                Err(e)
-            }
-        }
+fn mark_single_fd_cloexec<O: FdSyscallOps>(ops: &mut O, fd: libc::c_int) -> io::Result<()> {
+    let flags = ops.fcntl_getfd(fd)?;
+    if (flags & libc::FD_CLOEXEC) == 0 {
+        ops.fcntl_setfd(fd, flags | libc::FD_CLOEXEC)?;
     }
+    Ok(())
 }
 
-/// Fail-closed FD `CLOEXEC` isolation for all inherited descriptors `>= 3`.
+/// Provably complete, fail-closed FD `CLOEXEC` isolation for all inherited descriptors `>= 3`.
 ///
-/// - Never truncates scans at `1024`.
+/// - Never guesses an upper FD bound from `RLIMIT_NOFILE` / `_SC_OPEN_MAX` (because high FDs
+///   opened prior to a `setrlimit` reduction remain open above `rlim_cur`/`rlim_max`).
 /// - Never swallows `fcntl(F_GETFD / F_SETFD)` errors.
-/// - Refuses to start (`Err`) when neither `close_range` nor `/proc/self/fd` succeeds and the
-///   process's hard `RLIMIT_NOFILE` ceiling is unbounded or exceeds `options.max_fallback_scan`.
+/// - Refuses to start (`Err(ENOSYS)`) whenever neither `close_range(..., CLOSE_RANGE_CLOEXEC)`
+///   nor `/proc/self/fd` (`SYS_getdents64`) can prove complete open-table coverage.
 #[cfg(unix)]
 pub(crate) fn apply_fd_isolation_with_ops<O: FdSyscallOps>(
     options: FdIsolationOptions,
@@ -1152,9 +1137,7 @@ pub(crate) fn apply_fd_isolation_with_ops<O: FdSyscallOps>(
         let enumerated = {
             let mut visit = |ops_inner: &mut O, fd: libc::c_int| -> io::Result<()> {
                 if fd >= 3 {
-                    // Every FD yielded by `/proc/self/fd` is live in this forked process;
-                    // any `fcntl` failure fails closed immediately.
-                    if let Err(e) = mark_single_fd_cloexec(ops_inner, fd, false) {
+                    if let Err(e) = mark_single_fd_cloexec(ops_inner, fd) {
                         proc_err = Some(io::Error::from_raw_os_error(
                             e.raw_os_error().unwrap_or(libc::EIO),
                         ));
@@ -1173,19 +1156,7 @@ pub(crate) fn apply_fd_isolation_with_ops<O: FdSyscallOps>(
         }
     }
 
-    let Some(hard_max) = ops.query_hard_fd_ceiling()? else {
-        return Err(io::Error::from_raw_os_error(libc::EMFILE));
-    };
-    if hard_max <= 3 || hard_max > options.max_fallback_scan || hard_max > (libc::c_int::MAX as u64)
-    {
-        return Err(io::Error::from_raw_os_error(libc::EMFILE));
-    }
-
-    let upper = hard_max as libc::c_int;
-    for fd in 3..upper {
-        mark_single_fd_cloexec(ops, fd, true)?;
-    }
-    Ok(())
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
 #[cfg(unix)]
@@ -1309,25 +1280,6 @@ impl FdSyscallOps for RealUnixFdOps {
             let _ = visit;
             Ok(false)
         }
-    }
-
-    fn query_hard_fd_ceiling(&mut self) -> io::Result<Option<u64>> {
-        let mut rlim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if rlim.rlim_max == libc::RLIM_INFINITY || rlim.rlim_cur == libc::RLIM_INFINITY {
-            return Ok(None);
-        }
-        let max_val = (rlim.rlim_max as u64).max(rlim.rlim_cur as u64);
-        if max_val == 0 {
-            return Ok(None);
-        }
-        Ok(Some(max_val))
     }
 
     fn fcntl_getfd(&mut self, fd: libc::c_int) -> io::Result<libc::c_int> {

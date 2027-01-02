@@ -100,7 +100,6 @@ fn reap_state_marks_reaped_strictly_when_wait_succeeds() {
 struct FakeUnixFdOps {
     close_range_supported: bool,
     proc_fd_supported: bool,
-    hard_ceiling: Option<u64>,
     open_fds: BTreeMap<libc::c_int, libc::c_int>,
     fail_getfd_on: Option<(libc::c_int, i32)>,
     fail_setfd_on: Option<(libc::c_int, i32)>,
@@ -124,10 +123,6 @@ impl FdSyscallOps for FakeUnixFdOps {
             visit(self, fd)?;
         }
         Ok(true)
-    }
-
-    fn query_hard_fd_ceiling(&mut self) -> io::Result<Option<u64>> {
-        Ok(self.hard_ceiling)
     }
 
     fn fcntl_getfd(&mut self, fd: libc::c_int) -> io::Result<libc::c_int> {
@@ -161,9 +156,9 @@ impl FdSyscallOps for FakeUnixFdOps {
 fn fd_isolation_degrades_across_high_fds_and_fails_closed_on_unbounded_or_fcntl_errors() {
     let opts = FdIsolationOptions::default();
 
-    // 1. Degraded to bounded full-range scan (`close_range` + `/proc/self/fd` both unavailable),
-    //    with `hard_ceiling = 131_072` (> 65,536!) and open non-CLOEXEC high FD = 70_000 (> 65,536!):
-    //    must mark FD 70_000 `FD_CLOEXEC` (never dropping back to 1023 when OPEN_MAX > 65,536!).
+    // 1. Degraded to `/proc/self/fd` enumeration (`close_range` unavailable) with open
+    //    non-CLOEXEC high FDs (`2048` and `70_000` > 65,536, regardless of `RLIMIT_NOFILE`):
+    //    must mark every open FD `>= 3` `FD_CLOEXEC`.
     {
         let mut open_fds = BTreeMap::new();
         open_fds.insert(4, 0);
@@ -171,13 +166,13 @@ fn fd_isolation_degrades_across_high_fds_and_fails_closed_on_unbounded_or_fcntl_
         open_fds.insert(70_000, 0);
         let mut ops = FakeUnixFdOps {
             close_range_supported: false,
-            proc_fd_supported: false,
-            hard_ceiling: Some(131_072),
+            proc_fd_supported: true,
             open_fds,
             fail_getfd_on: None,
             fail_setfd_on: None,
         };
-        apply_fd_isolation_with_ops(opts, &mut ops).expect("full [3, 131072) scan must succeed");
+        apply_fd_isolation_with_ops(opts, &mut ops)
+            .expect("/proc/self/fd enumeration must succeed");
         assert_ne!(ops.open_fds[&4] & libc::FD_CLOEXEC, 0);
         assert_ne!(ops.open_fds[&2048] & libc::FD_CLOEXEC, 0);
         assert_ne!(
@@ -187,33 +182,29 @@ fn fd_isolation_degrades_across_high_fds_and_fails_closed_on_unbounded_or_fcntl_
         );
     }
 
-    // 2. When `close_range` and `/proc/self/fd` are unavailable AND `hard_ceiling` exceeds
-    //    `max_fallback_scan` (e.g. 1_048_576) or is `None` (`RLIM_INFINITY`):
-    //    must FAIL CLOSED instead of silently truncating at 1024!
-    for ceiling in [None, Some(1_048_576)] {
+    // 2. When neither `close_range` nor `/proc/self/fd` is available, NEVER rely on `rlim_max`
+    //    (since pre-existing high FDs survive later `setrlimit` reductions): fail closed (`ENOSYS`)!
+    {
         let mut ops = FakeUnixFdOps {
             close_range_supported: false,
             proc_fd_supported: false,
-            hard_ceiling: ceiling,
             open_fds: BTreeMap::from([(1500, 0)]),
             fail_getfd_on: None,
             fail_setfd_on: None,
         };
         let err = apply_fd_isolation_with_ops(opts, &mut ops)
-            .expect_err("must refuse when full FD range cannot be guaranteed");
-        assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+            .expect_err("must refuse when provable full-table FD enumeration is unavailable");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOSYS));
     }
 
-    // 3. `fcntl(F_SETFD)` failure or non-`EBADF` `fcntl(F_GETFD)` failure is NEVER swallowed
-    //    (tested on both `/proc/self/fd` enumeration and full-range fallback).
-    for proc_supported in [true, false] {
+    // 3. `fcntl(F_SETFD)` failure or `fcntl(F_GETFD)` failure is NEVER swallowed.
+    {
         let mut ops_set_err = FakeUnixFdOps {
             close_range_supported: false,
-            proc_fd_supported: proc_supported,
-            hard_ceiling: Some(2048),
-            open_fds: BTreeMap::from([(1600, 0)]),
+            proc_fd_supported: true,
+            open_fds: BTreeMap::from([(70_000, 0)]),
             fail_getfd_on: None,
-            fail_setfd_on: Some((1600, libc::EPERM)),
+            fail_setfd_on: Some((70_000, libc::EPERM)),
         };
         let err = apply_fd_isolation_with_ops(opts, &mut ops_set_err)
             .expect_err("F_SETFD failure must fail closed");
@@ -221,14 +212,13 @@ fn fd_isolation_degrades_across_high_fds_and_fails_closed_on_unbounded_or_fcntl_
 
         let mut ops_get_err = FakeUnixFdOps {
             close_range_supported: false,
-            proc_fd_supported: proc_supported,
-            hard_ceiling: Some(2048),
-            open_fds: BTreeMap::from([(1600, 0)]),
-            fail_getfd_on: Some((1600, libc::EACCES)),
+            proc_fd_supported: true,
+            open_fds: BTreeMap::from([(70_000, 0)]),
+            fail_getfd_on: Some((70_000, libc::EACCES)),
             fail_setfd_on: None,
         };
         let err2 = apply_fd_isolation_with_ops(opts, &mut ops_get_err)
-            .expect_err("non-EBADF F_GETFD failure must fail closed");
+            .expect_err("F_GETFD failure must fail closed");
         assert_eq!(err2.raw_os_error(), Some(libc::EACCES));
     }
 }
@@ -312,7 +302,6 @@ fn real_subprocess_isolates_high_harmless_fd_under_default_and_degraded_modes_an
         let degraded_opts = FdIsolationOptions {
             allow_close_range: false,
             allow_proc_fd: true,
-            max_fallback_scan: super::MAX_FALLBACK_FD_SCAN,
         };
         let mut w = WorkerSubprocess::spawn_with_fd_options(&exe, &limits, degraded_opts)
             .expect("spawn degraded /proc/self/fd isolation");
@@ -333,19 +322,17 @@ fn real_subprocess_isolates_high_harmless_fd_under_default_and_degraded_modes_an
         assert_eq!(probe_pid_state(pid), ProcessAliveState::NotPresent);
     }
 
-    // 3. Failure mode: disable BOTH `close_range` and `/proc/self/fd` AND set `max_fallback_scan = 64`
-    //    (smaller than the process's actual `RLIMIT_NOFILE`), proving `pre_exec` FAILS CLOSED and
-    //    refuses to start the subprocess rather than executing with partial FD cleanup!
+    // 3. Failure mode: when neither `close_range` nor `/proc/self/fd` is available, `pre_exec`
+    //    unconditionally FAILS CLOSED (`ENOSYS`) and refuses to start rather than relying on `RLIMIT_NOFILE`!
     {
         let unisolatable_opts = FdIsolationOptions {
             allow_close_range: false,
             allow_proc_fd: false,
-            max_fallback_scan: 64,
         };
         let err = match WorkerSubprocess::spawn_with_fd_options(&exe, &limits, unisolatable_opts) {
             Ok(mut unexpected) => {
                 let _ = unexpected.kill_and_reap();
-                panic!("spawn must fail closed when full FD range cannot be isolated");
+                panic!("spawn must fail closed when provable FD table coverage is unavailable");
             }
             Err(e) => e,
         };
@@ -399,14 +386,10 @@ fn real_subprocess_full_stdout_queue_disconnects_before_join_and_verifies_pid_re
     assert_eq!(probe_pid_state(pid), ProcessAliveState::Alive);
 
     let t0 = Instant::now();
-    let reap_status = worker.kill_and_reap();
+    let reaped = worker.kill_and_reap();
     let elapsed = t0.elapsed();
 
-    assert_eq!(
-        reap_status,
-        ReapStatus::Reaped,
-        "kill_and_reap must observe wait success"
-    );
+    assert!(reaped, "kill_and_reap must observe wait success");
     assert!(worker.is_reaped());
     assert!(
         worker.io_threads_joined(),
@@ -484,7 +467,7 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
         let pid = worker.pid();
         worker.set_force_defer_sync_reap_for_test();
 
-        let status = worker.kill_and_reap();
+        let status = worker.kill_and_reap_status();
         assert_eq!(status, ReapStatus::DeferredToReaper);
         assert!(
             !worker.is_reaped(),

@@ -9,8 +9,8 @@ use crate::protocol::{
     WorkerToHostFrame,
 };
 use crate::subprocess::{
-    sample_proc_memory, CancellationToken, ProcMemorySample, ReapStatus, WorkerExecutable,
-    WorkerSubprocess, WorkerTransportError,
+    sample_proc_memory, CancellationToken, ProcMemorySample, WorkerExecutable, WorkerSubprocess,
+    WorkerTransportError,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -143,7 +143,6 @@ pub struct TurnTelemetry {
     pub execution_id: String,
     pub program_version: u64,
     pub worker_pid: Option<u32>,
-    pub worker_reap_status: Option<ReapStatus>,
     pub quickjs_init_us: u64,
     pub cumulative_js_us: u64,
     pub host_total_us: u64,
@@ -202,18 +201,13 @@ pub enum SessionResponsePayload {
     RecoverableError(RecoverableErrorPayload),
 }
 
-/// Rejection error for manual `TurnSession::submit_response`.
-///
-/// Out-of-order, duplicate, cross-execution, or oversized responses do NOT advance the Generator
-/// and do NOT reset the pending ticket's absolute `max_driver_wait_ms` deadline. Submitting an
-/// expired response returns `TicketExpired` after terminating and reaping the session as
-/// `TerminationReason::DriverWaitTimeout`.
+/// Rejection error for manual `TurnSession::submit_response` when a duplicate, stale,
+/// cross-execution, out-of-order, or oversized response is presented (does NOT advance Generator
+/// and does NOT reset the pending ticket's absolute `max_driver_wait_ms` deadline).
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ResponseRejectError {
     #[error("execution is already finished or terminated; late response ignored")]
     SessionNotPending,
-    #[error("pending request ticket at step {step_seq} expired after {timeout_ms}ms; session terminated and worker reaped")]
-    TicketExpired { step_seq: u32, timeout_ms: u64 },
     #[error("cross-execution response rejected")]
     ExecutionMismatch,
     #[error("duplicate, stale, or out-of-order response step (expected step {expected_step}, got {actual_step})")]
@@ -396,7 +390,7 @@ impl TurnSession {
         }
         self.pending = PendingSlotState::None;
         if let Some(mut w) = self.worker.take() {
-            self.telemetry.worker_reap_status = Some(w.kill_and_reap());
+            let _ = w.kill_and_reap();
         }
         if let Some(ref existing) = self.finished {
             return existing.clone();
@@ -618,43 +612,12 @@ impl TurnSession {
         self.send_and_advance(outbound_frame)
     }
 
-    /// Explicitly reports an uncertain external write outcome on a manual `TurnSession`.
-    ///
-    /// Takes precedence over concurrent expiry, cancellation, or permission revocation,
-    /// immediately terminates & reaps without reinjection, and forbids default fallback.
-    pub fn report_uncertain_write_outcome(
-        &mut self,
-        execution_id: &str,
-        step_seq: u32,
-        request_id: &str,
-    ) -> Result<TurnOutcome, ResponseRejectError> {
-        if self.finished.is_some() {
-            return Err(ResponseRejectError::SessionNotPending);
-        }
-        let expected = match &self.pending {
-            PendingSlotState::ReadyToDispatch { ticket, .. }
-            | PendingSlotState::DispatchedOnce { ticket, .. } => ticket,
-            PendingSlotState::None => return Err(ResponseRejectError::SessionNotPending),
-        };
-        if execution_id != expected.execution_id {
-            return Err(ResponseRejectError::ExecutionMismatch);
-        }
-        if step_seq != expected.step_seq || request_id != expected.request_id {
-            return Err(ResponseRejectError::StepOrIdMismatch {
-                expected_step: expected.step_seq,
-                actual_step: step_seq,
-            });
-        }
-        self.forbid_default_fallback = true;
-        Ok(self.terminate_immediately(TerminationReason::UncertainWriteOutcome { step_seq }))
-    }
-
     /// Manual step-by-step response submission API for test harnesses and custom drivers.
     ///
     /// - Enforces the pending ticket's fixed absolute `max_driver_wait_ms` deadline BEFORE
-    ///   envelope/bounds checks (so bad/duplicate submissions never extend or reset the timer);
-    ///   expired submissions terminate and reap the session as `DriverWaitTimeout` and return
-    ///   `Err(ResponseRejectError::TicketExpired)`.
+    ///   envelope/bounds checks and again right before sending (so bad/duplicate submissions never
+    ///   extend or reset the timer); expired submissions terminate and reap the session as
+    ///   `TerminationReason::DriverWaitTimeout` (subsequent calls return `Err(SessionNotPending)`).
     /// - Non-expired out-of-order, duplicate, cross-execution, or oversized responses return
     ///   `Err(ResponseRejectError)` WITHOUT consuming the pending ticket or advancing QuickJS.
     /// - Uses the immutable `SideEffectClass` captured when the ticket was issued (never
@@ -707,15 +670,11 @@ impl TurnSession {
 
         // 1. Check fixed absolute ticket deadline FIRST so malformed/duplicate calls cannot reset or bypass expiry.
         if Instant::now() >= deadline {
-            let timeout_ms = self.limits.max_driver_wait_ms;
-            self.terminate_immediately(TerminationReason::DriverWaitTimeout {
+            let out = self.terminate_immediately(TerminationReason::DriverWaitTimeout {
                 step_seq: expected_step,
-                timeout_ms,
+                timeout_ms: self.limits.max_driver_wait_ms,
             });
-            return Err(ResponseRejectError::TicketExpired {
-                step_seq: expected_step,
-                timeout_ms,
-            });
+            return Ok(SessionStep::Finished(out));
         }
 
         // 2. Check cancellation and live authorization (without retroactively re-classifying side effects).
@@ -782,15 +741,11 @@ impl TurnSession {
 
         // 4. Re-check absolute ticket deadline right before accepting and sending the resume frame.
         if Instant::now() >= deadline {
-            let timeout_ms = self.limits.max_driver_wait_ms;
-            self.terminate_immediately(TerminationReason::DriverWaitTimeout {
+            let out = self.terminate_immediately(TerminationReason::DriverWaitTimeout {
                 step_seq: expected_step,
-                timeout_ms,
+                timeout_ms: self.limits.max_driver_wait_ms,
             });
-            return Err(ResponseRejectError::TicketExpired {
-                step_seq: expected_step,
-                timeout_ms,
-            });
+            return Ok(SessionStep::Finished(out));
         }
 
         if was_ready && frozen_side_effect == SideEffectClass::Mutating {
@@ -865,15 +820,25 @@ impl TurnSession {
             return;
         }
 
+        // Share ONE absolute IPC watchdog deadline across input bounds encoding + spawn +
+        // StartTurn encoding/write + initial worker step + read + pre-accept check!
+        let ipc_timeout = self.limits.host_step_watchdog_timeout();
+        let ipc_timeout_ms = ipc_timeout.as_millis() as u64;
+        let ipc_deadline = Instant::now() + ipc_timeout;
+
         if let Err(err) = validate_value_bounds(&input, &self.limits) {
             self.terminate_immediately(TerminationReason::InvalidInput(err));
             return;
         }
 
-        // Share ONE absolute IPC watchdog deadline across bootstrap send + initial worker step + recv!
-        let ipc_timeout = self.limits.host_step_watchdog_timeout();
-        let ipc_timeout_ms = ipc_timeout.as_millis() as u64;
-        let ipc_deadline = Instant::now() + ipc_timeout;
+        if Instant::now() >= ipc_deadline {
+            self.terminate_immediately(TerminationReason::WorkerTransport(
+                WorkerTransportError::StepWatchdogTimeout {
+                    timeout_ms: ipc_timeout_ms,
+                },
+            ));
+            return;
+        }
 
         let mut worker = match WorkerSubprocess::spawn(executable, &self.limits) {
             Ok(w) => w,
@@ -898,7 +863,7 @@ impl TurnSession {
             ipc_timeout_ms,
             &self.cancel,
         ) {
-            self.telemetry.worker_reap_status = Some(worker.kill_and_reap());
+            let _ = worker.kill_and_reap();
             match err {
                 WorkerTransportError::Cancelled => {
                     self.terminate_immediately(TerminationReason::Cancelled);
@@ -1093,7 +1058,7 @@ impl TurnSession {
                 }
 
                 if let Some(mut w) = self.worker.take() {
-                    self.telemetry.worker_reap_status = Some(w.graceful_shutdown_or_kill());
+                    let _ = w.graceful_shutdown_or_kill();
                 }
 
                 self.telemetry.host_total_us = self.turn_started_at.elapsed().as_micros() as u64;
@@ -1343,6 +1308,28 @@ impl ProgramHost {
                     DriverSubmission::Ready(out) => out,
                     DriverSubmission::Pending(mut pending_call) => {
                         loop {
+                            // 1. Verify unified absolute deadline BEFORE polling `pending_call`.
+                            let now_before_poll = Instant::now();
+                            if now_before_poll >= deadline {
+                                pending_call.abort();
+                                return Ok(session.terminate_immediately(
+                                    TerminationReason::DriverWaitTimeout {
+                                        step_seq: ticket.step_seq,
+                                        timeout_ms: self.limits.max_driver_wait_ms,
+                                    },
+                                ));
+                            }
+
+                            // 2. Poll before mid-wait cancel/revocation abort so a ready
+                            //    `UncertainWriteOutcome` is never masked by concurrent revocation/cancel
+                            //    (`complete_dispatched_step` re-checks deadline, cancel, and live auth
+                            //    before accepting any `Resolve` or `RecoverableError`).
+                            let elapsed_for_poll =
+                                now_before_poll.saturating_duration_since(submit_at);
+                            if let Some(ready_out) = pending_call.poll(elapsed_for_poll) {
+                                break ready_out;
+                            }
+
                             if cancel.is_cancelled() {
                                 pending_call.abort();
                                 return Ok(
@@ -1362,26 +1349,6 @@ impl ProgramHost {
                                         target,
                                     },
                                 ));
-                            }
-
-                            // Verify unified absolute deadline BEFORE polling `pending_call`.
-                            let now_before_poll = Instant::now();
-                            if now_before_poll >= deadline {
-                                pending_call.abort();
-                                return Ok(session.terminate_immediately(
-                                    TerminationReason::DriverWaitTimeout {
-                                        step_seq: ticket.step_seq,
-                                        timeout_ms: self.limits.max_driver_wait_ms,
-                                    },
-                                ));
-                            }
-
-                            // Because `now_before_poll < deadline` and `submit_at >= ticket_issued_at`,
-                            // `elapsed_for_poll` is strictly `< max_driver_wait_ms`.
-                            let elapsed_for_poll =
-                                now_before_poll.saturating_duration_since(submit_at);
-                            if let Some(ready_out) = pending_call.poll(elapsed_for_poll) {
-                                break ready_out;
                             }
 
                             let now_after_poll = Instant::now();

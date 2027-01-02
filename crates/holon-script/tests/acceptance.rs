@@ -2196,17 +2196,20 @@ fn regression_round2_absolute_deadlines_uncertain_write_precedence_manual_mutati
 
     // 1b. Manual `start_session` with `max_driver_wait_ms = 5`:
     //     - Submitting a bad/duplicate response does NOT reset the 5ms ticket deadline;
-    //     - Submitting after 25ms (or > 5ms) rejects as `TicketExpired`, terminates & reaps!
+    //     - Submitting after 25ms terminates & reaps as `DriverWaitTimeout` (never Completed),
+    //       and subsequent calls return `Err(ResponseRejectError::SessionNotPending)`.
     {
         let mut limits = ScriptLimits::default();
         limits.max_driver_wait_ms = 5;
         let host = ProgramHost::new(worker_executable(), limits);
         host.publish_candidate(
-            r#"export function* main(self) { return yield self.tool("Read", {}); }"#,
+            r#"export function* main(self) { return yield self.tool("Save", {}); }"#,
         )
         .unwrap();
 
-        let perms = Arc::new(RwLock::new(PermissionPolicy::allow_all_tools(["Read"])));
+        let perms = Arc::new(RwLock::new(
+            PermissionPolicy::default().with_mutating_tool("Save"),
+        ));
         let mut session = host
             .start_session(
                 json!({}),
@@ -2217,7 +2220,7 @@ fn regression_round2_absolute_deadlines_uncertain_write_precedence_manual_mutati
             .unwrap();
         let pid = session.worker_pid().unwrap();
         let SessionStep::Pending(ticket) = session.current_step() else {
-            panic!("expected pending Read step");
+            panic!("expected pending Save step");
         };
 
         // Submit an out-of-order response before expiry: must fail without resetting deadline.
@@ -2229,31 +2232,29 @@ fn regression_round2_absolute_deadlines_uncertain_write_precedence_manual_mutati
         });
 
         thread::sleep(Duration::from_millis(25));
-        let expired_err = session
+        let expired_step = session
             .submit_response(SessionResponse {
                 execution_id: ticket.execution_id.clone(),
                 step_seq: ticket.step_seq,
                 request_id: ticket.request_id.clone(),
                 payload: SessionResponsePayload::Value(json!({ "late": true })),
             })
-            .expect_err("25ms late response on 5ms deadline must be rejected");
-        assert_eq!(
-            expired_err,
-            ResponseRejectError::TicketExpired {
-                step_seq: 0,
-                timeout_ms: 5,
-            }
+            .unwrap();
+        assert!(
+            matches!(
+                expired_step,
+                SessionStep::Finished(TurnOutcome::Terminated {
+                    reason: TerminationReason::DriverWaitTimeout {
+                        step_seq: 0,
+                        timeout_ms: 5,
+                    },
+                    fallback_to_default_allowed: false,
+                    ref telemetry,
+                }) if telemetry.mutating_dispatches == 0
+            ),
+            "25ms late response on 5ms mutating ticket must terminate DriverWaitTimeout with fallback=false, got {:?}",
+            expired_step
         );
-        assert!(matches!(
-            session.current_step(),
-            SessionStep::Finished(TurnOutcome::Terminated {
-                reason: TerminationReason::DriverWaitTimeout {
-                    step_seq: 0,
-                    timeout_ms: 5,
-                },
-                ..
-            })
-        ));
         assert_reaped_eventually(pid);
 
         // Any subsequent submission after expiry termination gets `SessionNotPending`.

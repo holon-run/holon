@@ -5,8 +5,9 @@
 use holon_script::{
     measure_bounded_worker_costs, probe_pid_state, CancellationToken, CountingFakeDriver,
     DiagnosticPhase, DriverDispatchOutcome, FakeStepRule, PermissionPolicy, PermissionTarget,
-    ProcessAliveState, ProgramHost, ProtocolError, ScriptDiagnosticCode, ScriptLimits,
-    TerminationReason, TurnBudget, TurnOutcome, WorkerExecutable, WorkerFailureKind,
+    ProcessAliveState, ProgramHost, ProtocolError, ResponseRejectError, ScriptDiagnosticCode,
+    ScriptLimits, SessionResponse, SessionResponsePayload, SessionStep, TerminationReason,
+    TurnBudget, TurnOutcome, WorkerExecutable, WorkerFailureKind,
 };
 use serde_json::json;
 use std::io::Write;
@@ -397,6 +398,98 @@ fn holon_binary_worker_enforces_review_regressions_end_to_end() {
                 ..
             }
         ));
+
+        // Manual 5ms ticket + 25ms sleep on real `holon` binary -> DriverWaitTimeout + reaped.
+        let mut manual_exp = tight_host
+            .start_session(
+                json!({}),
+                Arc::new(RwLock::new(PermissionPolicy::allow_all_tools(["Op"]))),
+                TurnBudget::default(),
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let exp_pid = manual_exp.worker_pid().unwrap();
+        let SessionStep::Pending(exp_t) = manual_exp.current_step() else {
+            panic!("expected pending Op ticket");
+        };
+        thread::sleep(Duration::from_millis(25));
+        let exp_step = manual_exp
+            .submit_response(SessionResponse {
+                execution_id: exp_t.execution_id.clone(),
+                step_seq: exp_t.step_seq,
+                request_id: exp_t.request_id.clone(),
+                payload: SessionResponsePayload::Value(json!("late")),
+            })
+            .unwrap();
+        assert!(matches!(
+            exp_step,
+            SessionStep::Finished(TurnOutcome::Terminated {
+                reason: TerminationReason::DriverWaitTimeout {
+                    step_seq: 0,
+                    timeout_ms: 5,
+                },
+                ..
+            })
+        ));
+        assert_reaped(exp_pid);
+        assert_eq!(
+            manual_exp
+                .submit_response(SessionResponse {
+                    execution_id: exp_t.execution_id,
+                    step_seq: exp_t.step_seq,
+                    request_id: exp_t.request_id,
+                    payload: SessionResponsePayload::Value(json!("late2")),
+                })
+                .unwrap_err(),
+            ResponseRejectError::SessionNotPending
+        );
+
+        // Manual mutating `Save` ticket handed out -> revoked -> submitted -> fallback=false, mutating_dispatches=0.
+        let mut manual_save_perms = PermissionPolicy::default().with_mutating_tool("Op");
+        let shared_save_perms = Arc::new(RwLock::new(manual_save_perms.clone()));
+        let mut wide_limits = ScriptLimits::default();
+        wide_limits.max_driver_wait_ms = 5_000;
+        let save_host = ProgramHost::new(holon_worker_executable(), wide_limits);
+        save_host
+            .publish_candidate(
+                r#"export function* main(self) { return yield self.tool("Op", {}); }"#,
+            )
+            .unwrap();
+        let mut manual_mut = save_host
+            .start_session(
+                json!({}),
+                Arc::clone(&shared_save_perms),
+                TurnBudget::default(),
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let mut_pid = manual_mut.worker_pid().unwrap();
+        let SessionStep::Pending(mut_t) = manual_mut.current_step() else {
+            panic!("expected pending mutating Op ticket");
+        };
+        manual_save_perms.allowed_tools.remove("Op");
+        manual_save_perms.tool_side_effects.clear();
+        *shared_save_perms.write().unwrap() = manual_save_perms;
+        let rev_step = manual_mut
+            .submit_response(SessionResponse {
+                execution_id: mut_t.execution_id,
+                step_seq: mut_t.step_seq,
+                request_id: mut_t.request_id,
+                payload: SessionResponsePayload::Value(json!(true)),
+            })
+            .unwrap();
+        assert!(matches!(
+            rev_step,
+            SessionStep::Finished(TurnOutcome::Terminated {
+                reason: TerminationReason::PermissionDenied {
+                    step_seq: 0,
+                    target: PermissionTarget::Tool,
+                },
+                fallback_to_default_allowed: false,
+                ref telemetry,
+            }) if telemetry.mutating_dispatches == 0
+        ));
+        assert_reaped(mut_pid);
     }
 }
 

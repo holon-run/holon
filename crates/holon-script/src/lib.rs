@@ -27,9 +27,8 @@ pub use protocol::{
     WorkerFailureKind,
 };
 pub use subprocess::{
-    probe_pid_state, sample_proc_memory, sweep_deferred_reaper, CancellationToken,
-    ProcMemorySample, ProcessAliveState, ReapStatus, WorkerExecutable, WorkerSubprocess,
-    WorkerTransportError, DEFAULT_SYNC_REAP_TIMEOUT, MAX_FALLBACK_FD_SCAN,
+    probe_pid_state, sample_proc_memory, CancellationToken, ProcMemorySample, ProcessAliveState,
+    WorkerExecutable, WorkerSubprocess, WorkerTransportError,
 };
 pub use worker::{
     maybe_run_from_args_os, maybe_run_internal_worker_from_env, run_stdio_worker,
