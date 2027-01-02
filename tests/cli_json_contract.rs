@@ -26,8 +26,7 @@ fn holon_bin() -> PathBuf {
         .expect("CARGO_BIN_EXE_holon should be set for integration tests")
 }
 
-fn isolated_holon_command(home: &tempfile::TempDir) -> Command {
-    let mut command = Command::new(holon_bin());
+fn apply_isolated_holon_base_env(command: &mut Command, home: &tempfile::TempDir) {
     command
         .env("HOLON_HOME", home.path())
         .env("HOLON_AGENT_ID", "main")
@@ -46,6 +45,52 @@ fn isolated_holon_command(home: &tempfile::TempDir) -> Command {
         .env_remove("HOLON_CONTROL_TOKEN")
         .env_remove("HOLON_CONTROL_AUTH_MODE")
         .env_remove("RUST_LOG");
+}
+
+fn isolated_holon_command(home: &tempfile::TempDir) -> Command {
+    let mut command = Command::new(holon_bin());
+    apply_isolated_holon_base_env(&mut command, home);
+    command
+}
+
+/// Hermetic, offline CLI/serve command builder scoped strictly to tests that
+/// must isolate inherited host credentials, fallback providers, and outbound
+/// network access without changing default behavior for other CLI contract tests.
+fn isolated_offline_holon_command(home: &tempfile::TempDir, model_base_url: &str) -> Command {
+    let user_home = home.path().join("offline-user-home");
+    let codex_home = home.path().join("offline-codex-home");
+    std::fs::create_dir_all(&user_home).expect("create isolated offline HOME");
+    std::fs::create_dir_all(&codex_home).expect("create isolated offline CODEX_HOME");
+
+    let mut command = Command::new(holon_bin());
+    command.env_clear();
+    for preserved in [
+        "PATH",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "SYSTEMROOT",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "LLVM_PROFILE_FILE",
+        "CARGO_LLVM_COV",
+        "CARGO_LLVM_COV_TARGET_DIR",
+    ] {
+        if let Some(value) = std::env::var_os(preserved) {
+            command.env(preserved, value);
+        }
+    }
+    apply_isolated_holon_base_env(&mut command, home);
+    command
+        .env("HOME", &user_home)
+        .env("USERPROFILE", &user_home)
+        .env("CODEX_HOME", &codex_home)
+        .env("OPENAI_API_KEY", "test-offline-local-key")
+        .env("HOLON_OPENAI_BASE_URL", model_base_url)
+        .env("OPENAI_BASE_URL", model_base_url)
+        .env("HOLON_DISABLE_PROVIDER_FALLBACK", "true")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost");
     command
 }
 
@@ -2151,18 +2196,329 @@ fn format_attributed_delete_failure(
     )
 }
 
-fn run_attributed_delete_json(
+#[derive(Default)]
+struct OfflineResponsesModelState {
+    shutdown: bool,
+    started_requests: usize,
+    completed_requests: usize,
+    in_flight_requests: usize,
+    hold_next: bool,
+    holding: bool,
+    held_requests: usize,
+}
+
+#[derive(Clone, Copy)]
+struct OfflineResponsesModelSnapshot {
+    started: usize,
+    completed: usize,
+    in_flight: usize,
+    held: usize,
+}
+
+/// Loopback-only controllable OpenAI `/v1/responses` stub for offline CLI
+/// creation tests. Never contacts external networks and optionally holds one
+/// default bootstrap intro turn in flight for deterministic pre-settlement
+/// vs post-settlement synchronization.
+struct OfflineLocalResponsesModel {
+    addr: std::net::SocketAddr,
+    shared: Arc<(Mutex<OfflineResponsesModelState>, Condvar)>,
+    accept_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl OfflineLocalResponsesModel {
+    fn start() -> Self {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind offline local responses stub");
+        let addr = listener.local_addr().expect("offline stub local_addr");
+        let shared = Arc::new((
+            Mutex::new(OfflineResponsesModelState::default()),
+            Condvar::new(),
+        ));
+        let accept_shared = Arc::clone(&shared);
+        let accept_thread = thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(mut stream) = incoming else {
+                    break;
+                };
+                {
+                    let (lock, _) = &*accept_shared;
+                    if lock
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .shutdown
+                    {
+                        break;
+                    }
+                }
+                let conn_shared = Arc::clone(&accept_shared);
+                thread::spawn(move || {
+                    handle_offline_local_responses_connection(&mut stream, &conn_shared);
+                });
+            }
+        });
+        Self {
+            addr,
+            shared,
+            accept_thread: Some(accept_thread),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}/v1", self.addr)
+    }
+
+    fn snapshot(&self) -> OfflineResponsesModelSnapshot {
+        let (lock, _) = &*self.shared;
+        let state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        OfflineResponsesModelSnapshot {
+            started: state.started_requests,
+            completed: state.completed_requests,
+            in_flight: state.in_flight_requests,
+            held: state.held_requests,
+        }
+    }
+
+    fn completed_requests(&self) -> usize {
+        self.snapshot().completed
+    }
+
+    fn hold_next_response(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.hold_next = true;
+        cvar.notify_all();
+    }
+
+    fn wait_until_holding(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !state.holding {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for offline local model to hold default intro turn: \
+                 started={} completed={} in_flight={} held={}",
+                state.started_requests,
+                state.completed_requests,
+                state.in_flight_requests,
+                state.held_requests
+            );
+            let (next_state, _) = cvar
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next_state;
+        }
+    }
+
+    fn release_handle(&self) -> Arc<(Mutex<OfflineResponsesModelState>, Condvar)> {
+        Arc::clone(&self.shared)
+    }
+}
+
+fn release_held_offline_responses(shared: &Arc<(Mutex<OfflineResponsesModelState>, Condvar)>) {
+    let (lock, cvar) = &**shared;
+    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.hold_next = false;
+    state.holding = false;
+    cvar.notify_all();
+}
+
+impl Drop for OfflineLocalResponsesModel {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.shutdown = true;
+            state.hold_next = false;
+            state.holding = false;
+            cvar.notify_all();
+        }
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn read_offline_http_post_request(stream: &mut std::net::TcpStream) -> Option<(String, Value)> {
+    use std::io::Read;
+
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .ok()?;
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 256 * 1024 {
+            return None;
+        }
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let mut req_line = lines.next()?.split_whitespace();
+    if req_line.next()? != "POST" {
+        return None;
+    }
+    let path = req_line.next()?.to_owned();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    if content_length > 4 * 1024 * 1024 {
+        return None;
+    }
+    let body_start = header_end + 4;
+    while buf.len() < body_start + content_length {
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    }
+    let body = serde_json::from_slice(&buf[body_start..body_start + content_length])
+        .unwrap_or_else(|_| json!({}));
+    Some((path, body))
+}
+
+fn write_offline_http_response(
+    stream: &mut std::net::TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &str,
+) {
+    use std::io::Write;
+
+    let reply = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(reply.as_bytes());
+    let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+fn handle_offline_local_responses_connection(
+    stream: &mut std::net::TcpStream,
+    shared: &Arc<(Mutex<OfflineResponsesModelState>, Condvar)>,
+) {
+    let Some((path, req_body)) = read_offline_http_post_request(stream) else {
+        return;
+    };
+    if !path.ends_with("/responses") {
+        write_offline_http_response(
+            stream,
+            501,
+            "Not Implemented",
+            "application/json",
+            r#"{"error":{"message":"endpoint not implemented in offline stub","type":"server_error"}}"#,
+        );
+        return;
+    }
+
+    let seq = {
+        let (lock, cvar) = &**shared;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.started_requests += 1;
+        state.in_flight_requests += 1;
+        let seq = state.started_requests;
+        if state.hold_next {
+            state.hold_next = false;
+            state.holding = true;
+            state.held_requests += 1;
+            cvar.notify_all();
+            while state.holding && !state.shutdown {
+                state = cvar
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        } else {
+            cvar.notify_all();
+        }
+        seq
+    };
+
+    let response_obj = json!({
+        "id": format!("resp_offline_{seq}"),
+        "object": "response",
+        "status": "completed",
+        "usage": { "input_tokens": 4, "output_tokens": 1 },
+        "output": [
+            {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{ "type": "output_text", "text": "offline-intro-settled" }]
+            }
+        ]
+    });
+    if req_body.get("stream") == Some(&json!(true)) {
+        let completed_event = json!({
+            "type": "response.completed",
+            "response": response_obj,
+        });
+        let sse = format!("event: response.completed\ndata: {completed_event}\n\n");
+        write_offline_http_response(stream, 200, "OK", "text/event-stream", &sse);
+    } else {
+        write_offline_http_response(
+            stream,
+            200,
+            "OK",
+            "application/json",
+            &response_obj.to_string(),
+        );
+    }
+
+    let (lock, cvar) = &**shared;
+    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.in_flight_requests = state.in_flight_requests.saturating_sub(1);
+    state.completed_requests += 1;
+    cvar.notify_all();
+}
+
+fn spawn_offline_local_serve(
     home: &tempfile::TempDir,
-    serve: &ServeChild,
-    attempt_label: &str,
-    agent_id: &str,
+    model_base_url: &str,
+) -> (ServeChild, String) {
+    let mut command = isolated_offline_holon_command(home, model_base_url);
+    command.args(["serve", "--listen", "127.0.0.1:0"]);
+    spawn_serve_command(command)
+}
+
+fn run_offline_json_with_env(
+    home: &tempfile::TempDir,
+    model_base_url: &str,
+    args: &[&str],
     envs: &[(&str, &str)],
 ) -> Value {
-    let args = ["agent", "delete", agent_id, "-y", "--json"];
-    let mut command = isolated_holon_command(home);
+    let mut command = isolated_offline_holon_command(home, model_base_url);
     for (key, value) in envs {
         command.env(key, value);
     }
+    let output = command.args(args).output().expect("run offline holon CLI");
+    assert_success(output, args)
+}
+
+fn run_attributed_delete_command_json(
+    mut command: Command,
+    serve: &ServeChild,
+    attempt_label: &str,
+    agent_id: &str,
+) -> Value {
+    let args = ["agent", "delete", agent_id, "-y", "--json"];
     let output = command
         .args(args)
         .output()
@@ -2189,22 +2545,317 @@ fn run_attributed_delete_json(
     })
 }
 
+fn run_offline_attributed_delete_json(
+    home: &tempfile::TempDir,
+    model_base_url: &str,
+    serve: &ServeChild,
+    attempt_label: &str,
+    agent_id: &str,
+    envs: &[(&str, &str)],
+) -> Value {
+    let mut command = isolated_offline_holon_command(home, model_base_url);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    run_attributed_delete_command_json(command, serve, attempt_label, agent_id)
+}
+
+fn sanitize_scalar_or_missing(value: Option<&str>) -> String {
+    value
+        .and_then(sanitize_test_evidence_token)
+        .unwrap_or_else(|| "missing".to_owned())
+}
+
+/// Read-only probe verifying for `(agent_id, expected_incarnation)` that:
+/// 1. Identity is `active` at `expected_incarnation` with no active deletion job;
+/// 2. All five background bootstrap steps (`template`, `runtime`, `workspace`,
+///    `model`, `initial_message`) have reached `succeeded` (`status == "ready"`),
+///    so no delayed default intro message can be enqueued afterward;
+/// 3. The default intro turn for this incarnation has already run and durably
+///    committed terminal completion (`turn_index >= 1`,
+///    `last_turn_terminal.kind == "completed"`,
+///    `last_turn_terminal.turn_index == turn_index`, no runtime failure);
+/// 4. No turn, run, work item, or queued message remains pending or in flight.
+///
+/// Returns `(is_settled, redacted_scalar_evidence)`.
+fn probe_created_agent_intro_readiness(
+    client: &reqwest::blocking::Client,
+    addr: &str,
+    agent_id: &str,
+    expected_incarnation: u64,
+    local_model: &OfflineLocalResponsesModel,
+) -> (bool, String) {
+    let fetch_json = |path: &str| -> (u16, Option<Value>) {
+        let url = format!("http://{addr}{path}");
+        match client.get(&url).send() {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let parsed = resp
+                    .text()
+                    .ok()
+                    .and_then(|body| serde_json::from_str::<Value>(&body).ok());
+                (code, parsed)
+            }
+            Err(_) => (0, None),
+        }
+    };
+
+    let (detail_http, detail) = fetch_json(&format!("/api/control/agents/{agent_id}/detail"));
+    let (status_http, status) = fetch_json(&format!("/api/agents/{agent_id}/status"));
+    let (state_http, state_snap) = fetch_json(&format!("/api/agents/{agent_id}/state"));
+    let (queue_http, queue) = fetch_json(&format!("/api/agents/{agent_id}/queue/messages"));
+    let model_snap = local_model.snapshot();
+
+    let detail_id_ok = detail
+        .as_ref()
+        .is_some_and(|d| d["identity"]["agent_id"].as_str() == Some(agent_id));
+    let detail_incarnation = detail
+        .as_ref()
+        .and_then(|d| d["identity"]["incarnation"].as_u64());
+    let detail_status = detail
+        .as_ref()
+        .and_then(|d| d["identity"]["status"].as_str());
+    let deletion_status = detail
+        .as_ref()
+        .and_then(|d| d["deletion"]["status"].as_str());
+    let no_active_deletion = detail.as_ref().is_some_and(|d| {
+        d.get("deletion").is_none_or(Value::is_null)
+            || (expected_incarnation > 1 && deletion_status == Some("completed"))
+    });
+    let bootstrap_status = detail
+        .as_ref()
+        .and_then(|d| d["bootstrap"]["status"].as_str());
+    let step_status = |step: &str| -> Option<&str> {
+        detail
+            .as_ref()
+            .and_then(|d| d["bootstrap"][step]["status"].as_str())
+    };
+    let t_step = step_status("template");
+    let r_step = step_status("runtime");
+    let w_step = step_status("workspace");
+    let m_step = step_status("model");
+    let i_step = step_status("initial_message");
+    let all_steps_succeeded = [t_step, r_step, w_step, m_step, i_step]
+        .into_iter()
+        .all(|step| step == Some("succeeded"));
+
+    let status_id_ok = status
+        .as_ref()
+        .is_some_and(|s| s["identity"]["agent_id"].as_str() == Some(agent_id));
+    let status_incarnation = status
+        .as_ref()
+        .and_then(|s| s["identity"]["incarnation"].as_u64());
+    let status_identity_state = status
+        .as_ref()
+        .and_then(|s| s["identity"]["status"].as_str());
+    let runtime_status = status.as_ref().and_then(|s| s["agent"]["status"].as_str());
+    let turn_index = status
+        .as_ref()
+        .and_then(|s| s["agent"]["turn_index"].as_u64());
+    let state_incarnation = state_snap
+        .as_ref()
+        .and_then(|s| s["agent"]["identity"]["incarnation"].as_u64());
+    let state_turn_index = state_snap
+        .as_ref()
+        .and_then(|s| s["agent"]["agent"]["turn_index"].as_u64());
+    let terminal_kind = state_snap
+        .as_ref()
+        .and_then(|s| s["agent"]["agent"]["last_turn_terminal"]["kind"].as_str());
+    let terminal_turn_index = state_snap
+        .as_ref()
+        .and_then(|s| s["agent"]["agent"]["last_turn_terminal"]["turn_index"].as_u64());
+    let terminal_turn_id_present = state_snap.as_ref().is_some_and(|s| {
+        s["agent"]["agent"]["last_turn_terminal"]["turn_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    });
+    let state_current_turn_present = state_snap
+        .as_ref()
+        .is_none_or(|s| !s["agent"]["agent"]["current_turn_id"].is_null());
+    let current_turn_present = status
+        .as_ref()
+        .is_none_or(|s| !s["agent"]["current_turn_id"].is_null());
+    let current_run_present = status
+        .as_ref()
+        .is_none_or(|s| !s["agent"]["current_run_id"].is_null());
+    let current_turn_wi_present = status
+        .as_ref()
+        .is_none_or(|s| !s["agent"]["current_turn_work_item_id"].is_null());
+    let pending = status.as_ref().and_then(|s| s["agent"]["pending"].as_u64());
+    let runtime_failure_present = state_snap
+        .as_ref()
+        .is_some_and(|s| !s["agent"]["agent"]["last_runtime_failure"].is_null());
+
+    let queue_id_ok = queue
+        .as_ref()
+        .is_some_and(|q| q["agent_id"].as_str() == Some(agent_id));
+    let queue_total = queue.as_ref().and_then(|q| q["total"].as_u64());
+    let queue_entries_empty = queue
+        .as_ref()
+        .and_then(|q| q["entries"].as_array())
+        .is_some_and(Vec::is_empty);
+
+    let settled = detail_http == 200
+        && status_http == 200
+        && state_http == 200
+        && queue_http == 200
+        && detail_id_ok
+        && detail_incarnation == Some(expected_incarnation)
+        && detail_status == Some("active")
+        && no_active_deletion
+        && bootstrap_status == Some("ready")
+        && all_steps_succeeded
+        && status_id_ok
+        && status_incarnation == Some(expected_incarnation)
+        && status_identity_state == Some("active")
+        && state_incarnation == Some(expected_incarnation)
+        && runtime_status.is_some_and(|st| st != "awake_running")
+        && turn_index.is_some_and(|idx| idx >= 1)
+        && state_turn_index == turn_index
+        && terminal_kind == Some("completed")
+        && terminal_turn_index == turn_index
+        && terminal_turn_id_present
+        && !state_current_turn_present
+        && !current_turn_present
+        && !current_run_present
+        && !current_turn_wi_present
+        && pending == Some(0)
+        && !runtime_failure_present
+        && queue_id_ok
+        && queue_total == Some(0)
+        && queue_entries_empty
+        && model_snap.in_flight == 0;
+
+    let evidence = format!(
+        "agent_id={} expected_incarnation={expected_incarnation} \
+         detail_http={detail_http} detail_incarnation={detail_incarnation:?} detail_status={} \
+         no_active_deletion={no_active_deletion} deletion_status={} bootstrap_status={} \
+         bootstrap_steps=t:{}/r:{}/w:{}/m:{}/i:{} \
+         status_http={status_http} status_incarnation={status_incarnation:?} \
+         status_identity={} runtime_status={} turn_index={turn_index:?} \
+         state_http={state_http} state_incarnation={state_incarnation:?} state_turn_index={state_turn_index:?} \
+         terminal_kind={} terminal_turn_index={terminal_turn_index:?} \
+         terminal_turn_id_present={terminal_turn_id_present} \
+         state_current_turn_present={state_current_turn_present} \
+         current_turn_present={current_turn_present} current_run_present={current_run_present} \
+         current_turn_work_item_present={current_turn_wi_present} pending={pending:?} \
+         runtime_failure_present={runtime_failure_present} \
+         queue_http={queue_http} queue_total={queue_total:?} queue_entries_empty={queue_entries_empty} \
+         local_model_started={} local_model_completed={} local_model_in_flight={} local_model_held={}",
+        sanitize_scalar_or_missing(Some(agent_id)),
+        sanitize_scalar_or_missing(detail_status),
+        sanitize_scalar_or_missing(deletion_status),
+        sanitize_scalar_or_missing(bootstrap_status),
+        sanitize_scalar_or_missing(t_step),
+        sanitize_scalar_or_missing(r_step),
+        sanitize_scalar_or_missing(w_step),
+        sanitize_scalar_or_missing(m_step),
+        sanitize_scalar_or_missing(i_step),
+        sanitize_scalar_or_missing(status_identity_state),
+        sanitize_scalar_or_missing(runtime_status),
+        sanitize_scalar_or_missing(terminal_kind),
+        model_snap.started,
+        model_snap.completed,
+        model_snap.in_flight,
+        model_snap.held,
+    );
+    (settled, evidence)
+}
+
+fn wait_for_created_agent_intro_settled_with_observer(
+    serve: &mut ServeChild,
+    addr: &str,
+    agent_id: &str,
+    expected_incarnation: u64,
+    local_model: &OfflineLocalResponsesModel,
+    mut on_unsettled_poll: impl FnMut(&str),
+) {
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("build loopback readiness probe HTTP client");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last_evidence = String::from("no_probe_executed");
+    loop {
+        if let Ok(Some(exit_status)) = serve.child.try_wait() {
+            panic!(
+                "holon serve exited while waiting for created agent readiness \
+                 (exit_code={:?})\nredacted_readiness_evidence: {last_evidence}",
+                exit_status.code()
+            );
+        }
+        let (settled, evidence) = probe_created_agent_intro_readiness(
+            &client,
+            addr,
+            agent_id,
+            expected_incarnation,
+            local_model,
+        );
+        if settled {
+            return;
+        }
+        last_evidence = evidence;
+        on_unsettled_poll(&last_evidence);
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for created agent to finish bootstrap and settle intro turn\n\
+             redacted_readiness_evidence: {last_evidence}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_for_created_agent_intro_settled(
+    serve: &mut ServeChild,
+    addr: &str,
+    agent_id: &str,
+    expected_incarnation: u64,
+    local_model: &OfflineLocalResponsesModel,
+) {
+    wait_for_created_agent_intro_settled_with_observer(
+        serve,
+        addr,
+        agent_id,
+        expected_incarnation,
+        local_model,
+        |_| {},
+    );
+}
+
 #[test]
 fn agent_delete_then_recreate_reports_incarnation_json() {
     let _serve_guard = serve_test_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
-    let (serve, addr) = spawn_local_serve(&home);
+    let local_model = OfflineLocalResponsesModel::start();
+    let model_base_url = local_model.base_url();
+    let (mut serve, addr) = spawn_offline_local_serve(&home, &model_base_url);
     let envs = [("HOLON_HTTP_ADDR", addr.as_str())];
 
     // Preserve the legacy-install fixture: the configured `main` agent
     // already exists, so the created agent is not selected as the default.
-    run_json_with_env(&home, &["agent", "create", "main"], &envs);
-    let created = run_json_with_env(&home, &["agent", "create", "reborn-cli"], &envs);
-    assert_eq!(created["identity"]["incarnation"], json!(1));
+    run_offline_json_with_env(&home, &model_base_url, &["agent", "create", "main"], &envs);
+    wait_for_created_agent_intro_settled(&mut serve, &addr, "main", 1, &local_model);
 
-    let deleted = run_attributed_delete_json(&home, &serve, "submit", "reborn-cli", &envs);
+    let created = run_offline_json_with_env(
+        &home,
+        &model_base_url,
+        &["agent", "create", "reborn-cli"],
+        &envs,
+    );
+    assert_eq!(created["identity"]["incarnation"], json!(1));
+    wait_for_created_agent_intro_settled(&mut serve, &addr, "reborn-cli", 1, &local_model);
+
+    let deleted = run_offline_attributed_delete_json(
+        &home,
+        &model_base_url,
+        &serve,
+        "submit",
+        "reborn-cli",
+        &envs,
+    );
     assert_eq!(deleted["job"]["status"], json!("pending"));
     // `--json` prints the initial job; poll the idempotent delete surface
     // until the background coordinator completes the job.
@@ -2212,7 +2863,14 @@ fn agent_delete_then_recreate_reports_incarnation_json() {
     for poll_index in 1..=20 {
         std::thread::sleep(std::time::Duration::from_millis(500));
         let attempt_label = format!("poll[{poll_index}]");
-        let polled = run_attributed_delete_json(&home, &serve, &attempt_label, "reborn-cli", &envs);
+        let polled = run_offline_attributed_delete_json(
+            &home,
+            &model_base_url,
+            &serve,
+            &attempt_label,
+            "reborn-cli",
+            &envs,
+        );
         if polled["job"]["status"] == json!("completed") {
             assert_eq!(polled["identity"]["status"], json!("deleted"));
             completed = true;
@@ -2222,10 +2880,192 @@ fn agent_delete_then_recreate_reports_incarnation_json() {
     assert!(completed, "deletion job should complete: {deleted}");
 
     // The released id recreates as a new incarnation.
-    let recreated = run_json_with_env(&home, &["agent", "create", "reborn-cli"], &envs);
+    let recreated = run_offline_json_with_env(
+        &home,
+        &model_base_url,
+        &["agent", "create", "reborn-cli"],
+        &envs,
+    );
     assert_eq!(recreated["identity"]["status"], json!("active"));
     assert_eq!(recreated["identity"]["incarnation"], json!(2));
     assert_eq!(recreated["receipt"]["created"], json!(true));
+    wait_for_created_agent_intro_settled(&mut serve, &addr, "reborn-cli", 2, &local_model);
+    assert_eq!(local_model.completed_requests(), 3);
+}
+
+#[test]
+fn agent_delete_fixture_readiness_gate_prevents_pre_settlement_intro_turn_race() {
+    let _serve_guard = serve_test_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let home = tempfile::tempdir().expect("create isolated HOLON_HOME");
+    let local_model = OfflineLocalResponsesModel::start();
+    let model_base_url = local_model.base_url();
+    let (mut serve, addr) = spawn_offline_local_serve(&home, &model_base_url);
+    let envs = [("HOLON_HTTP_ADDR", addr.as_str())];
+
+    run_offline_json_with_env(&home, &model_base_url, &["agent", "create", "main"], &envs);
+    wait_for_created_agent_intro_settled(&mut serve, &addr, "main", 1, &local_model);
+    assert_eq!(local_model.completed_requests(), 1);
+
+    // Hold `reborn-cli` (incarnation 1)'s background default intro turn inside
+    // the isolated local model so we can deterministically compare:
+    // 1. Pre-fix fixture path: deleting right after `create` (even once bootstrap
+    //    itself reports `ready`) collides with the unsettled intro turn and fails
+    //    with HTTP 500 `runtime_db_error` (`deletion_execution_unsettled`).
+    // 2. Fixed fixture path: `wait_for_created_agent_intro_settled` holds back
+    //    submission while the intro turn is unsettled, unblocks once the local
+    //    model turn commits terminal evidence, and the first ordinary `DELETE`
+    //    immediately succeeds (`pending` -> `completed`/`deleted` -> incarnation 2).
+    local_model.hold_next_response();
+    let created = run_offline_json_with_env(
+        &home,
+        &model_base_url,
+        &["agent", "create", "reborn-cli"],
+        &envs,
+    );
+    assert_eq!(created["identity"]["incarnation"], json!(1));
+    local_model.wait_until_holding(Duration::from_secs(15));
+
+    let probe_client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("build loopback probe client");
+    let bootstrap_deadline = Instant::now() + Duration::from_secs(10);
+    let unsettled_evidence = loop {
+        let (settled, evidence) = probe_created_agent_intro_readiness(
+            &probe_client,
+            &addr,
+            "reborn-cli",
+            1,
+            &local_model,
+        );
+        assert!(
+            !settled,
+            "readiness gate must not report settled while default intro turn is held: {evidence}"
+        );
+        if evidence.contains("bootstrap_status=ready") {
+            break evidence;
+        }
+        assert!(
+            Instant::now() < bootstrap_deadline,
+            "bootstrap should reach ready while intro turn is held: {evidence}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        unsettled_evidence.contains("local_model_in_flight=1"),
+        "{unsettled_evidence}"
+    );
+
+    // 1. Deterministic pre-fix control: immediate CLI delete without waiting for
+    //    intro turn settlement fails with the exact `#6174` / `#6187` signature.
+    let pre_fix_delete = isolated_offline_holon_command(&home, &model_base_url)
+        .env("HOLON_HTTP_ADDR", &addr)
+        .args(["agent", "delete", "reborn-cli", "-y", "--json"])
+        .output()
+        .expect("run pre-fix unguarded CLI delete");
+    assert_eq!(pre_fix_delete.status.code(), Some(1));
+    assert!(pre_fix_delete.stdout.is_empty());
+    let pre_fix_stderr = String::from_utf8_lossy(&pre_fix_delete.stderr);
+    let pre_fix_report = format_attributed_delete_failure(
+        "pre_fix_unguarded_submit",
+        pre_fix_delete.status.code(),
+        &pre_fix_stderr,
+        Some(serve.stderr.as_ref()),
+    );
+    for expected in [
+        "attempt=pre_fix_unguarded_submit",
+        "code=runtime_db_error",
+        "deletion_stage=job_transaction",
+        "phase=callback",
+        "deletion_accepted=not_accepted",
+        "persistence_certainty=definitely_not_committed",
+        "sqlite_code_status=missing",
+        "error_category=deletion_execution_unsettled",
+        "missing_evidence=no_matching_terminal_evidence",
+        "agent_id=reborn-cli",
+        "identity_incarnation=1",
+        "status=500",
+    ] {
+        assert!(
+            pre_fix_report.contains(expected),
+            "pre-fix unguarded delete report missing {expected:?}:\n{pre_fix_report}"
+        );
+    }
+
+    // 2. Deterministic post-fix control: start the readiness wait while the
+    //    intro turn is still held; release the local model ONLY after the wait
+    //    observes at least one unsettled poll, proving submission cannot jump
+    //    the gun before intro-turn terminal settlement.
+    let (unsettled_seen_tx, unsettled_seen_rx) = mpsc::sync_channel::<()>(1);
+    let release_handle = local_model.release_handle();
+    let releaser = thread::spawn(move || {
+        unsettled_seen_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("readiness gate must observe held unsettled intro turn before release");
+        release_held_offline_responses(&release_handle);
+    });
+    let mut unsettled_polls = 0usize;
+    wait_for_created_agent_intro_settled_with_observer(
+        &mut serve,
+        &addr,
+        "reborn-cli",
+        1,
+        &local_model,
+        |_| {
+            unsettled_polls += 1;
+            let _ = unsettled_seen_tx.try_send(());
+        },
+    );
+    releaser.join().expect("join local model releaser");
+    assert!(
+        unsettled_polls >= 1,
+        "readiness gate should block until held intro turn is released and settled"
+    );
+    assert_eq!(local_model.completed_requests(), 2);
+
+    let deleted = run_offline_attributed_delete_json(
+        &home,
+        &model_base_url,
+        &serve,
+        "submit",
+        "reborn-cli",
+        &envs,
+    );
+    assert_eq!(deleted["job"]["status"], json!("pending"));
+    let mut completed = false;
+    for poll_index in 1..=20 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let attempt_label = format!("poll[{poll_index}]");
+        let polled = run_offline_attributed_delete_json(
+            &home,
+            &model_base_url,
+            &serve,
+            &attempt_label,
+            "reborn-cli",
+            &envs,
+        );
+        if polled["job"]["status"] == json!("completed") {
+            assert_eq!(polled["identity"]["status"], json!("deleted"));
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed, "deletion job should complete: {deleted}");
+
+    let recreated = run_offline_json_with_env(
+        &home,
+        &model_base_url,
+        &["agent", "create", "reborn-cli"],
+        &envs,
+    );
+    assert_eq!(recreated["identity"]["status"], json!("active"));
+    assert_eq!(recreated["identity"]["incarnation"], json!(2));
+    assert_eq!(recreated["receipt"]["created"], json!(true));
+    wait_for_created_agent_intro_settled(&mut serve, &addr, "reborn-cli", 2, &local_model);
+    assert_eq!(local_model.completed_requests(), 3);
 }
 
 #[test]
