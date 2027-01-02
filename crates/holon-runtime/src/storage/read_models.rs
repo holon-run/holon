@@ -419,7 +419,15 @@ impl RuntimeReadModelView<'_> {
         else {
             return Ok(None);
         };
-        Ok(Some((identity, Self::project_work_queue_snapshot(row)?)))
+        let project_started = crate::diagnostics::io_probe::work_items_trace_timer();
+        let projected = Self::project_work_queue_snapshot(row)?;
+        crate::diagnostics::io_probe::record_work_items_trace(
+            project_started,
+            |trace, elapsed_ns| {
+                trace.project_assemble_ns = elapsed_ns;
+            },
+        );
+        Ok(Some((identity, projected)))
     }
 
     fn project_work_queue_snapshot(

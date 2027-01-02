@@ -71,57 +71,49 @@ internal fun MessageComposer(
         if (draft != editor.text) editor = TextFieldValue(draft, TextRange(editor.selection.end.coerceAtMost(draft.length)))
     }
     val edit: (TextFieldValue) -> Unit = { value -> editor = value; onDraft(value.text) }
-    val completion = remember(editor.text, editor.selection, editor.composition) {
-        if (editor.composition != null || !editor.selection.collapsed) null
-        else agentCompletionAt(editor.text, editor.selection.end)
+    val completionState = remember(editor.text, editor.selection, editor.composition, agents, dismissedCompletionIdentity) {
+        resolveAgentCompletion(editor, agents, dismissedCompletionIdentity)
     }
-    val completionIdentity = completion?.let { "${editor.text}\u0000${editor.selection.end}" }
-    val activeCompletion = if (completionIdentity != null && completionIdentity == dismissedCompletionIdentity) null else completion
-    val options = remember(activeCompletion, agents) {
-        activeCompletion?.let { match ->
-            agents.filter { agent ->
-                agent.id.lowercase().contains(match.query) ||
-                    agent.displayName.lowercase().contains(match.query)
-            }
-        }.orEmpty()
-    }
-    val visibleOptions = options.take(maxAgentCompletionOptions)
+    val activeCompletion = completionState.match
+    val visibleOptions = completionState.visibleOptions
     var activeCompletionIndex by remember { mutableIntStateOf(0) }
     LaunchedEffect(activeCompletion?.start, activeCompletion?.end, activeCompletion?.query, visibleOptions.joinToString { it.id }) {
         activeCompletionIndex = 0
     }
-    val activeOption = visibleOptions.getOrNull(activeCompletionIndex.coerceIn(0, (visibleOptions.size - 1).coerceAtLeast(0)))
     fun acceptAgent(agentId: String) {
-        val match = activeCompletion ?: return
-        if (!editor.selection.collapsed || editor.selection.end != match.end) return
-        val replacement = "@agent:$agentId"
-        val text = editor.text.replaceRange(match.start, match.end, replacement)
-        edit(TextFieldValue(text, TextRange(match.start + replacement.length)))
+        acceptAgentCompletion(editor, activeCompletion, agentId)?.let(edit)
     }
     val completionKeys = Modifier.onPreviewKeyEvent { event ->
-        if (event.type != KeyEventType.KeyDown || visibleOptions.isEmpty() ||
-            event.isShiftPressed || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed
+        val key = when (event.key) {
+            Key.DirectionDown -> AgentCompletionKey.Down
+            Key.DirectionUp -> AgentCompletionKey.Up
+            Key.Escape -> AgentCompletionKey.Escape
+            Key.Enter -> AgentCompletionKey.Enter
+            Key.Tab -> AgentCompletionKey.Tab
+            else -> AgentCompletionKey.Other
+        }
+        when (
+            val effect = handleAgentCompletionKey(
+                key = key,
+                isKeyDown = event.type == KeyEventType.KeyDown,
+                hasModifiers = event.isShiftPressed || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed,
+                editor = editor,
+                state = completionState,
+                activeIndex = activeCompletionIndex,
+            )
         ) {
-            false
-        } else {
-            when (event.key) {
-                Key.DirectionDown -> {
-                    activeCompletionIndex = agentCompletionIndexAfterMove(activeCompletionIndex, 1, visibleOptions.size)
-                    true
-                }
-                Key.DirectionUp -> {
-                    activeCompletionIndex = agentCompletionIndexAfterMove(activeCompletionIndex, -1, visibleOptions.size)
-                    true
-                }
-                Key.Escape -> {
-                    dismissedCompletionIdentity = completionIdentity
-                    true
-                }
-                Key.Enter, Key.Tab -> {
-                    activeOption?.let { acceptAgent(it.id) }
-                    true
-                }
-                else -> false
+            AgentCompletionKeyEffect.Ignore -> false
+            is AgentCompletionKeyEffect.MoveSelection -> {
+                activeCompletionIndex = effect.index
+                true
+            }
+            is AgentCompletionKeyEffect.Dismiss -> {
+                dismissedCompletionIdentity = effect.identity
+                true
+            }
+            is AgentCompletionKeyEffect.Accept -> {
+                effect.value?.let(edit)
+                true
             }
         }
     }

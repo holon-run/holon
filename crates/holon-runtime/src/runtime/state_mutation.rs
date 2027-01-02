@@ -4969,6 +4969,7 @@ impl RuntimeHandle {
         reserve_deadline: Option<tokio::time::Instant>,
     ) -> Result<RuntimeMutation> {
         let measurement_started = crate::diagnostics::io_probe::start_timer();
+        let work_items_owner_started = crate::diagnostics::io_probe::work_items_trace_timer();
         // reserve_all also acquires every member of a pending recovery group.
         let requested = owners.clone();
         let mut reservations = match (read_db, reserve_deadline) {
@@ -4980,6 +4981,27 @@ impl RuntimeHandle {
             (None, None) => mutation_owner::MutationOwner::reserve_all(owners).await?,
         };
         crate::diagnostics::io_probe::record_context_owner_reserved(measurement_started);
+        struct WorkItemsBeginMutationPrepareGuard(Option<std::time::Instant>);
+        impl Drop for WorkItemsBeginMutationPrepareGuard {
+            fn drop(&mut self) {
+                crate::diagnostics::io_probe::record_work_items_trace(
+                    self.0.take(),
+                    |trace, elapsed_ns| {
+                        trace.snapshot_read_prepare_ns =
+                            trace.snapshot_read_prepare_ns.saturating_add(elapsed_ns);
+                    },
+                );
+            }
+        }
+        let _work_items_prepare_guard =
+            WorkItemsBeginMutationPrepareGuard(work_items_owner_started.map(|started| {
+                let owner_ns = crate::diagnostics::io_probe::duration_ns(started.elapsed());
+                crate::diagnostics::io_probe::update_work_items_trace(|trace| {
+                    trace.mutation_owner_wait_ns =
+                        trace.mutation_owner_wait_ns.saturating_add(owner_ns);
+                });
+                std::time::Instant::now()
+            }));
         // Original responsibility must finish on the registered worker, even
         // if the scoped caller cancels while reconciliation is in progress.
         self.reconcile_reserved_mutations(&mut reservations).await?;

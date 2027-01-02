@@ -24,9 +24,9 @@ use anyhow::Result;
 
 use crate::{
     context::{
-        build_context, build_context_from_snapshot, reproject_recent_turns, BuiltContext,
-        ContextConfig, ContextHistoryPreparation, ContextSnapshot, HistorySelectionMetadata,
-        RecentTurnsReprojection,
+        build_context_from_snapshot_with_task_surface, build_context_with_task_surface,
+        reproject_recent_turns, BuiltContext, ContextConfig, ContextHistoryPreparation,
+        ContextSnapshot, HistorySelectionMetadata, RecentTurnsReprojection,
     },
     storage::AppStorage,
     system::ExecutionSnapshot,
@@ -287,7 +287,9 @@ pub(crate) fn build_effective_prompt_with_tool_prompt_context(
         .prompt_budget_estimated_tokens
         .checked_sub(time::RUNTIME_TIME_RESERVED_TOKENS)
         .ok_or_else(|| anyhow::anyhow!("context budget cannot reserve runtime time"))?;
-    let built_context = build_context(
+    let task_inspection_surface =
+        holon_context::render::tasks::TaskInspectionSurface::from_available_tools(available_tools);
+    let built_context = build_context_with_task_surface(
         storage,
         session,
         execution,
@@ -296,6 +298,7 @@ pub(crate) fn build_effective_prompt_with_tool_prompt_context(
         continuation,
         &time_reserved_config,
         agent_home,
+        task_inspection_surface,
     )
     .map_err(|error| {
         if error.is::<crate::context::ContextPlanningError>() {
@@ -340,19 +343,25 @@ pub(crate) fn build_effective_prompt_from_context_snapshot(
     mcp_usage: Option<String>,
 ) -> Result<EffectivePrompt> {
     let effective_estimated_tokens = snapshot.prepared_budget();
-    let built_context =
-        build_context_from_snapshot(snapshot, effective_estimated_tokens).map_err(|error| {
-            if error.is::<crate::context::ContextPlanningError>() {
-                error.context(ContextBuildBudget {
-                    configured_estimated_tokens: effective_estimated_tokens
-                        + time::RUNTIME_TIME_RESERVED_TOKENS,
-                    effective_estimated_tokens,
-                    runtime_time_reserved_tokens: time::RUNTIME_TIME_RESERVED_TOKENS,
-                })
-            } else {
-                error
-            }
-        })?;
+    let task_inspection_surface =
+        holon_context::render::tasks::TaskInspectionSurface::from_available_tools(available_tools);
+    let built_context = build_context_from_snapshot_with_task_surface(
+        snapshot,
+        effective_estimated_tokens,
+        task_inspection_surface,
+    )
+    .map_err(|error| {
+        if error.is::<crate::context::ContextPlanningError>() {
+            error.context(ContextBuildBudget {
+                configured_estimated_tokens: effective_estimated_tokens
+                    + time::RUNTIME_TIME_RESERVED_TOKENS,
+                effective_estimated_tokens,
+                runtime_time_reserved_tokens: time::RUNTIME_TIME_RESERVED_TOKENS,
+            })
+        } else {
+            error
+        }
+    })?;
     let mut prompt = assemble_effective_prompt(
         built_context,
         snapshot.agent(),

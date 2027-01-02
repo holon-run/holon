@@ -407,13 +407,31 @@ pub(super) fn write_tools(
     discovery: &McpDiscovery,
     tools: &[McpTool],
 ) -> Result<()> {
-    write_catalog(
+    write_discovered_tools(
         home,
         id,
         installation,
         mcp_server_info(discovery),
+        discovery.capabilities.events,
         tool_definitions(tools)?,
-        None,
+    )
+}
+
+fn write_discovered_tools(
+    home: &Path,
+    id: &str,
+    installation: &ConnectorInstanceConfigFile,
+    server_info: Option<ServerInfo>,
+    supports_events: bool,
+    tools: BTreeMap<String, Value>,
+) -> Result<()> {
+    write_catalog(
+        home,
+        id,
+        installation,
+        server_info,
+        tools,
+        (!supports_events).then_some(BTreeMap::new()),
     )
 }
 

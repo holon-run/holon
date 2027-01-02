@@ -279,7 +279,10 @@ impl WorkReadSnapshot {
 }
 impl RuntimeHandle {
     pub(crate) async fn capture_work_query_snapshot(&self) -> Result<WorkQuerySnapshot> {
+        use crate::diagnostics::io_probe;
+
         let mut mutation = self.begin_mutation().await?;
+        let prepare_started = io_probe::work_items_trace_timer();
         // Accepted list/result query: metadata can invalidate Scheduling while
         // retaining Work. Restore its original current proof before capture.
         if mutation.capture_published_root()?.scheduling.is_none() {
@@ -328,6 +331,10 @@ impl RuntimeHandle {
         let work_queue = captured
             .work
             .work_queue(&captured.state, triggers.records)?;
+        io_probe::record_work_items_trace(prepare_started, |trace, elapsed_ns| {
+            trace.snapshot_read_prepare_ns =
+                trace.snapshot_read_prepare_ns.saturating_add(elapsed_ns);
+        });
         Ok(captured.into_query_snapshot(work_queue.items))
     }
 }

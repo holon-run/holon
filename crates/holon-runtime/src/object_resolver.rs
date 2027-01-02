@@ -246,9 +246,21 @@ impl<'a> RuntimeObjectResolver<'a> {
                 let Some(entry) = self.resolve_transcript_entry(entry_id)? else {
                     return Ok(brief.text.clone());
                 };
-                Ok(self
-                    .resolve_transcript_text(&entry)?
-                    .unwrap_or_else(|| brief.text.clone()))
+                let incoming_message = if entry.kind == TranscriptEntryKind::IncomingMessage {
+                    entry
+                        .related_message_id
+                        .as_deref()
+                        .map(|id| self.resolve_message(id))
+                        .transpose()?
+                        .flatten()
+                } else {
+                    None
+                };
+                Ok(resolve_brief_content_from_preloaded(
+                    brief,
+                    Some(&entry),
+                    incoming_message.as_ref(),
+                ))
             }
         }
     }
@@ -287,6 +299,31 @@ impl<'a> RuntimeObjectResolver<'a> {
 
 pub use holon_domain::transcript_text;
 pub(crate) use holon_domain::transcript_text_projection;
+
+pub(crate) fn resolve_brief_content_from_preloaded(
+    brief: &BriefRecord,
+    transcript_entry: Option<&TranscriptEntry>,
+    incoming_message: Option<&MessageEnvelope>,
+) -> String {
+    match &brief.content_source {
+        BriefContentSource::Inline => brief.text.clone(),
+        BriefContentSource::TranscriptEntry { .. } => {
+            let Some(entry) = transcript_entry else {
+                return brief.text.clone();
+            };
+            let resolved = if entry.kind == TranscriptEntryKind::IncomingMessage {
+                if let Some(message) = incoming_message {
+                    message_body_text(&message.body)
+                } else {
+                    transcript_text(entry)
+                }
+            } else {
+                transcript_text(entry)
+            };
+            resolved.unwrap_or_else(|| brief.text.clone())
+        }
+    }
+}
 
 fn message_body_text(body: &crate::types::MessageBody) -> Option<String> {
     match body {

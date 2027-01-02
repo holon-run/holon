@@ -146,10 +146,10 @@ fn unmaterialized_installation_hints_discovery_without_schema_paths() {
     let agent_home = tempfile::tempdir().unwrap();
     let config = canonical_config(&["agent-a"]);
     let first = render(home.path(), agent_home.path(), "agent-a", &config, true).unwrap();
+    assert!(!first.contains("## Bound Connectors"));
     assert!(first.contains("Connector access enabled. Run `holon connector tools`"));
-    assert!(first.contains(
-        "Event catalog not yet synced. Ask the operator to run `holon config connector sync`"
-    ));
+    assert!(!first.contains("Event catalog not yet synced"));
+    assert!(!first.contains("holon config connector sync"));
     assert!(!first.contains("tools/"));
     assert!(!first.contains("events/"));
     let second = render(home.path(), agent_home.path(), "agent-a", &config, true).unwrap();
@@ -169,7 +169,17 @@ fn connector_access_exposes_all_declared_tools_and_events_and_clarifies_subscrip
     // Even a legacy narrowed binding projects to connector-wide access.
     let config = legacy_config(vec![legacy_grant("agent-a", &["tool_b"], &["evt.y"])]);
     let first = render(home.path(), agent_home.path(), "agent-a", &config, true).unwrap();
-    assert!(first.starts_with("## Bound Connectors\n"));
+    assert!(!first.contains("## Bound Connectors"));
+    assert!(
+        first.starts_with("Connector access lets you use a connector's declared tools and events")
+    );
+    let rendered_section = holon_context::render_section(
+        &holon_context::system_prompt::connector_usage_contract_section(first.clone()),
+    );
+    assert!(rendered_section.starts_with(
+        "## connector_usage_contract\nConnector access lets you use a connector's declared tools and events"
+    ));
+    assert!(!rendered_section.contains("## Bound Connectors"));
     assert!(first.contains("does not automatically deliver events"));
     assert!(first.contains("holon inbox follow-pr"));
     assert!(first.contains("holon connector call <connector_id> <tool_name> --args-stdin"));

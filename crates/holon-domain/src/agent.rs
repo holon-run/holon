@@ -1942,6 +1942,45 @@ pub struct SealedIdCleanup {
     /// be permanently erased; only the sanitized host-scoped summary survives commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_erasure_notice: Option<String>,
+    /// Passive `agent_states` rows (`status = stopped`, no active execution,
+    /// wake, or unarchived worktree binding) queued for permanent deletion (#6083).
+    #[serde(default)]
+    pub agent_states: u64,
+    /// `agent_bootstraps` rows queued for permanent deletion (#6083).
+    #[serde(default)]
+    pub agent_bootstraps: u64,
+    /// `agent_capability_policy_rules` rows across revisions queued for
+    /// permanent deletion (#6083).
+    #[serde(default)]
+    pub agent_capability_policy_rules: u64,
+    /// `agent_capability_policy_records` rows across revisions queued for
+    /// permanent deletion (#6083).
+    #[serde(default)]
+    pub agent_capability_policy_records: u64,
+    /// `agent_message_policy_rules` rows across revisions queued for
+    /// permanent deletion (#6083).
+    #[serde(default)]
+    pub agent_message_policy_rules: u64,
+    /// `agent_message_policy_records` rows across revisions queued for
+    /// permanent deletion (#6083).
+    #[serde(default)]
+    pub agent_message_policy_records: u64,
+    /// `agent_durability_records` rows across revisions queued for
+    /// permanent deletion (#6083).
+    #[serde(default)]
+    pub agent_durability_records: u64,
+    /// `agent_lifecycle_attachment_records` rows across revisions queued for
+    /// permanent deletion (#6083).
+    #[serde(default)]
+    pub agent_lifecycle_attachment_records: u64,
+    /// True when one or more passive canonical state/policy rows will be
+    /// permanently deleted without payload archival (#6083).
+    #[serde(default)]
+    pub irreversible_state_and_policy_erasure: bool,
+    /// Explicit warning when passive canonical state/policy rows will be
+    /// permanently erased; only the sanitized host-scoped summary survives commit (#6083).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_and_policy_erasure_notice: Option<String>,
 }
 
 /// Read-only preflight classification for explicit safe cleanup of an ephemeral

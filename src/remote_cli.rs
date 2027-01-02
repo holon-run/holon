@@ -73,6 +73,7 @@ pub fn classify_leaf_remote_policy(path: &[&str]) -> Option<RemoteLeafPolicy> {
         ("prompt" | "tail" | "transcript" | "control", []) => RemoteSupported,
         ("events", ["stream"]) => RemoteSupported,
         ("events", ["tail"]) => RemoteConditional, // `--offline` is local-only
+        ("debug", ["prompt"]) => RemoteConditional, // `--offline` is local-only
 
         // Agent plane: daemon HTTP/Control APIs with explicit remote targets.
         (
@@ -134,7 +135,7 @@ pub fn classify_leaf_remote_policy(path: &[&str]) -> Option<RemoteLeafPolicy> {
         }
 
         // Debug: online performance/trace/prompt are remote; runtime-db/latency/scheduler-* are local-only.
-        ("debug", ["performance" | "prompt" | "trace"]) => RemoteSupported,
+        ("debug", ["performance" | "trace"]) => RemoteSupported,
         (
             "debug",
             ["latency"
@@ -419,6 +420,12 @@ fn reject_local_only_branch(profile_name: &str, command: &Commands) -> Result<()
             | DaemonCommands::Quarantine { retry: Some(_) } => Ok(()),
         },
         Commands::Debug { command } => match command {
+            DebugCommands::Prompt { offline: true, .. } => reject_local_only(
+                profile_name,
+                "holon debug prompt --offline",
+                "previews the prompt in-process against local disk state",
+                "Drop `--offline` to query the remote daemon online (`holon --profile <NAME> debug prompt --agent <ID> <TEXT>`), or use `--profile local`.",
+            ),
             DebugCommands::Performance | DebugCommands::Trace { .. } | DebugCommands::Prompt { .. } => {
                 Ok(())
             }

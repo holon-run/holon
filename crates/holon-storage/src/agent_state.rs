@@ -14,6 +14,29 @@ pub fn upsert_agent_state_at_tx(
     admit_payload: fn(&AgentState) -> Result<()>,
     admit_timestamp: fn(&DateTime<Utc>) -> Result<()>,
 ) -> Result<()> {
+    crate::reclamation::ensure_agent_state_write_admission_tx(tx, record)?;
+    if record.current_run_id.is_some() || record.status == AgentStatus::AwakeRunning {
+        crate::reclamation::ensure_work_admission_tx(tx, &record.id)?;
+    }
+    if !record.attached_workspaces.is_empty()
+        || record.active_workspace_entry.is_some()
+        || record.worktree_session.is_some()
+    {
+        crate::reclamation::ensure_workspace_state_admission_tx(tx, &record.id)?;
+    }
+    upsert_agent_state_unchecked_at_tx(tx, record, updated_at, admit_payload, admit_timestamp)
+}
+
+/// Unfenced test-fixture writer used strictly by `upsert_for_fixture` to seed
+/// synthetic legacy residue in tests without weakening production admission.
+#[doc(hidden)]
+pub fn upsert_agent_state_unchecked_at_tx(
+    tx: &Transaction<'_>,
+    record: &AgentState,
+    updated_at: DateTime<Utc>,
+    admit_payload: fn(&AgentState) -> Result<()>,
+    admit_timestamp: fn(&DateTime<Utc>) -> Result<()>,
+) -> Result<()> {
     if record.current_run_id.is_some() || record.status == AgentStatus::AwakeRunning {
         crate::reclamation::ensure_work_admission_tx(tx, &record.id)?;
     }

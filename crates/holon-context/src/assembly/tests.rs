@@ -26,6 +26,7 @@ struct Fixture {
     episodes: Vec<Arc<holon_domain::ContextEpisodeRecord>>,
     active_task_count: usize,
     active_tasks: Vec<holon_domain::TaskRecord>,
+    task_inspection_surface: TaskInspectionSurface,
 }
 
 impl TurnHistoryObservations for Fixture {
@@ -87,6 +88,7 @@ impl Fixture {
             current_work_item: self.work_queue.current.as_ref(),
             active_task_count: self.active_task_count,
             active_tasks: &self.active_tasks,
+            task_inspection_surface: self.task_inspection_surface,
             plan_observations: &self.plans,
             notes: None,
             current_turn: None,

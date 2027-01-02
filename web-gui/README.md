@@ -66,6 +66,48 @@ npm run typecheck
 npm run build
 ```
 
+## Dependency audit workflow
+
+Whenever `web-gui/app/package.json` or `web-gui/app/package-lock.json` changes,
+run both lockfile audits in the same environment and record the git commit,
+UTC timestamp, `node -v`, and `npm -v` for baseline and candidate comparisons:
+
+```bash
+cd web-gui/app
+npm audit --json --package-lock-only
+npm audit --json --package-lock-only --omit=dev
+```
+
+After a clean install (`npm ci`), inspect every resolved copy (including nested
+transitive copies) of touched or reported packages:
+
+```bash
+cd web-gui/app
+npm ls <packages...> --all
+```
+
+Reconciling and handling residual advisories:
+
+- Compare baseline and candidate outputs by advisory ID (`GHSA-*` / `CVE-*`),
+  resolved version, and dependency path, separating root advisories from
+  transitive propagation. Never treat network errors, invalid JSON, or
+  advisory database drift as a fix.
+- Do not run `npm audit fix --force`, add incompatible range overrides, or
+  suppress audit output. Verify compatibility against the repository Node
+  version, test suite, and production build rather than assuming `fixAvailable`
+  is safe.
+- Do not infer exploitability solely from severity (`low`) or from
+  `--omit=dev`. For any residual advisory (especially in production
+  dependencies), record the resolved dependency tree, bundle/runtime
+  reachability, advisory trigger conditions, compatible upgrade path, and
+  regression surface.
+- Residual production advisories or required toolchain-baseline changes require
+  explicit maintainer review and a tracked follow-up item (owner, review
+  condition, and issue link). Keep the tracking issue open until resolved or
+  explicitly accepted by a maintainer; do not silently accept risk.
+- This workflow is an on-demand check for dependency changes; do not add
+  scheduled audit jobs or CI audit gates unless separately decided.
+
 ## Current standalone app scope
 
 The standalone app currently implements:

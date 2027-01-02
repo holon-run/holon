@@ -1459,12 +1459,14 @@ fn fence_single_force_delete_tx(
     let expected_revision = identity.revision;
     let commit_at = std::cmp::max(now, identity.updated_at + chrono::Duration::nanoseconds(1));
 
-    reconcile_unloaded_execution_projection_for_force_tx(
-        tx,
-        &agent_id,
-        identity.incarnation,
-        params.control_principal,
-    )?;
+    if identity.status != AgentRegistryStatus::Deleted {
+        reconcile_unloaded_execution_projection_for_force_tx(
+            tx,
+            &agent_id,
+            identity.incarnation,
+            params.control_principal,
+        )?;
+    }
 
     if let Some(mut job) = facts.existing_stopped_job.clone() {
         let deletion_id = job.deletion_id.clone();
@@ -1602,6 +1604,14 @@ fn fence_single_force_delete_tx(
                 agent_id,
             ],
         )?;
+        if identity.status == AgentRegistryStatus::Deleted {
+            reconcile_unloaded_execution_projection_for_force_tx(
+                tx,
+                &agent_id,
+                identity.incarnation,
+                params.control_principal,
+            )?;
+        }
 
         #[cfg(any(test, feature = "http-test-support"))]
         if params.fail_audit_persistence {
@@ -1771,6 +1781,14 @@ fn fence_single_force_delete_tx(
     };
 
     super::repositories::commit_deletion_fence_tx(tx, &mut identity, &job)?;
+    if identity.status == AgentRegistryStatus::Deleted {
+        reconcile_unloaded_execution_projection_for_force_tx(
+            tx,
+            &agent_id,
+            identity.incarnation,
+            params.control_principal,
+        )?;
+    }
 
     #[cfg(any(test, feature = "http-test-support"))]
     if params.fail_audit_persistence {

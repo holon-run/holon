@@ -3360,6 +3360,16 @@
           "false"
         ],
         "required": false
+      },
+      {
+        "long": "offline",
+        "short": null,
+        "default_value": null,
+        "possible_values": [
+          "true",
+          "false"
+        ],
+        "required": false
       }
     ],
     "aliases": []

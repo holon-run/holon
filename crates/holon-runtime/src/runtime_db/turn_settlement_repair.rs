@@ -576,6 +576,23 @@ fn inspect_candidate(
     agent_id: &str,
     turn_id: &str,
 ) -> Result<CandidateInspection> {
+    let identity_status: Option<String> = connection
+        .query_row(
+            "SELECT status FROM agent_identities WHERE agent_id = ?1",
+            [agent_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if identity_status
+        .as_deref()
+        .is_some_and(|status| status != "active")
+    {
+        return Ok(skipped_inspection(
+            agent_id,
+            turn_id,
+            "agent identity is not active",
+        ));
+    }
     // Route by the same Turn binding as load_snapshot, before evaluating
     // any predicates specific to a zero-attempt dispatch.
     let has_attempt: bool = connection.query_row(

@@ -167,3 +167,67 @@ fn build_context_limits_active_tasks_and_reports_hidden_count() {
     assert!(active_tasks.contains("... 1 more active tasks not shown"));
     assert!(active_tasks.contains("use ListTasks for the full active task list"));
 }
+
+#[test]
+fn build_context_uses_cli_task_hints_on_shell_surface() {
+    let agent = AgentState::new("default");
+    let message = MessageEnvelope::new(
+        "default",
+        MessageKind::OperatorPrompt,
+        MessageOrigin::Operator {
+            actor_id: None,
+            actor_display_name: None,
+        },
+        AuthorityClass::OperatorInstruction,
+        Priority::Normal,
+        MessageBody::Text {
+            text: "Continue".into(),
+        },
+    );
+    let tasks = (0..ACTIVE_TASKS_CONTEXT_LIMIT)
+        .map(|index| active_task(&format!("task-{index}"), None))
+        .collect();
+    let fixture = Fixture {
+        active_tasks: tasks,
+        active_task_count: ACTIVE_TASKS_CONTEXT_LIMIT + 2,
+        task_inspection_surface: TaskInspectionSurface::HolonCli,
+        ..Fixture::default()
+    };
+    let built = fixture
+        .build_context(
+            &agent,
+            &execution_snapshot_for(&agent),
+            &SkillsRuntimeView::default(),
+            &message,
+            None,
+            &ContextConfig::default(),
+        )
+        .unwrap();
+    let active_tasks = built
+        .plan
+        .sections
+        .iter()
+        .find(|section| section.name == "active_tasks")
+        .expect("active_tasks section")
+        .content
+        .clone();
+
+    assert!(active_tasks.contains("use holon task list for the full list"));
+    assert!(active_tasks.contains("status: use holon task status task-0 for lifecycle details"));
+    assert!(active_tasks.contains(
+        "... 2 more active tasks not shown; use holon task list for the full active task list."
+    ));
+    for hidden in [
+        "TaskStatus",
+        "TaskInput",
+        "TaskStop",
+        "ListTasks",
+        "GetAgent",
+        "ListSubagents",
+    ] {
+        assert!(
+            !active_tasks.contains(hidden),
+            "shell active_tasks must not reference hidden native tool {hidden}:\n{active_tasks}"
+        );
+    }
+}

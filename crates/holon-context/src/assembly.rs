@@ -38,7 +38,9 @@ use crate::{
         input_batches::{render_batch, BATCH_HEADER},
         message_body_text, message_header, render_current_input_section, section,
         task_results::{PendingTaskResultEvidence, RenderedPendingTaskResults},
-        tasks::{render_active_tasks_with_evidence, RenderedActiveTaskEvidence},
+        tasks::{
+            render_active_tasks_with_evidence, RenderedActiveTaskEvidence, TaskInspectionSurface,
+        },
         turn_section,
         work_items::{
             render_compact_current_work_item, render_current_work_item, render_current_work_refs,
@@ -87,6 +89,7 @@ pub struct ContextAssemblyInput<'a> {
     pub current_work_item: Option<&'a WorkItemRecord>,
     pub active_task_count: usize,
     pub active_tasks: &'a [TaskRecord],
+    pub task_inspection_surface: TaskInspectionSurface,
     pub plan_observations: &'a dyn PlanArtifactLookup,
     pub notes: Option<&'a str>,
     pub current_turn: Option<&'a TurnRecord>,
@@ -250,6 +253,7 @@ pub fn assemble_context(
         let (rendered, evidence) = render_active_tasks_with_evidence(
             active_tasks,
             active_task_count,
+            data.task_inspection_surface,
             data.command_preview,
         );
         active_task_evidence = evidence;
