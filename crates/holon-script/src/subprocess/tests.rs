@@ -8,8 +8,8 @@ use std::time::Duration;
 
 #[cfg(unix)]
 use super::{
-    apply_fd_isolation_with_ops, probe_pid_state, sweep_deferred_reaper, FdSyscallOps,
-    ProcessAliveState, LAST_SPAWNED_PID_FOR_TEST,
+    apply_fd_isolation_with_ops, deferred_reaper_pending_len_for_test, probe_pid_state,
+    FdSyscallOps, ProcessAliveState, LAST_SPAWNED_PID_FOR_TEST,
 };
 #[cfg(unix)]
 use crate::protocol::{encode_bounded_frame, WorkerToHostFrame};
@@ -297,14 +297,16 @@ fn real_subprocess_isolates_high_harmless_fd_under_default_and_degraded_modes_an
     }
 
     // 2. Degraded mode (`allow_close_range = false` -> `/proc/self/fd` `SYS_getdents64` fallback)
-    //    with high FD >= 1500:
+    //    with high FD >= 1500 AND hard `RLIMIT_NOFILE` lowered to 64 inside the child AFTER the
+    //    high FD is already open: `/proc/self/fd` still discovers and closes `high_fd >= 1500`!
     {
         let degraded_opts = FdIsolationOptions {
             allow_close_range: false,
             allow_proc_fd: true,
+            lower_rlimit_nofile_in_child: Some(64),
         };
         let mut w = WorkerSubprocess::spawn_with_fd_options(&exe, &limits, degraded_opts)
-            .expect("spawn degraded /proc/self/fd isolation");
+            .expect("spawn degraded /proc/self/fd isolation under lowered RLIMIT_NOFILE");
         let pid = w.pid();
         let err = w
             .recv_frame_with_watchdog(Duration::from_millis(300), &super::CancellationToken::new())
@@ -315,24 +317,26 @@ fn real_subprocess_isolates_high_harmless_fd_under_default_and_degraded_modes_an
                 exit_code: Some(0),
                 signal: None,
             },
-            "degraded /proc/self/fd fallback must still close high FD {}",
+            "degraded /proc/self/fd fallback must still close high FD {} even after lowering hard RLIMIT_NOFILE to 64",
             high_fd.0
         );
         assert!(w.is_reaped());
         assert_eq!(probe_pid_state(pid), ProcessAliveState::NotPresent);
     }
 
-    // 3. Failure mode: when neither `close_range` nor `/proc/self/fd` is available, `pre_exec`
-    //    unconditionally FAILS CLOSED (`ENOSYS`) and refuses to start rather than relying on `RLIMIT_NOFILE`!
+    // 3. Failure mode: high FD (`>= 1500`) is already open, child's hard `RLIMIT_NOFILE` is
+    //    subsequently lowered to `64`, AND both reliable enumeration paths (`close_range` and
+    //    `/proc/self/fd`) are unavailable -> `pre_exec` MUST fail closed and refuse to start!
     {
         let unisolatable_opts = FdIsolationOptions {
             allow_close_range: false,
             allow_proc_fd: false,
+            lower_rlimit_nofile_in_child: Some(64),
         };
         let err = match WorkerSubprocess::spawn_with_fd_options(&exe, &limits, unisolatable_opts) {
             Ok(mut unexpected) => {
                 let _ = unexpected.kill_and_reap();
-                panic!("spawn must fail closed when provable FD table coverage is unavailable");
+                panic!("spawn must fail closed when high FD is open above lowered RLIMIT_NOFILE and both reliable paths are unavailable");
             }
             Err(e) => e,
         };
@@ -441,10 +445,11 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
             fault
         );
 
-        let deadline = Instant::now() + Duration::from_millis(400);
+        let deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < deadline {
-            let _ = sweep_deferred_reaper();
-            if probe_pid_state(spawned_pid) == ProcessAliveState::NotPresent {
+            if deferred_reaper_pending_len_for_test() == 0
+                && probe_pid_state(spawned_pid) == ProcessAliveState::NotPresent
+            {
                 break;
             }
             thread::sleep(Duration::from_millis(2));
@@ -459,9 +464,10 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
     }
 
     // 2. Deferred reaping handoff: when synchronous `try_wait()` does not confirm exit
-    //    immediately after `SIGKILL`, `kill_and_reap()` returns `ReapStatus::DeferredToReaper`
-    //    (`is_reaped() == false`), transfers sole `Child` ownership to `DeferredReaper`
-    //    instead of dropping `Child` unreaped, and `DeferredReaper` reaps the PID to `NotPresent`.
+    //    immediately after `SIGKILL`, `kill_and_reap_status()` returns `ReapStatus::DeferredToReaper`
+    //    (`is_reaped() == false`), transfers sole `Child` ownership to `DeferredReaper`,
+    //    and the background reaper thread AUTONOMOUSLY (zero manual `sweep` calls!) reaps the PID
+    //    and executes `JoinHandle::join()` on both I/O threads.
     {
         let mut worker = WorkerSubprocess::spawn(&sleep_exe, &limits).expect("spawn sleep child");
         let pid = worker.pid();
@@ -472,32 +478,32 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
         assert_eq!(status, ReapStatus::DeferredToReaper);
         assert!(
             !worker.is_reaped(),
-            "must NOT claim reaped before wait confirms exit"
+            "must NOT claim child_waited before wait confirms exit"
         );
         assert!(
             !worker.io_threads_joined(),
             "handle transfer to DeferredReaper must NOT masquerade as joined before JoinHandle::join()"
         );
-        // Drop `WorkerSubprocess` immediately while `DeferredReaper` owns the `Child` & I/O threads.
         drop(worker);
 
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + Duration::from_millis(800);
         while Instant::now() < deadline {
-            let pending = sweep_deferred_reaper();
-            if pending == 0
-                && probe_pid_state(pid) == ProcessAliveState::NotPresent
+            if deferred_reaper_pending_len_for_test() == 0
+                && lifecycle.is_child_waited()
                 && lifecycle.all_exited()
                 && lifecycle.all_joined()
+                && probe_pid_state(pid) == ProcessAliveState::NotPresent
             {
                 break;
             }
             thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(sweep_deferred_reaper(), 0);
+        assert_eq!(deferred_reaper_pending_len_for_test(), 0);
+        assert!(lifecycle.is_child_waited());
         assert_eq!(
             probe_pid_state(pid),
             ProcessAliveState::NotPresent,
-            "sole DeferredReaper must reap PID {} completely",
+            "sole DeferredReaper must reap PID {} completely without manual sweep",
             pid
         );
         assert!(
@@ -508,12 +514,14 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
             lifecycle.all_joined(),
             "DeferredReaper must have executed JoinHandle::join() on both I/O threads"
         );
+        assert!(lifecycle.was_joined_by_background_reaper());
     }
 
     // 3. Delayed I/O thread termination (barrier-gated AND real OS detached pipe-holder):
-    //    Even when `child` itself exits immediately, unfinished I/O `JoinHandle`s are NEVER
-    //    dropped detached; `io_threads_joined()` and `lifecycle.all_joined()` stay `false`
-    //    until the threads actually finish AND `DeferredReaper` executes `JoinHandle::join()`.
+    //    `child_waited` ("已 wait") and `all_joined` ("已 join") are recorded separately;
+    //    even after `child` exits (`is_reaped() == true`), unfinished I/O `JoinHandle`s are
+    //    retained by the background `DeferredReaper` thread and autonomously `.join()`ed
+    //    WITHOUT any manual `sweep` calls!
     {
         use std::sync::{Arc, Condvar, Mutex};
 
@@ -537,13 +545,17 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
         );
         assert_eq!(probe_pid_state(pid), ProcessAliveState::NotPresent);
         assert!(
+            worker.is_reaped() && lifecycle.is_child_waited(),
+            "child_waited must be recorded separately as true once waitpid reaps /bin/true"
+        );
+        assert!(
             !worker.io_threads_joined(),
             "Option::None handles on WorkerSubprocess must NOT report joined while threads are still blocked"
         );
         assert!(!lifecycle.all_exited());
         assert!(!lifecycle.all_joined());
         assert!(
-            sweep_deferred_reaper() >= 1,
+            deferred_reaper_pending_len_for_test() >= 1,
             "DeferredReaper must retain ownership of unfinished I/O JoinHandles"
         );
 
@@ -551,9 +563,10 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
         drop(worker);
         assert!(!lifecycle.all_exited());
         assert!(!lifecycle.all_joined());
-        assert!(sweep_deferred_reaper() >= 1);
+        assert!(deferred_reaper_pending_len_for_test() >= 1);
 
-        // Release gate -> I/O threads exit -> `DeferredReaper` executes `JoinHandle::join()`.
+        // Release gate -> background `DeferredReaper` thread AUTONOMOUSLY wakes and calls `JoinHandle::join()`
+        // (zero manual `sweep` calls!).
         {
             let (lock, cvar) = &*gate;
             let mut open = lock.lock().unwrap();
@@ -561,22 +574,26 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
             cvar.notify_all();
         }
 
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + Duration::from_millis(800);
         while Instant::now() < deadline {
-            if sweep_deferred_reaper() == 0 && lifecycle.all_exited() && lifecycle.all_joined() {
+            if deferred_reaper_pending_len_for_test() == 0
+                && lifecycle.all_exited()
+                && lifecycle.all_joined()
+            {
                 break;
             }
             thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(sweep_deferred_reaper(), 0);
+        assert_eq!(deferred_reaper_pending_len_for_test(), 0);
         assert!(
             lifecycle.all_exited(),
             "I/O thread bodies must genuinely exit"
         );
         assert!(
             lifecycle.all_joined(),
-            "DeferredReaper must complete JoinHandle::join() after delayed I/O thread exit"
+            "background DeferredReaper must complete JoinHandle::join() autonomously"
         );
+        assert!(lifecycle.was_joined_by_background_reaper());
 
         // 3b. Real OS delayed pipe EOF: child forks a `setsid()` grandchild holding `stdout`/`stderr`
         //     write-ends open for 120ms, emits one valid frame to prove `os.fork()` completed, and exits.
@@ -593,7 +610,7 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
         .unwrap();
         let hex_ready: String = ready_wire.iter().map(|b| format!("{:02x}", b)).collect();
         let pipe_holder_py = format!(
-            "import os, sys, time\npid = os.fork()\nif pid == 0:\n    os.setsid()\n    time.sleep(0.12)\n    os._exit(0)\nsys.stdout.buffer.write(bytes.fromhex('{}'))\nsys.stdout.buffer.flush()\nos._exit(0)\n",
+            "import os, sys, time\npid = os.fork()\nif pid > 0:\n    os._exit(0)\nos.setsid()\nsys.stdout.buffer.write(bytes.fromhex('{}'))\nsys.stdout.buffer.flush()\ntime.sleep(0.15)\nos._exit(0)\n",
             hex_ready
         );
         let mut pipe_worker = WorkerSubprocess::spawn(
@@ -605,7 +622,6 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
         let pipe_lifecycle = pipe_worker.io_lifecycle_for_test();
         pipe_worker.set_join_sync_timeout_for_test(Duration::from_millis(5));
 
-        // Wait for the handshake frame proving the detached pipe-holding grandchild is already forked!
         let _ = pipe_worker
             .recv_frame_with_watchdog(Duration::from_millis(500), &super::CancellationToken::new())
             .expect("handshake frame after fork");
@@ -613,13 +629,14 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
         let pipe_status = pipe_worker.kill_and_reap_status();
         assert_eq!(pipe_status, ReapStatus::DeferredToReaper);
         assert_eq!(probe_pid_state(direct_pid), ProcessAliveState::NotPresent);
+        assert!(pipe_worker.is_reaped() && pipe_lifecycle.is_child_waited());
         assert!(!pipe_worker.io_threads_joined());
         assert!(!pipe_lifecycle.all_joined());
         drop(pipe_worker);
 
-        let pipe_deadline = Instant::now() + Duration::from_millis(800);
+        let pipe_deadline = Instant::now() + Duration::from_millis(900);
         while Instant::now() < pipe_deadline {
-            if sweep_deferred_reaper() == 0
+            if deferred_reaper_pending_len_for_test() == 0
                 && pipe_lifecycle.all_exited()
                 && pipe_lifecycle.all_joined()
             {
@@ -627,8 +644,9 @@ fn post_spawn_init_failures_and_deferred_reaper_handoff_never_panic_leak_or_orph
             }
             thread::sleep(Duration::from_millis(4));
         }
-        assert_eq!(sweep_deferred_reaper(), 0);
+        assert_eq!(deferred_reaper_pending_len_for_test(), 0);
         assert!(pipe_lifecycle.all_exited());
         assert!(pipe_lifecycle.all_joined());
+        assert!(pipe_lifecycle.was_joined_by_background_reaper());
     }
 }

@@ -185,15 +185,14 @@ fn parse_kib_field(raw: &str) -> Option<u64> {
     raw.split_whitespace().next()?.parse::<u64>().ok()
 }
 
-/// Bounded scan ceiling (`262,144`) for the last-resort Unix `[3, rlim_max)` `fcntl` scan
-/// when neither Linux `close_range(..., CLOSE_RANGE_CLOEXEC)` nor `/proc/self/fd` (`SYS_getdents64`)
-/// is available. If the process's hard FD limit exceeds this ceiling without bulk/directory FD
-/// discovery, `WorkerSubprocess::spawn` fails closed and refuses to start rather than truncating at 1024.
+/// Provably complete inherited-FD `CLOEXEC` options (`close_range` primary, `/proc/self/fd` fallback).
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FdIsolationOptions {
     pub allow_close_range: bool,
     pub allow_proc_fd: bool,
+    #[cfg(all(test, unix))]
+    pub lower_rlimit_nofile_in_child: Option<u64>,
 }
 
 impl Default for FdIsolationOptions {
@@ -201,6 +200,8 @@ impl Default for FdIsolationOptions {
         Self {
             allow_close_range: true,
             allow_proc_fd: true,
+            #[cfg(all(test, unix))]
+            lower_rlimit_nofile_in_child: None,
         }
     }
 }
@@ -238,21 +239,33 @@ pub(crate) enum PostSpawnFault {
 /// Default synchronous `is_finished()` join window (`50 ms`) for `stdout` / `stderr` I/O threads.
 pub(crate) const DEFAULT_SYNC_JOIN_TIMEOUT: Duration = Duration::from_millis(50);
 
-/// Tracks real I/O thread body termination AND completed `JoinHandle::join()` execution
-/// (so dropping or detaching an unfinished `JoinHandle` can never masquerade as joined).
+/// Tracks OS child `wait` completion (`child_waited`) SEPARATELY from genuine I/O thread exit
+/// and completed `JoinHandle::join()` execution (`stdout_joined` / `stderr_joined`).
 #[derive(Default)]
 pub(crate) struct IoThreadLifecycle {
+    child_waited: AtomicBool,
+    sigkill_sent: AtomicBool,
     stdout_spawned: AtomicBool,
     stdout_exited: AtomicBool,
     stdout_joined: AtomicBool,
     stderr_spawned: AtomicBool,
     stderr_exited: AtomicBool,
     stderr_joined: AtomicBool,
+    joined_by_background_reaper: AtomicBool,
     #[cfg(all(test, unix))]
     exit_gate: Mutex<Option<Arc<(Mutex<bool>, Condvar)>>>,
 }
 
 impl IoThreadLifecycle {
+    pub(crate) fn is_child_waited(&self) -> bool {
+        self.child_waited.load(Ordering::SeqCst)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn was_joined_by_background_reaper(&self) -> bool {
+        self.joined_by_background_reaper.load(Ordering::SeqCst)
+    }
+
     #[cfg(all(test, unix))]
     pub(crate) fn all_exited(&self) -> bool {
         let out_ok = !self.stdout_spawned.load(Ordering::SeqCst)
@@ -333,21 +346,14 @@ fn deferred_reaper() -> &'static DeferredReaper {
 /// Attempts non-blocking reaping of `entry.child` AND non-blocking `is_finished()` + `join()`
 /// of `entry.reader_thread` / `entry.stderr_thread`.
 ///
-/// Unfinished `Child` handles and unfinished I/O `JoinHandle`s are NEVER dropped detached;
-/// returns `true` strictly after `child` is wait-reaped AND every spawned I/O thread has
-/// finished and been `.join()`ed.
+/// - Checks `try_wait()` BEFORE sending `SIGKILL` and sends `SIGKILL` at most once while the child
+///   is still un-waited, so an already-exited PID is NEVER signaled again.
+/// - Unfinished `Child` handles and unfinished I/O `JoinHandle`s are NEVER dropped detached;
+///   returns `true` strictly after `child` is wait-reaped AND every spawned I/O thread has
+///   finished and been `.join()`ed.
 fn try_reap_deferred_entry(entry: &mut DeferredChildEntry) -> bool {
     if let Some(ref mut child) = entry.child {
-        #[cfg(unix)]
-        if entry.pid > 1 {
-            unsafe {
-                let _ = libc::kill(-(entry.pid as i32), libc::SIGKILL);
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = entry.pid;
-        let _ = child.kill();
-        let child_exited = match child.try_wait() {
+        let already_exited = match child.try_wait() {
             Ok(Some(_)) => true,
             Ok(None) => false,
             Err(e) => {
@@ -362,8 +368,29 @@ fn try_reap_deferred_entry(entry: &mut DeferredChildEntry) -> bool {
                 }
             }
         };
-        if child_exited {
+        if already_exited {
             entry.child = None;
+            entry
+                .io_lifecycle
+                .child_waited
+                .store(true, Ordering::SeqCst);
+        } else if !entry.io_lifecycle.sigkill_sent.swap(true, Ordering::SeqCst) {
+            #[cfg(unix)]
+            if entry.pid > 1 {
+                unsafe {
+                    let _ = libc::kill(-(entry.pid as i32), libc::SIGKILL);
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = entry.pid;
+            let _ = child.kill();
+            if let Ok(Some(_)) = child.try_wait() {
+                entry.child = None;
+                entry
+                    .io_lifecycle
+                    .child_waited
+                    .store(true, Ordering::SeqCst);
+            }
         }
     }
 
@@ -378,6 +405,10 @@ fn try_reap_deferred_entry(entry: &mut DeferredChildEntry) -> bool {
                 .io_lifecycle
                 .stdout_joined
                 .store(true, Ordering::SeqCst);
+            entry
+                .io_lifecycle
+                .joined_by_background_reaper
+                .store(true, Ordering::SeqCst);
         }
     }
 
@@ -391,6 +422,10 @@ fn try_reap_deferred_entry(entry: &mut DeferredChildEntry) -> bool {
             entry
                 .io_lifecycle
                 .stderr_joined
+                .store(true, Ordering::SeqCst);
+            entry
+                .io_lifecycle
+                .joined_by_background_reaper
                 .store(true, Ordering::SeqCst);
         }
     }
@@ -474,9 +509,20 @@ impl DeferredReaper {
 }
 
 /// Performs one non-blocking `try_wait` sweep across any deferred-reap children and returns
-/// the number of children still awaiting kernel exit confirmation.
+/// the number of children still awaiting kernel exit or I/O thread join confirmation.
 pub(crate) fn sweep_deferred_reaper() -> usize {
     deferred_reaper().sweep_once()
+}
+
+/// Read-only inspection of pending `DeferredReaper` entries WITHOUT driving a sweep
+/// (used by tests to prove the background reaper thread autonomously completes `join()`).
+#[cfg(all(test, unix))]
+pub(crate) fn deferred_reaper_pending_len_for_test() -> usize {
+    deferred_reaper()
+        .entries
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len()
 }
 
 /// Controlled transport errors (only numeric/enum fields; zero raw payloads or stderr text).
@@ -604,6 +650,16 @@ impl WorkerSubprocess {
                     }
                 }
                 let _ = parent_pid;
+                #[cfg(all(test, unix))]
+                if let Some(low_limit) = fd_options.lower_rlimit_nofile_in_child {
+                    let lim = libc::rlimit {
+                        rlim_cur: low_limit as libc::rlim_t,
+                        rlim_max: low_limit as libc::rlim_t,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
                 ensure_extra_fds_cloexec_os(fd_options)?;
                 Ok(())
             });
@@ -752,9 +808,10 @@ impl WorkerSubprocess {
         self.pid
     }
 
-    /// Returns `true` strictly after `wait` / `try_wait` has confirmed OS reaping of the child PID.
+    /// Returns `true` strictly after `wait` / `try_wait` has confirmed OS reaping of the child PID
+    /// (recorded separately from I/O thread `join()` completion).
     pub fn is_reaped(&self) -> bool {
-        self.reap_status == ReapStatus::Reaped
+        self.io_lifecycle.is_child_waited()
     }
 
     #[allow(dead_code)]
@@ -1002,6 +1059,7 @@ impl WorkerSubprocess {
                 }
             }
             if exited_gracefully {
+                self.io_lifecycle.child_waited.store(true, Ordering::SeqCst);
                 self.child.take();
                 self.frame_rx.take();
                 return self.finish_reaped_child_and_io_threads();
@@ -1095,15 +1153,20 @@ impl WorkerSubprocess {
                 child: &mut child,
             };
             target.send_sigkill();
+            self.io_lifecycle.sigkill_sent.store(true, Ordering::SeqCst);
         } else {
             let mut target = RealChildProcess {
                 pid: self.pid,
                 child: &mut child,
             };
             let _ = reap_with_wait_target(&mut reaped, &mut target, self.reap_sync_timeout);
+            if !reaped {
+                self.io_lifecycle.sigkill_sent.store(true, Ordering::SeqCst);
+            }
         }
 
         if reaped {
+            self.io_lifecycle.child_waited.store(true, Ordering::SeqCst);
             self.finish_reaped_child_and_io_threads()
         } else {
             self.reap_status = ReapStatus::DeferredToReaper;
@@ -1144,6 +1207,7 @@ impl WorkerSubprocess {
         }
 
         if let Some(st) = observed_status {
+            self.io_lifecycle.child_waited.store(true, Ordering::SeqCst);
             self.child.take();
             self.frame_rx.take();
             let _ = self.finish_reaped_child_and_io_threads();
