@@ -9,6 +9,76 @@ struct ExpectedBinding<'a> {
 }
 
 impl InboxStore {
+    /// Local health events must not advance source progress or match a wait
+    /// on that source. Recheck the source in the same transaction as intake.
+    pub fn ingest_mcp_outage_if_current(
+        &mut self,
+        scope: BindingScope<'_>,
+        expected_config: &serde_json::Value,
+        incident_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Receipt>> {
+        let limits = self.config.clone();
+        let tx = self.write()?;
+        let Some(source) = bindings::binding_by_id(&tx, scope.binding_id)? else {
+            return Ok(None);
+        };
+        if source.spec.owner_agent_id != scope.owner_agent_id
+            || source.generation != scope.generation
+            || source.spec.kind != BindingKind::McpSubscription
+            || source.spec.status != BindingStatus::Degraded
+            || &source.spec.config != expected_config
+        {
+            return Ok(None);
+        }
+        let local_id = format!("local:mcp-health:{}", scope.owner_agent_id);
+        tx.execute(
+            "INSERT INTO inbox_bindings
+             (binding_id,owner_agent_id,kind,notify_policy,quiet_window_ms,max_hold_ms,
+              status,config_json,created_at,updated_at)
+             VALUES (?1,?2,'external_trigger','coalesced',?3,?4,'active','{}',?5,?5)
+             ON CONFLICT(binding_id) DO NOTHING",
+            params![
+                local_id,
+                scope.owner_agent_id,
+                source.spec.quiet_window_ms,
+                source.spec.max_hold_ms,
+                stamp(now)
+            ],
+        )?;
+        let local = bindings::binding_by_id(&tx, &local_id)?.ok_or(InboxError::BindingNotFound)?;
+        if local.spec.kind != BindingKind::ExternalTrigger
+            || local.spec.owner_agent_id != scope.owner_agent_id
+            || local.spec.status != BindingStatus::Active
+        {
+            return Ok(None);
+        }
+        let summary = format!(
+            "Subscription {} is still unavailable after automatic recovery. Run holon inbox sub doctor.",
+            scope.binding_id
+        );
+        let event = IncomingEvent {
+            external_event_id: Some(incident_id),
+            business_keys: BusinessKeys::default(),
+            source: "holon.inbox",
+            event_name: "mcp.subscription.unavailable",
+            subject: None,
+            group_key: None,
+            wake_class: if source.spec.notify_policy == NotifyPolicy::Quiet {
+                WakeClass::RecordOnly
+            } else {
+                WakeClass::Windowed
+            },
+            summary: &summary,
+            provenance: &serde_json::json!({"origin":"local_subscription_health"}),
+            occurred_at: now,
+            payload: None,
+        };
+        let receipt = ingest_one(&tx, &limits, &local, event, false, now)?;
+        tx.commit()?;
+        Ok(Some(receipt))
+    }
+
     pub fn ingest(
         &mut self,
         scope: BindingScope<'_>,

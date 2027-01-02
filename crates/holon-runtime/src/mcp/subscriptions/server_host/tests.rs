@@ -376,6 +376,8 @@ pub(super) fn write_credentials(home: &Path, profiles: &[(&str, &str)]) {
 pub(super) fn build_host(home: &Path) -> RuntimeHost {
     let mut config = AppConfig::load_with_home(Some(home.to_path_buf())).unwrap();
     config.user_home_dir = None;
+    config.default_agent_id = "default".into();
+    config.default_agent_explicitly_configured = false;
     RuntimeHost::new_with_provider(config, Arc::new(StubProvider::new("ok"))).unwrap()
 }
 

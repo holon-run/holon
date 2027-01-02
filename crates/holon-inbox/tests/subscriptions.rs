@@ -3,6 +3,81 @@ use holon_inbox::*;
 use serde_json::json;
 
 #[test]
+fn local_outage_is_fenced_deduplicated_and_obeys_backpressure_and_quiet() {
+    let mut store = InboxStore::open_in_memory(InboxConfig {
+        max_unread_count: 1,
+        ..InboxConfig::default()
+    })
+    .unwrap();
+    let now = Utc::now();
+    let cfg =
+        json!({"connector_id":"tg","event_name":"telegram.bot.updates","delivery_mode":"push"});
+    let key = BindingScope {
+        owner_agent_id: "a",
+        binding_id: "mcp:tg",
+        generation: 1,
+    };
+    store
+        .ensure_mcp_subscription_binding(
+            "a",
+            key.binding_id,
+            McpSubscriptionOptions {
+                config: cfg.clone(),
+                notify_policy: NotifyPolicy::Quiet,
+                quiet_window_ms: 0,
+                max_hold_ms: 0,
+            },
+            now,
+        )
+        .unwrap();
+    store
+        .set_mcp_subscription_failure(key, "secret", None, now)
+        .unwrap();
+    let notify = |store: &mut InboxStore, scope, id: &str| {
+        store.ingest_mcp_outage_if_current(scope, &cfg, id, now)
+    };
+    assert!(notify(
+        &mut store,
+        BindingScope {
+            generation: 2,
+            ..key
+        },
+        "stale"
+    )
+    .unwrap()
+    .is_none());
+    assert!(matches!(
+        notify(&mut store, key, "one"),
+        Ok(Some(Receipt::Inserted(_)))
+    ));
+    assert!(matches!(
+        notify(&mut store, key, "two"),
+        Err(InboxError::Backpressure(_))
+    ));
+    assert!(store.list_due_agent_wakes(now).unwrap().is_empty());
+    assert_eq!(store.agent_status("a").unwrap().eligible_wake_position, 0);
+    assert_eq!(store.ack_through("a", 1, now).unwrap(), 1);
+    assert!(matches!(
+        notify(&mut store, key, "one"),
+        Ok(Some(Receipt::Duplicate(_)))
+    ));
+    assert!(matches!(
+        notify(&mut store, key, "two"),
+        Ok(Some(Receipt::Inserted(_)))
+    ));
+    store
+        .activate_and_ingest_batch(key, &[], BatchProgress::default(), now)
+        .unwrap();
+    assert!(notify(&mut store, key, "late").unwrap().is_none());
+    let page = store.read_entries("a", ReadQuery::default(), now).unwrap();
+    assert_eq!(page.entries.len(), 1);
+    let entry = &page.entries[0].latest;
+    assert_ne!(entry.binding_id, key.binding_id);
+    assert_eq!(entry.wake_class, WakeClass::RecordOnly);
+    assert!(!entry.summary.contains("secret"));
+}
+
+#[test]
 fn cursor_expiry_invalidates_only_the_current_live_checkpoint() {
     let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
     let now = Utc::now();
