@@ -247,8 +247,9 @@ fn render_inbox_wake_hint(
     let _ = write!(
         body,
         "\nShowing {shown} of {unread} unread (preview through position {through}). \
-         Read them with `holon inbox read --agent {owner}` and acknowledge through position {through} \
-         with `holon inbox ack --agent {owner} --through {through}`."
+         Read and acknowledge them with `holon inbox read --agent {owner} --include-payload` \
+         (pass `--no-ack` to peek without acknowledging, or run `holon inbox ack --agent {owner} --through {through}` \
+         if handled directly from the preview without reading)."
     );
     (reason, body)
 }

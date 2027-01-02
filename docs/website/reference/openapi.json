@@ -29745,6 +29745,10 @@
                     "default": false,
                     "type": "boolean"
                   },
+                  "include_payload": {
+                    "default": false,
+                    "type": "boolean"
+                  },
                   "limit": {
                     "default": null,
                     "format": "uint64",
@@ -29789,6 +29793,12 @@
           },
           "page": {
             "properties": {
+              "acked_count": {
+                "default": 0,
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
               "entries": {
                 "items": {
                   "description": "A summary of entries in one bounded page only; the same group may recur\n on a later page. `latest` is the metadata for `last_position`.",
@@ -29922,6 +29932,41 @@
                         "received_at"
                       ],
                       "type": "object"
+                    },
+                    "latest_payload": {
+                      "properties": {
+                        "content_type": {
+                          "type": "string"
+                        },
+                        "payload_json": true,
+                        "payload_sha256": {
+                          "type": "string"
+                        },
+                        "payload_size": {
+                          "format": "uint64",
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "payload_text": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "truncated": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "content_type",
+                        "payload_size",
+                        "payload_sha256",
+                        "truncated"
+                      ],
+                      "type": [
+                        "object",
+                        "null"
+                      ]
                     }
                   },
                   "required": [
@@ -30463,8 +30508,26 @@
         "title": "ContextWindow",
         "type": "object"
       },
+      "InboxDetailRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "ack": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ack"
+        ],
+        "title": "InboxDetailRequest",
+        "type": "object"
+      },
       "InboxEntryDetail": {
         "properties": {
+          "acked_count": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
           "metadata": {
             "properties": {
               "acked_at": {
@@ -30643,6 +30706,7 @@
           }
         },
         "required": [
+          "acked_count",
           "metadata"
         ],
         "title": "InboxEntryDetail",
@@ -31594,6 +31658,12 @@
       },
       "InboxReadPage": {
         "properties": {
+          "acked_count": {
+            "default": 0,
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
           "entries": {
             "items": {
               "description": "A summary of entries in one bounded page only; the same group may recur\n on a later page. `latest` is the metadata for `last_position`.",
@@ -31727,6 +31797,41 @@
                     "received_at"
                   ],
                   "type": "object"
+                },
+                "latest_payload": {
+                  "properties": {
+                    "content_type": {
+                      "type": "string"
+                    },
+                    "payload_json": true,
+                    "payload_sha256": {
+                      "type": "string"
+                    },
+                    "payload_size": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "payload_text": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "content_type",
+                    "payload_size",
+                    "payload_sha256",
+                    "truncated"
+                  ],
+                  "type": [
+                    "object",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -31762,6 +31867,63 @@
           "has_more"
         ],
         "title": "ReadPage",
+        "type": "object"
+      },
+      "InboxReadRequest": {
+        "properties": {
+          "ack": {
+            "type": "boolean"
+          },
+          "after_position": {
+            "default": null,
+            "description": "Exclusive cursor. Defaults to retained_floor_position when omitted on GET, or through_position when omitted in read_next; an explicit cursor below retained_floor_position returns 409 gap_detected.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "binding_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "group_by_key": {
+            "default": false,
+            "type": "boolean"
+          },
+          "group_key": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "include_acked": {
+            "default": false,
+            "type": "boolean"
+          },
+          "include_payload": {
+            "default": false,
+            "type": "boolean"
+          },
+          "limit": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ack"
+        ],
+        "title": "InboxReadRequest",
         "type": "object"
       },
       "InboxWebhookEnsureRequest": {
@@ -55562,7 +55724,7 @@
     },
     "/api/control/agents/{agent_id}/inbox/entries": {
       "get": {
-        "description": "Reads a bounded page of entry metadata without acknowledging entries. Grouping applies within the page only.",
+        "description": "Reads a bounded page with optional payload previews without acknowledging entries. Grouping applies within the page only.",
         "operationId": "listInboxEntries",
         "parameters": [
           {
@@ -55614,6 +55776,15 @@
             }
           },
           {
+            "description": "Include latest_payload previews of up to 16 KiB each.",
+            "in": "query",
+            "name": "include_payload",
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          {
             "in": "query",
             "name": "limit",
             "schema": {
@@ -55642,7 +55813,16 @@
                 }
               }
             },
-            "description": "Successful JSON response using a stable DTO schema."
+            "description": "Successful JSON response using a stable DTO schema.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
           },
           "409": {
             "content": {
@@ -55681,6 +55861,102 @@
           }
         ],
         "summary": "Read inbox entries",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/inbox/entries/read": {
+      "post": {
+        "description": "When ack is true, acknowledges only unread entries on the returned page, including all rows folded into groups. Payload previews are limited to 16 KiB each.",
+        "operationId": "readInboxEntries",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required.",
+            "in": "header",
+            "name": "x-holon-caller-agent-id",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InboxReadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxReadPage"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "gap_detected (includes retained_floor_position): the cursor is below the retained floor."
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Read and optionally acknowledge inbox entries",
         "tags": [
           "control"
         ]
@@ -55757,6 +56033,92 @@
           }
         ],
         "summary": "Get inbox entry",
+        "tags": [
+          "control"
+        ]
+      }
+    },
+    "/api/control/agents/{agent_id}/inbox/entries/{entry_id}/read": {
+      "post": {
+        "description": "Reads the full detail and acknowledges the target entry only when ack is true.",
+        "operationId": "readInboxEntry",
+        "parameters": [
+          {
+            "description": "Agent id.",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required.",
+            "in": "header",
+            "name": "x-holon-caller-agent-id",
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InboxDetailRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxEntryDetail"
+                }
+              }
+            },
+            "description": "Successful JSON response using a stable DTO schema.",
+            "headers": {
+              "Cache-Control": {
+                "required": true,
+                "schema": {
+                  "const": "no-store",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Client error JSON response."
+          },
+          "5XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Server error JSON response."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Read and optionally acknowledge an inbox entry",
         "tags": [
           "control"
         ]

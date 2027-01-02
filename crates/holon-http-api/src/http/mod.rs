@@ -779,6 +779,14 @@ pub fn router(state: AppState) -> Router {
             get(inbox::entries),
         )
         .route(
+            "/control/agents/{agent_id}/inbox/entries/read",
+            post(inbox::read_entries),
+        )
+        .route(
+            "/control/agents/{agent_id}/inbox/entries/{entry_id}/read",
+            post(inbox::read_entry),
+        )
+        .route(
             "/control/agents/{agent_id}/inbox/context",
             get(inbox::context),
         )

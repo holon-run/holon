@@ -1962,11 +1962,31 @@ export interface paths {
         };
         /**
          * Read inbox entries
-         * @description Reads a bounded page of entry metadata without acknowledging entries. Grouping applies within the page only.
+         * @description Reads a bounded page with optional payload previews without acknowledging entries. Grouping applies within the page only.
          */
         get: operations["listInboxEntries"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/entries/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read and optionally acknowledge inbox entries
+         * @description When ack is true, acknowledges only unread entries on the returned page, including all rows folded into groups. Payload previews are limited to 16 KiB each.
+         */
+        post: operations["readInboxEntries"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1987,6 +2007,26 @@ export interface paths {
         get: operations["getInboxEntry"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/control/agents/{agent_id}/inbox/entries/{entry_id}/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read and optionally acknowledge an inbox entry
+         * @description Reads the full detail and acknowledges the target entry only when ack is true.
+         */
+        post: operations["readInboxEntry"];
         delete?: never;
         options?: never;
         head?: never;
@@ -13313,6 +13353,8 @@ export interface components {
                 group_key: string | null;
                 /** @default false */
                 include_acked: boolean;
+                /** @default false */
+                include_payload: boolean;
                 /**
                  * Format: uint64
                  * @default null
@@ -13329,6 +13371,11 @@ export interface components {
             agent_id: string;
             ok: boolean;
             page?: {
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                acked_count: number;
                 entries: {
                     /** Format: uint64 */
                     count: number;
@@ -13366,6 +13413,15 @@ export interface components {
                         /** @enum {string} */
                         wake_class: "immediate" | "windowed" | "record_only";
                     };
+                    latest_payload?: {
+                        content_type: string;
+                        payload_json?: unknown;
+                        payload_sha256: string;
+                        /** Format: uint64 */
+                        payload_size: number;
+                        payload_text?: string | null;
+                        truncated: boolean;
+                    } | null;
                 }[];
                 has_more: boolean;
                 /** Format: uint64 */
@@ -13506,8 +13562,14 @@ export interface components {
             /** @enum {string} */
             scope: "same_conversation" | "anchor_only_no_reliable_key";
         };
+        /** InboxDetailRequest */
+        InboxDetailRequest: {
+            ack: boolean;
+        };
         /** InboxEntryDetail */
         InboxEntryDetail: {
+            /** Format: uint */
+            acked_count: number;
             metadata: {
                 /** Format: date-time */
                 acked_at?: string | null;
@@ -13763,6 +13825,11 @@ export interface components {
         };
         /** ReadPage */
         InboxReadPage: {
+            /**
+             * Format: uint
+             * @default 0
+             */
+            acked_count: number;
             entries: {
                 /** Format: uint64 */
                 count: number;
@@ -13800,12 +13867,46 @@ export interface components {
                     /** @enum {string} */
                     wake_class: "immediate" | "windowed" | "record_only";
                 };
+                latest_payload?: {
+                    content_type: string;
+                    payload_json?: unknown;
+                    payload_sha256: string;
+                    /** Format: uint64 */
+                    payload_size: number;
+                    payload_text?: string | null;
+                    truncated: boolean;
+                } | null;
             }[];
             has_more: boolean;
             /** Format: uint64 */
             last_position?: number | null;
             /** Format: uint64 */
             next_after_position: number;
+        };
+        /** InboxReadRequest */
+        InboxReadRequest: {
+            ack: boolean;
+            /**
+             * Format: uint64
+             * @description Exclusive cursor. Defaults to retained_floor_position when omitted on GET, or through_position when omitted in read_next; an explicit cursor below retained_floor_position returns 409 gap_detected.
+             * @default null
+             */
+            after_position: number | null;
+            /** @default null */
+            binding_id: string | null;
+            /** @default false */
+            group_by_key: boolean;
+            /** @default null */
+            group_key: string | null;
+            /** @default false */
+            include_acked: boolean;
+            /** @default false */
+            include_payload: boolean;
+            /**
+             * Format: uint64
+             * @default null
+             */
+            limit: number | null;
         };
         /** InboxWebhookEnsureRequest */
         InboxWebhookEnsureRequest: {
@@ -23331,6 +23432,8 @@ export interface operations {
                 group_key?: string;
                 group_by_key?: boolean;
                 include_acked?: boolean;
+                /** @description Include latest_payload previews of up to 16 KiB each. */
+                include_payload?: boolean;
                 limit?: number;
             };
             header?: {
@@ -23348,6 +23451,65 @@ export interface operations {
             /** @description Successful JSON response using a stable DTO schema. */
             200: {
                 headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxReadPage"];
+                };
+            };
+            /** @description gap_detected (includes retained_floor_position): the cursor is below the retained floor. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    readInboxEntries: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InboxReadRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    "Cache-Control": "no-store";
                     [name: string]: unknown;
                 };
                 content: {
@@ -23397,6 +23559,55 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful JSON response using a stable DTO schema. */
+            200: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InboxEntryDetail"];
+                };
+            };
+            /** @description Client error JSON response. */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Server error JSON response. */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    readInboxEntry: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional ambient caller declaration. A declared caller may only access its own inbox; control authentication is still required. */
+                "x-holon-caller-agent-id"?: string;
+            };
+            path: {
+                /** @description Agent id. */
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["InboxDetailRequest"];
+            };
+        };
         responses: {
             /** @description Successful JSON response using a stable DTO schema. */
             200: {

@@ -654,6 +654,110 @@ fn put(store: &mut InboxStore, scope: BindingScope<'_>, id: &str, ms: i64) -> En
 }
 
 #[test]
+fn page_ack_tracks_consumed_rows_before_grouping_and_detail_is_idempotent() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let a = bind(&mut store, "owner", "a");
+    let b = bind(&mut store, "owner", "b");
+    let mut ids = Vec::new();
+    for (i, (scope, key)) in [(a, "g"), (b, "g"), (a, "x"), (a, "g"), (a, "g"), (a, "g")]
+        .into_iter()
+        .enumerate()
+    {
+        let id = i.to_string();
+        let mut incoming = event(Some(&id), Some(id.as_bytes()));
+        incoming.group_key = Some(key);
+        ids.push(inserted(store.ingest(scope, incoming, at(i as i64)).unwrap()).entry_id);
+    }
+    let query = ReadQuery {
+        binding_id: Some("a"),
+        group_key: Some("g"),
+        group_by_key: true,
+        limit: Some(2),
+        include_payload: true,
+        ack: true,
+        ..Default::default()
+    };
+    let page = store.read_entries("owner", query, at(10)).unwrap();
+    assert!(page.has_more);
+    assert_eq!(page.next_after_position, 4);
+    assert_eq!(page.acked_count, 2);
+    assert_eq!(page.entries.len(), 1);
+    let summary = &page.entries[0];
+    assert_eq!(summary.count, 2);
+    assert_eq!(summary.latest.acked_at, Some(at(10)));
+    assert_eq!(
+        summary
+            .latest_payload
+            .as_ref()
+            .unwrap()
+            .payload_text
+            .as_deref(),
+        Some("3")
+    );
+    for (i, id) in ids.iter().enumerate() {
+        let detail = store.read_entry_detail("owner", id).unwrap();
+        assert_eq!(detail.acked_count, 0);
+        assert_eq!(detail.metadata.acked_at, matches!(i, 0 | 3).then(|| at(10)));
+    }
+    let status = store.agent_status("owner").unwrap();
+    assert_eq!((status.unread_count, status.unread_bytes), (4, 4));
+    let detail = store.read_and_ack_entry("owner", &ids[5], at(11)).unwrap();
+    assert_eq!(detail.acked_count, 1);
+    let again = store.read_and_ack_entry("owner", &ids[5], at(12)).unwrap();
+    assert_eq!(again.acked_count, 0);
+    assert_eq!(again.metadata.acked_at, Some(at(11)));
+    assert_eq!(
+        store.ack_ids("owner", &[&ids[0], &ids[5]], at(13)).unwrap(),
+        0
+    );
+    assert_eq!(store.agent_status("owner").unwrap().unread_count, 3);
+}
+
+#[test]
+fn inline_payload_caps_utf8_before_a_split_character_and_omits_binary_data() {
+    let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
+    let scope = bind(&mut store, "owner", "a");
+    const LIMIT: usize = 16 * 1024;
+    let full = format!("\"{}\"", "a".repeat(LIMIT - 2));
+    let long = format!("{}é", "x".repeat(LIMIT - 1));
+    let binary = [full.as_bytes(), &[255]].concat();
+    for (i, bytes) in [full.as_bytes(), long.as_bytes(), &binary, &[255]]
+        .into_iter()
+        .enumerate()
+    {
+        let id = i.to_string();
+        let mut incoming = event(Some(&id), Some(bytes));
+        incoming.payload.as_mut().unwrap().content_type = "application/test+json; charset=utf-8";
+        store.ingest(scope, incoming, at(i as i64)).unwrap();
+    }
+    let page = store
+        .read_entries(
+            "owner",
+            ReadQuery {
+                include_payload: true,
+                ..Default::default()
+            },
+            at(6),
+        )
+        .unwrap();
+    let payload =
+        |i: usize| serde_json::to_value(page.entries[i].latest_payload.as_ref().unwrap()).unwrap();
+    assert_eq!(payload(0)["payload_json"], "a".repeat(LIMIT - 2));
+    assert_eq!(payload(0)["truncated"], false);
+    assert_eq!(payload(1)["payload_text"], "x".repeat(LIMIT - 1));
+    assert_eq!(payload(1)["truncated"], true);
+    for i in [2, 3] {
+        let meta = payload(i);
+        assert_eq!(meta.as_object().unwrap().len(), 4);
+        assert_eq!(meta["truncated"], true);
+        assert_eq!(meta["payload_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(meta["payload_size"], page.entries[i].latest.payload_size);
+        assert!(meta["content_type"].is_string());
+    }
+    assert_eq!(store.agent_status("owner").unwrap().unread_count, 4);
+}
+
+#[test]
 fn wake_preview_groups_unread_through_watermark_before_limiting() {
     let mut store = InboxStore::open_in_memory(InboxConfig::default()).unwrap();
     let scope = bind(&mut store, "owner", "binding");

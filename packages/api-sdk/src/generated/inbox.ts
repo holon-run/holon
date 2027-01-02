@@ -30,7 +30,7 @@ export interface paths {
         };
         /**
          * Read inbox entries
-         * @description Reads a bounded page of entry metadata without acknowledging entries. Grouping applies within the page only.
+         * @description Reads a bounded page with optional payload previews without acknowledging entries. Grouping applies within the page only.
          */
         get: operations["listInboxEntries"];
         put?: never;
@@ -157,6 +157,8 @@ export interface components {
                 group_key: string | null;
                 /** @default false */
                 include_acked: boolean;
+                /** @default false */
+                include_payload: boolean;
                 /**
                  * Format: uint64
                  * @default null
@@ -173,6 +175,11 @@ export interface components {
             agent_id: string;
             ok: boolean;
             page?: {
+                /**
+                 * Format: uint
+                 * @default 0
+                 */
+                acked_count: number;
                 entries: {
                     /** Format: uint64 */
                     count: number;
@@ -210,6 +217,15 @@ export interface components {
                         /** @enum {string} */
                         wake_class: "immediate" | "windowed" | "record_only";
                     };
+                    latest_payload?: {
+                        content_type: string;
+                        payload_json?: unknown;
+                        payload_sha256: string;
+                        /** Format: uint64 */
+                        payload_size: number;
+                        payload_text?: string | null;
+                        truncated: boolean;
+                    } | null;
                 }[];
                 has_more: boolean;
                 /** Format: uint64 */
@@ -352,6 +368,8 @@ export interface components {
         };
         /** InboxEntryDetail */
         InboxEntryDetail: {
+            /** Format: uint */
+            acked_count: number;
             metadata: {
                 /** Format: date-time */
                 acked_at?: string | null;
@@ -397,6 +415,11 @@ export interface components {
         };
         /** ReadPage */
         InboxReadPage: {
+            /**
+             * Format: uint
+             * @default 0
+             */
+            acked_count: number;
             entries: {
                 /** Format: uint64 */
                 count: number;
@@ -434,6 +457,15 @@ export interface components {
                     /** @enum {string} */
                     wake_class: "immediate" | "windowed" | "record_only";
                 };
+                latest_payload?: {
+                    content_type: string;
+                    payload_json?: unknown;
+                    payload_sha256: string;
+                    /** Format: uint64 */
+                    payload_size: number;
+                    payload_text?: string | null;
+                    truncated: boolean;
+                } | null;
             }[];
             has_more: boolean;
             /** Format: uint64 */
@@ -517,6 +549,8 @@ export interface operations {
                 group_key?: string;
                 group_by_key?: boolean;
                 include_acked?: boolean;
+                /** @description Include latest_payload previews of up to 16 KiB each. */
+                include_payload?: boolean;
                 limit?: number;
             };
             header?: {
@@ -534,6 +568,7 @@ export interface operations {
             /** @description Successful JSON response using a stable DTO schema. */
             200: {
                 headers: {
+                    "Cache-Control": "no-store";
                     [name: string]: unknown;
                 };
                 content: {

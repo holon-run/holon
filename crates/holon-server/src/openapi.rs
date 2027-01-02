@@ -171,7 +171,9 @@ const ROUTES: &[RouteSpec] = &[
     route_with_response("post", "/control/agents/{agent_id}/deletion/resolve", "resolveAgentDeletion", "control", "Resolve stopped agent deletion", "Abandon returns a stopped identity to active. Quarantine-worktree preserves the checkout, resolves an exact registration and resumes a workspace ownership stop or releases residue after deletion. Resume-workspace retains an unowned registration and resumes only the specified deletion job after verifying checkout absence. Retain-conflicting-root isolates a conflicting root registration untouched without mutating Git or disk and releases only proven stopped-target references so the original job can continue. Reverify-workspace re-verifies a stopped Workspace occupancy conflict or legacy released_at format false-positive on the original job against current evidence without skipping phases or resetting the retry budget. Migrate-handoff-policy explicitly migrates a paused pre-handoff Workspace job from policy_version 1 to 2 after read-only preflight confirmation. Retry-archive retries a failed archive phase without changing the archive destination.", Some("ResolveAgentDeletionRequest"), "AgentDeletionResolveResponse", AuthKind::Control),
     route("post", "/control/agents/{agent_id}/reset-callback", "resetCallback", "control", "Reset external trigger callback", "Revoke the current external trigger and provision a fresh one with a new token.", None, AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/status", "getInboxStatus", "control", "Get inbox status", "Returns the watermarks, unread counters, wake hold and binding health for the target agent. Does not start the agent or modify its inbox.", None, "InboxAgentStatus", AuthKind::Control),
-    route_with_response("get", "/control/agents/{agent_id}/inbox/entries", "listInboxEntries", "control", "Read inbox entries", "Reads a bounded page of entry metadata without acknowledging entries. Grouping applies within the page only.", None, "InboxReadPage", AuthKind::Control),
+    route_with_response("get", "/control/agents/{agent_id}/inbox/entries", "listInboxEntries", "control", "Read inbox entries", "Reads a bounded page with optional payload previews without acknowledging entries. Grouping applies within the page only.", None, "InboxReadPage", AuthKind::Control),
+    route_with_response("post", "/control/agents/{agent_id}/inbox/entries/read", "readInboxEntries", "control", "Read and optionally acknowledge inbox entries", "When ack is true, acknowledges only unread entries on the returned page, including all rows folded into groups. Payload previews are limited to 16 KiB each.", Some("InboxReadRequest"), "InboxReadPage", AuthKind::Control),
+    route_with_response("post", "/control/agents/{agent_id}/inbox/entries/{entry_id}/read", "readInboxEntry", "control", "Read and optionally acknowledge an inbox entry", "Reads the full detail and acknowledges the target entry only when ack is true.", Some("InboxDetailRequest"), "InboxEntryDetail", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/context", "getInboxContext", "control", "Read an anchored inbox context window", "Reads the anchor and nearest preceding and following entries in the same recorded conversation, in ascending position order. This does not acknowledge entries. A missing or expired anchor returns 404.", None, "InboxContextWindow", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/entries/{entry_id}", "getInboxEntry", "control", "Get inbox entry", "Reads an entry owned by the target agent. If present, the payload has exactly one of payload_json, payload_text or payload_base64. Returns 404 for an unknown or foreign entry ID.", None, "InboxEntryDetail", AuthKind::Control),
     route_with_response("get", "/control/agents/{agent_id}/inbox/lookup", "lookupInboxBusinessKey", "control", "Look up inbox deliveries by business key", "Requires exactly one of entity_key and operation_key. Returns read-only metadata in ascending position order, including acknowledged deliveries. A miss does not establish that an operation was never processed.", None, "InboxBusinessKeyPage", AuthKind::Control),
@@ -880,6 +882,7 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
             json!({"name": "group_key", "in": "query", "schema": {"type": "string"}}),
             json!({"name": "group_by_key", "in": "query", "schema": {"type": "boolean", "default": false}}),
             json!({"name": "include_acked", "in": "query", "schema": {"type": "boolean", "default": false}}),
+            json!({"name": "include_payload", "in": "query", "description": "Include latest_payload previews of up to 16 KiB each.", "schema": {"type": "boolean", "default": false}}),
             json!({"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}}),
         ]);
     }
@@ -895,6 +898,8 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
         spec.operation_id,
         "getInboxStatus"
             | "listInboxEntries"
+            | "readInboxEntries"
+            | "readInboxEntry"
             | "getInboxEntry"
             | "getInboxContext"
             | "ackInboxEntries"
@@ -1036,7 +1041,12 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
     }
     if matches!(
         spec.operation_id,
-        "ensureExternalTrigger" | "getInboxEntry" | "getInboxContext"
+        "ensureExternalTrigger"
+            | "getInboxEntry"
+            | "getInboxContext"
+            | "listInboxEntries"
+            | "readInboxEntries"
+            | "readInboxEntry"
     ) {
         op["responses"]["200"]["headers"]["Cache-Control"] =
             json!({"required": true, "schema": {"type": "string", "const": "no-store"}});
@@ -1048,7 +1058,7 @@ fn operation(spec: &RouteSpec, shadow_limits: ConversationShadowLimits) -> Value
         });
     }
     let inbox_conflict = match spec.operation_id {
-        "listInboxEntries" | "lookupInboxBusinessKey" => Some("gap_detected (includes retained_floor_position): the cursor is below the retained floor."),
+        "listInboxEntries" | "readInboxEntries" | "lookupInboxBusinessKey" => Some("gap_detected (includes retained_floor_position): the cursor is below the retained floor."),
         "ackInboxEntries" => Some("position_beyond_head (includes head_position), or gap_detected (includes retained_floor_position) if read_next starts below the retained floor. No entries are acknowledged on conflict."),
         _ => None,
     };

@@ -178,17 +178,23 @@ pub enum InboxCommands {
         #[arg(long)]
         agent: Option<String>,
     },
-    /// Read one inbox entry or page through entries
+    /// Read one entry or page. Self-reads acknowledge returned entries by default; operator and peer reads do not
     Read {
         #[arg(conflicts_with_all = [
             "binding_id", "group_key", "group_by_key", "after_position",
-            "ack_through", "limit", "include_acked"
+            "ack_through", "limit", "include_acked", "include_payload"
         ])]
         entry_id: Option<String>,
         #[arg(long)]
         agent: Option<String>,
         #[arg(long, value_name = "POSITION")]
         ack_through: Option<u64>,
+        /// Acknowledge only the entries returned by this read
+        #[arg(long, conflicts_with_all = ["no_ack", "include_acked", "ack_through"])]
+        ack: bool,
+        /// Peek without acknowledging returned entries
+        #[arg(long, visible_alias = "peek")]
+        no_ack: bool,
         #[command(flatten)]
         query: InboxReadOptions,
     },
@@ -238,7 +244,7 @@ pub enum InboxCommands {
     },
     /// Manage MCP event subscriptions feeding this agent's inbox (connector access alone does not deliver events)
     Sub {
-        #[arg(long)]
+        #[arg(long, global = true)]
         agent: Option<String>,
         #[command(subcommand)]
         command: InboxSubCommands,
@@ -456,6 +462,10 @@ pub struct InboxReadOptions {
     pub limit: Option<u64>,
     #[arg(long)]
     pub include_acked: bool,
+    /// Include up to 16 KiB of the latest payload per summary (metadata only for binary)
+    #[arg(long)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_payload: bool,
 }
 
 /// Sentinel accepted by `holon agent model set` override flags to remove the

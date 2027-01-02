@@ -161,8 +161,13 @@ When native runtime tools are unavailable (for example, inside an ACP subagent h
   URLs or credentials.
 - Use `holon inbox status` to inspect inbox watermarks, unread totals,
   available connector access, and active subscriptions together. Use
-  `holon inbox read` to read entries, `holon inbox ack` to acknowledge
-  processed entries, and `holon inbox webhook` for webhook binding operations.
+  `holon inbox read --include-payload` for up to 16 KiB per summary (metadata
+  only for binary); `holon inbox read <entry_id>` fetches the full payload.
+  Self-reads acknowledge returned entries, including all rows grouped on that
+  page. Use `--no-ack` (`--peek`) to inspect without acknowledging. Operator
+  and cross-agent reads default to inspection; `--ack` opts in. `--include-acked`
+  and `--ack-through` disable automatic ACK and conflict with `--ack`.
+  Use `holon inbox webhook` for webhook binding operations.
 - Use `holon inbox follow-pr OWNER/REPO#NUMBER [--connector <connector_id>]`
   when explicitly following a GitHub PR. It requires connector access, creates
   or resumes only the two narrow per-PR subscriptions (`github.pr.activity` and
@@ -190,8 +195,9 @@ When native runtime tools are unavailable (for example, inside an ACP subagent h
   interrupting a final report. On wake, use the waiting WorkItems' reasons and
   `holon inbox read` to find the relevant item; the Inbox wake does not resume
   it automatically. If its blocker is resolved, use `PickWorkItem` with
-  `clear_blocker=true` and a reason. Acknowledge only processed entries with
-  `holon inbox ack`; a plain read does not acknowledge them.
+  `clear_blocker=true` and a reason. For entries handled from a preview or
+  peek, use `holon inbox ack --id <entry_id>` or `--through <position>` for
+  the entire unfiltered prefix.
 
 ### Local operator setup
 

@@ -219,8 +219,8 @@ projection.
 2. **Narrow hot metadata table + vertical payload partitioning** (`inbox_entries`
    + `inbox_payloads`): List pagination (`holon inbox read`) scans compact
    metadata pages without pulling multi-kilobyte raw JSON
-   blobs into SQLite page cache; full payloads load by primary key only on
-   detail inspect (`holon inbox read <entry_id>`).
+   blobs into SQLite page cache. Detail reads and opt-in `--include-payload`
+   previews load payloads by primary key, after grouping for previews.
 3. **Cross-retention deduplication tombstones** (`inbox_dedup_tombstones`):
    Preserves `(binding_id, binding_generation, external_event_id)` idempotency
    and contradictory-payload quarantine across the upstream retry horizon even
@@ -499,8 +499,8 @@ unsolicited wake turns). Under `notify_policy = 'coalesced'` (default):
   relevant item, even if the event was unexpected (such as a review arriving
   while CI is pending). The hint does not claim an entry, select a WorkItem, or
   clear its wait. If the event resolves the blocker, use `PickWorkItem` with
-  `clear_blocker = true` and a reason. Explicitly acknowledge processed entries
-  with `holon inbox ack`.
+  `clear_blocker = true` and a reason. Self-reads acknowledge returned entries;
+  use `holon inbox ack` for entries handled directly from the wake preview.
 
 ### 4. In-Flight Wake Hints Across the Turn Boundary
 
@@ -579,13 +579,26 @@ does not require the `ExternalTrigger` capability.
   Returns `head_position`, `retained_floor_position`, `unread_count`,
   `unread_bytes`, `oldest_unread_at`, `wake_hold_until`, and per-binding
   health/gap summaries.
-- `holon inbox read [<entry_id>] [--agent <id>] [--binding <id>] [--group <key>] [--group-by-key] [--after <pos>] [--ack-through <prev_pos>] [--limit <n>] [--include-acked]`
-  - Pure `read` (without `--ack-through`) never mutates `acked_at`.
+- `holon inbox read [<entry_id>] [--agent <id>] [--binding <id>] [--group <key>] [--group-by-key] [--after <pos>] [--ack-through <prev_pos>] [--limit <n>] [--include-acked] [--include-payload] [--ack | --no-ack]`
+  - The CLI defaults to ACK only when the declared caller matches the target,
+    locally or via `--profile`. Operators and peers inspect without consuming
+    unread entries. Force either behavior with `--ack` or `--no-ack` (`--peek`).
+    `--include-acked` and `--ack-through` disable automatic ACK and conflict
+    with `--ack`. ACK marks a read, not successful processing or wake delivery.
+  - In one transaction, ACK only unread IDs returned by a detail or page read,
+    including rows folded into groups but excluding filtered and lookahead rows.
+    The top-level page or detail includes `acked_count` (zero for read-only)
+    and reflects committed `acked_at` values.
+  - List-only `--include-payload` adds `latest_payload` when present, with
+    content type, size, SHA-256 and `truncated`. JSON or UTF-8 text up to
+    16 KiB is complete; larger text gets a UTF-8 prefix and non-UTF-8 data
+    gets metadata only. Fetch the full payload by entry ID.
   - List mode (no `<entry_id>`): returns bounded summaries ordered by `position`
     ascending (or rolled up by `group_key` when `--group-by-key` is passed),
     including `last_position` and `next_after_position`. Passing
     `--ack-through <prev_pos>` atomically acknowledges the contiguous unfiltered
-    prefix through `prev_pos` while fetching the next page in one CLI call.
+    prefix through `prev_pos` while fetching the next page in one CLI call
+    (the existing `{ok, agent_id, acked_count, page}` ACK response).
     Unless `--after` is explicit, that page starts after `prev_pos`.
   - Detail mode (`<entry_id>`): loads `inbox_payloads` by primary key and
     returns the full bounded payload and provenance for one owner-scoped entry.
@@ -616,7 +629,10 @@ and `POST inbox/ack` under `/api/control/agents/{agent_id}/`. The context window
 uses `GET inbox/context?position=<position>&before=<n>&after=<n>`. The path
 selects the owner for every query and ACK. `x-holon-caller-agent-id` records
 the declared source without changing admission or owner scope.
-GET does not acknowledge entries. The detail payload exposes
+GET never acknowledges entries. `POST inbox/entries/read` takes the list
+query fields plus a required `ack` boolean; `POST inbox/entries/{entry_id}/read`
+takes just `ack`. Only that body flag controls acknowledgment, never the caller
+header. Both list methods accept `include_payload`. The detail payload exposes
 one of `payload_json`, `payload_text`, or `payload_base64`; the ACK endpoint
 can return a page from the same transaction. The ledger lives in the runtime
 state directory as `inbox.db`, independently of the runtime database. Live
