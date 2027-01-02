@@ -69,6 +69,10 @@ fn every_cli_leaf_command_has_explicit_remote_policy() {
         Some(RemoteLeafPolicy::RemoteConditional)
     );
     assert_eq!(
+        classify_leaf_remote_policy(&["debug", "prompt"]),
+        Some(RemoteLeafPolicy::RemoteConditional)
+    );
+    assert_eq!(
         classify_leaf_remote_policy(&["agent", "invocation"]),
         Some(RemoteLeafPolicy::RemoteSupported)
     );
@@ -108,6 +112,17 @@ fn remote_static_outputs_remain_local_and_local_only_modes_fail_with_exit_2() {
             "--agent",
             "peer-b",
             "--offline",
+        ],
+        vec![
+            "holon",
+            "--profile",
+            "lab",
+            "debug",
+            "prompt",
+            "--agent",
+            "peer-b",
+            "--offline",
+            "hello",
         ],
         vec!["holon", "--profile", "lab", "daemon", "start"],
         vec!["holon", "--profile", "lab", "daemon", "restart"],
