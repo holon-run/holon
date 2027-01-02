@@ -36,9 +36,10 @@ fn test_agent_invocation_section_gating_and_core_routing_invariants() {
             .find(|section| section.name == "tool_agent_invocation")
             .expect("agent invocation section")
             .content;
-        assert!(content.contains("actual delegator"));
-        assert!(content.contains("lineage parent"));
-        assert!(content.contains("WaitFor"));
+        assert!(content.contains("agent_contract"));
+        assert!(content.contains("creation provenance or lineage"));
+        assert!(content.contains("task-result channel"));
+        assert!(!content.contains("Reply to the operator for operator work"));
         assert!(!content.contains("TaskOutput"));
     }
 
@@ -206,6 +207,7 @@ fn test_exec_command_and_holon_cli_invariants() {
         .contains("holon task list | status | input | stop"));
     assert!(cli.content.contains("--expected-incarnation"));
     assert!(cli.content.contains("recursive `holon run`"));
+    assert!(!cli.content.contains("/apps/{agent_id}/{app_id}/"));
     assert!(!cli.content.contains("DeleteAgent(agent_id, incarnation)"));
     assert!(!cli.content.contains("remove only that owned child"));
 }
@@ -273,8 +275,11 @@ fn test_work_item_sections_preserve_lifecycle_invariants() {
         .iter()
         .find(|s| s.name == "tool_work_item_scheduling")
         .expect("work item scheduling section");
-    assert!(sched.content.contains("yielded"));
-    assert!(sched.content.contains("continuation frame"));
+    assert!(sched.content.contains("runtime_scheduling_contract"));
+    assert!(sched
+        .content
+        .contains("Ending a response only yields the turn"));
+    assert!(!sched.content.contains("continuation frame"));
     assert!(
         !write.content.contains("PickWorkItem") && !sched.content.contains("PickWorkItem"),
         "PickWorkItem guidance must be gated out when PickWorkItem is absent"
@@ -322,23 +327,18 @@ fn test_wait_for_and_timer_sections_preserve_ownership_and_wake_invariants() {
         .find(|s| s.name == "tool_wait_for")
         .expect("wait for section");
     for required in [
-        "wake=task_result",
-        "wake=timer",
-        "wake=system",
-        "wake=external",
-        "wake=operator_input",
-        "delivery=final",
-        "delivery=silent",
-        "intermediate background task or internal wake",
-        "operator-facing handoff or checkpoint",
-        "execution-bound WorkItem first",
-        "any WorkItem of that agent may hold the wait",
+        "runtime_scheduling_contract",
+        "Event Inbox subscriptions or webhooks",
         "continue_turn",
         "yield_and_wait",
         "yield_and_reenter",
+        "awaiting_final_report",
+        "independent business blockers",
+        "stale bindings or revisions fail closed",
     ] {
         assert!(wait.content.contains(required), "missing {required}");
     }
+    assert!(!wait.content.contains("execution-bound WorkItem first"));
     assert!(!wait.content.contains("To wait on another WorkItem"));
 
     let timer_sections = tool_sections(&[spec("CreateTimer")]);

@@ -37,6 +37,7 @@ fn builtin_tool_descriptions_come_from_markdown_files() {
     assert!(wait_for.contains("intermediate background task or internal wake"));
     assert!(wait_for.contains("`final`"));
     assert!(wait_for.contains("operator-facing handoff or checkpoint"));
+    assert!(!wait_for.contains("turn-bound WorkItem, current focus, or agent lifecycle"));
 }
 
 #[test]
