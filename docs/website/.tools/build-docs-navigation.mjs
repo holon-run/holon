@@ -93,87 +93,111 @@ const SHORT_TITLES = {
 
 const GUIDE_SUBGROUPS = [
   {
-    en: "Roles & skills",
-    zh: "角色与技能",
-    slugs: new Set([
+    en: "Create & customize agents",
+    zh: "创建和定制 Agent",
+    slugs: [
       "create-agent",
       "customize-agent",
       "create-agent-template",
       "use-skills",
       "write-skill",
-      "organize-agent-skills-and-roles",
-    ]),
+    ],
   },
   {
-    en: "Workspaces & workflows",
-    zh: "工作区与实战工作流",
-    slugs: new Set([
-      "work-with-workspaces",
+    en: "Ongoing work & automation",
+    zh: "持续工作与自动化",
+    slugs: [
       "run-always-on-local-assistant",
-      "run-at-boot-systemd-launchd",
       "run-long-lived-task",
-      "delegate-work",
-      "run-github-task",
-      "build-code-reviewer",
-      "build-docs-steward",
-      "build-research-steward",
-      "build-agent-ecosystem-researcher",
-    ]),
-  },
-  {
-    en: "Events & automation",
-    zh: "事件、定时与自动化",
-    slugs: new Set([
-      "connect-mcp-event-sources",
-      "develop-agentinbox-plugin",
-      "connect-external-events",
       "schedule-agent-work",
       "automate-over-http",
+    ],
+  },
+  {
+    en: "Multi-agent collaboration",
+    zh: "多 Agent 协作",
+    slugs: [
+      "delegate-work",
+      "organize-agent-skills-and-roles",
+    ],
+  },
+  {
+    en: "Connectors & integrations",
+    zh: "连接器与集成",
+    slugs: [
+      "connect-mcp-event-sources",
+      "connect-http-connectors",
+      "develop-agentinbox-plugin",
+      "connect-external-events",
       "glitchtip-error-alerts",
       "changedetection-webhook-setup",
       "connect-event-inbox",
-    ]),
+    ],
   },
   {
-    en: "Models, memory & privacy",
-    zh: "模型、记忆与私有化",
-    slugs: new Set([
+    en: "Workspaces & development",
+    zh: "工作区与开发工作流",
+    slugs: [
+      "work-with-workspaces",
+      "run-github-task",
+      "build-code-reviewer",
+      "build-docs-steward",
+      "host-local-apps",
+    ],
+  },
+  {
+    en: "Research & web tools",
+    zh: "调研与网页工具",
+    slugs: [
+      "build-research-steward",
+      "build-agent-ecosystem-researcher",
+      "use-web-tools",
+      "searxng-websearch-provider",
+    ],
+  },
+  {
+    en: "Models, memory & images",
+    zh: "模型、记忆与图像",
+    slugs: [
       "configure-models",
-      "run-offline-private-agent",
       "configure-decision-subsystem",
       "manage-agent-memory",
-    ]),
+      "generate-image",
+      "inspect-image",
+    ],
   },
   {
-    en: "Clients, team & OIDC",
-    zh: "客户端、团队与认证",
-    slugs: new Set([
+    en: "Clients & remote access",
+    zh: "客户端与远程访问",
+    slugs: [
       "use-web-gui",
       "connect-remote-runtime",
       "connect-ios-client",
       "connect-android-client",
+    ],
+  },
+  {
+    en: "Deployment & team access",
+    zh: "部署与团队管理",
+    slugs: [
+      "run-at-boot-systemd-launchd",
+      "run-offline-private-agent",
       "share-with-your-team",
       "configure-oidc-authentication",
       "google-workspace-oidc-authentication",
       "gitlab-ce-oidc-authentication",
       "keycloak-oidc-authentication",
       "casdoor-oidc-authentication",
-    ]),
+    ],
   },
   {
-    en: "Tools, apps & ops",
-    zh: "工具、本地应用与运维",
-    slugs: new Set([
-      "connect-http-connectors",
-      "use-web-tools",
-      "searxng-websearch-provider",
-      "generate-image",
-      "inspect-image",
-      "host-local-apps",
+    en: "Operations & troubleshooting",
+    zh: "运维与故障排查",
+    slugs: [
       "observe-agent-work",
       "troubleshooting",
       "configure-observability",
-    ]),
+    ],
   },
 ];
 
@@ -223,11 +247,12 @@ const REFERENCE_SUBGROUPS = [
 function resolveSubgroup(section, slug, locale) {
   const table = section === "guides" ? GUIDE_SUBGROUPS : section === "reference" ? REFERENCE_SUBGROUPS : null;
   if (!table || !slug) return { subgroup: undefined, subgroupOrder: 0 };
-  const idx = table.findIndex((g) => g.slugs.has(slug));
+  const idx = table.findIndex((g) => section === "guides" ? g.slugs.includes(slug) : g.slugs.has(slug));
   if (idx === -1) return { subgroup: locale === "zh-CN" ? "更多" : "More", subgroupOrder: 99 };
   return { subgroup: locale === "zh-CN" ? table[idx].zh : table[idx].en, subgroupOrder: idx + 1 };
 }
 
+const guideOrder = GUIDE_SUBGROUPS.flatMap(group => group.slugs);
 const navigation = {};
 for (const locale of ["en", "zh-CN"]) {
   const prefix = locale === "en" ? "" : "zh-CN/";
@@ -256,9 +281,19 @@ for (const locale of ["en", "zh-CN"]) {
         href,
         subgroup,
         subgroupOrder,
-        order: typeof data.order === "number" ? data.order : Number.MAX_SAFE_INTEGER,
+        order: section === "guides" ? guideOrder.indexOf(slug)
+          : typeof data.order === "number" ? data.order : Number.MAX_SAFE_INTEGER,
         overview,
       });
+    }
+    if (section === "guides") {
+      const remaining = new Set(pages.filter(p => !p.overview).map(p => p.href));
+      for (const slug of guideOrder) {
+        if (!remaining.delete(`/${directory}${slug}`)) {
+          throw new Error(`${directory}${slug}: missing guide or duplicate grouping`);
+        }
+      }
+      if (remaining.size) throw new Error(`Ungrouped guides: ${[...remaining].join(", ")}`);
     }
     pages.sort((a, b) => Number(b.overview) - Number(a.overview)
       || a.subgroupOrder - b.subgroupOrder
