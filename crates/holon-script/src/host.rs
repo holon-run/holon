@@ -1,11 +1,12 @@
 use crate::driver::{
-    BudgetConsumption, DriverDispatchOutcome, SharedPermissions, SideEffectClass, TurnBudget,
-    TurnDriver,
+    BudgetConsumption, BudgetLimitKind, DriverDispatchOutcome, DriverSubmission, PermissionTarget,
+    SharedPermissions, SideEffectClass, TurnBudget, TurnDriver,
 };
 use crate::limits::ScriptLimits;
 use crate::protocol::{
-    validate_value_bounds, HostToWorkerFrame, ProtocolError, RecoverableErrorPayload,
-    ScriptRequest, WorkerFailureKind, WorkerToHostFrame,
+    expected_step_request_id, validate_value_bounds, HostToWorkerFrame, ProtocolError,
+    RecoverableErrorPayload, ScriptDiagnosticCode, ScriptRequest, WorkerFailureKind,
+    WorkerToHostFrame,
 };
 use crate::subprocess::{
     sample_proc_memory, CancellationToken, ProcMemorySample, WorkerExecutable, WorkerSubprocess,
@@ -13,9 +14,12 @@ use crate::subprocess::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 static NEXT_EXECUTION_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -32,6 +36,34 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn generate_nonce_hex() -> String {
+    let mut buf = [0u8; 16];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            let mut out = String::with_capacity(32);
+            for b in buf {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "{:02x}", b);
+            }
+            return out;
+        }
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(
+        NEXT_EXECUTION_SEQ
+            .fetch_add(1, Ordering::SeqCst)
+            .to_le_bytes(),
+    );
+    let digest = hasher.finalize();
+    sha256_hex(&digest)[..32].to_string()
+}
+
 /// Validated immutable Program snapshot stored in memory.
 #[derive(Debug, Clone)]
 pub struct VerifiedProgram {
@@ -46,26 +78,27 @@ pub struct VerifiedProgram {
 pub enum CandidateRejectError {
     #[error("program source size ({actual} bytes) exceeds max_program_bytes ({max})")]
     SourceTooLarge { actual: usize, max: usize },
-    #[error("candidate failed isolated worker validation ({kind:?}): {detail}")]
+    #[error("candidate failed isolated worker validation ({kind:?} / {code:?})")]
     InvalidProgram {
         kind: WorkerFailureKind,
-        detail: String,
+        code: ScriptDiagnosticCode,
     },
     #[error("candidate validation worker failed or timed out: {0:?}")]
     WorkerFailure(WorkerTransportError),
 }
 
-/// Reason an active turn terminated without producing a normal return candidate.
+/// Controlled termination reasons containing only enum codes and numeric step/limit fields
+/// (never raw inputs, model answers, credentials, script error messages, or stack traces).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminationReason {
     Cancelled,
     PermissionDenied {
         step_seq: u32,
-        detail: String,
+        target: PermissionTarget,
     },
     BudgetExhausted {
         step_seq: u32,
-        detail: String,
+        limit_kind: BudgetLimitKind,
     },
     YieldLimitExceeded {
         step_seq: u32,
@@ -73,12 +106,14 @@ pub enum TerminationReason {
     },
     UncertainWriteOutcome {
         step_seq: u32,
-        tool_name: String,
-        detail: String,
+    },
+    InvalidDriverResponse {
+        step_seq: u32,
+        error: ProtocolError,
     },
     ScriptFailure {
         kind: WorkerFailureKind,
-        detail: String,
+        code: ScriptDiagnosticCode,
     },
     InvalidInput(ProtocolError),
     WorkerTransport(WorkerTransportError),
@@ -104,9 +139,6 @@ pub struct TurnTelemetry {
 }
 
 /// Final outcome of a single Program turn execution.
-///
-/// Note: `Completed.candidate_value` is a turn candidate only — it does NOT directly send
-/// external messages, acknowledge delivery, or mark a WorkItem complete.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TurnOutcome {
     Completed {
@@ -115,7 +147,8 @@ pub enum TurnOutcome {
     },
     Terminated {
         reason: TerminationReason,
-        /// `false` once any mutating request was dispatched (forbids blind re-run or fallback to default model).
+        /// `false` once any mutating request was dispatched, any write outcome is uncertain,
+        /// or an automatic driver produced an invalid/over-depth response.
         fallback_to_default_allowed: bool,
         telemetry: TurnTelemetry,
     },
@@ -153,20 +186,18 @@ pub enum SessionResponsePayload {
     RecoverableError(RecoverableErrorPayload),
 }
 
-/// Rejection error when a duplicate, stale, cross-execution, out-of-order, or oversized
-/// response is presented to `TurnSession` (guaranteed NOT to advance the Generator).
+/// Rejection error for manual `TurnSession::submit_response` when a duplicate, stale,
+/// cross-execution, out-of-order, or oversized response is presented (does NOT advance Generator).
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ResponseRejectError {
     #[error("execution is already finished or terminated; late response ignored")]
     SessionNotPending,
-    #[error("cross-execution response rejected (expected {expected}, got {actual})")]
-    ExecutionMismatch { expected: String, actual: String },
-    #[error("duplicate, stale, or out-of-order response step (expected step {expected_step} / {expected_id}, got step {actual_step} / {actual_id})")]
+    #[error("cross-execution response rejected")]
+    ExecutionMismatch,
+    #[error("duplicate, stale, or out-of-order response step (expected step {expected_step}, got {actual_step})")]
     StepOrIdMismatch {
         expected_step: u32,
-        expected_id: String,
         actual_step: u32,
-        actual_id: String,
     },
     #[error("response payload violated size or depth bounds: {0}")]
     InvalidPayloadBounds(ProtocolError),
@@ -178,17 +209,38 @@ pub enum SessionStep {
     Finished(TurnOutcome),
 }
 
+/// Single-ticket dispatch state preventing duplicate driver dispatches of the same `yield`.
+#[derive(Debug, Clone)]
+enum PendingSlotState {
+    None,
+    /// Yielded by worker, waiting to be claimed once for dispatch.
+    ReadyToDispatch(PendingRequestTicket),
+    /// Claimed once for driver dispatch (`claim_for_dispatch`); can NEVER be dispatched again.
+    DispatchedOnce {
+        ticket: PendingRequestTicket,
+        #[allow(dead_code)]
+        side_effect: SideEffectClass,
+    },
+}
+
+enum ClaimOutcome {
+    Claimed(PendingRequestTicket),
+    Finished(TurnOutcome),
+}
+
 /// Controllable single-turn execution session bound to ONE dedicated Worker subprocess
 /// and ONE live QuickJS Generator instance.
 pub struct TurnSession {
     program: Arc<VerifiedProgram>,
+    request_nonce: String,
     limits: ScriptLimits,
     permissions: SharedPermissions,
     budget: TurnBudget,
     cancel: CancellationToken,
     worker: Option<WorkerSubprocess>,
-    pending: Option<PendingRequestTicket>,
+    pending: PendingSlotState,
     finished: Option<TurnOutcome>,
+    forbid_default_fallback: bool,
     telemetry: TurnTelemetry,
     turn_started_at: Instant,
 }
@@ -205,6 +257,7 @@ impl TurnSession {
     ) -> Self {
         let seq = NEXT_EXECUTION_SEQ.fetch_add(1, Ordering::SeqCst);
         let execution_id = format!("turn_exec_{}_v{}", seq, program.version);
+        let request_nonce = generate_nonce_hex();
         let turn_started_at = Instant::now();
 
         let telemetry = TurnTelemetry {
@@ -215,13 +268,15 @@ impl TurnSession {
 
         let mut session = Self {
             program,
+            request_nonce,
             limits,
             permissions,
             budget,
             cancel,
             worker: None,
-            pending: None,
+            pending: PendingSlotState::None,
             finished: None,
+            forbid_default_fallback: false,
             telemetry,
             turn_started_at,
         };
@@ -246,16 +301,27 @@ impl TurnSession {
         if let Some(ref outcome) = self.finished {
             return SessionStep::Finished(outcome.clone());
         }
-        if let Some(ref ticket) = self.pending {
-            return SessionStep::Pending(ticket.clone());
+        match &self.pending {
+            PendingSlotState::ReadyToDispatch(ticket)
+            | PendingSlotState::DispatchedOnce { ticket, .. } => {
+                SessionStep::Pending(ticket.clone())
+            }
+            PendingSlotState::None => {
+                unreachable!("active TurnSession must hold either finished outcome or pending slot")
+            }
         }
-        unreachable!("TurnSession is always either Pending or Finished")
     }
 
-    /// Force-terminates the active turn (e.g. operator interjection, cancellation, or UncertainWriteOutcome)
-    /// and immediately kills & reaps the Worker subprocess without calling `gen.throw`.
+    /// Force-terminates the active turn and immediately kills & reaps the Worker subprocess.
     pub fn terminate_immediately(&mut self, reason: TerminationReason) -> TurnOutcome {
-        self.pending = None;
+        if matches!(
+            reason,
+            TerminationReason::UncertainWriteOutcome { .. }
+                | TerminationReason::InvalidDriverResponse { .. }
+        ) {
+            self.forbid_default_fallback = true;
+        }
+        self.pending = PendingSlotState::None;
         if let Some(mut w) = self.worker.take() {
             w.kill_and_reap();
         }
@@ -263,58 +329,222 @@ impl TurnSession {
             return existing.clone();
         }
         self.telemetry.host_total_us = self.turn_started_at.elapsed().as_micros() as u64;
+        let fallback_allowed =
+            !self.forbid_default_fallback && self.telemetry.mutating_dispatches == 0;
         let outcome = TurnOutcome::Terminated {
             reason,
-            fallback_to_default_allowed: self.telemetry.mutating_dispatches == 0,
+            fallback_to_default_allowed: fallback_allowed,
             telemetry: self.telemetry.clone(),
         };
         self.finished = Some(outcome.clone());
         outcome
     }
 
-    /// Records that the parent host is about to dispatch the currently pending request to a driver.
-    /// Marks mutating tool dispatches so any subsequent failure forbids automatic fallback/re-run.
-    pub fn mark_pending_dispatched(&mut self, side_effect: SideEffectClass) {
-        if side_effect == SideEffectClass::Mutating {
-            self.telemetry.mutating_dispatches =
-                self.telemetry.mutating_dispatches.saturating_add(1);
+    /// Atomically transitions the single pending ticket from `ReadyToDispatch` -> `DispatchedOnce`,
+    /// evaluating live permissions and side-effect classification on the exact same lock snapshot.
+    ///
+    /// A ticket that has already been claimed (`DispatchedOnce`) can NEVER be claimed a second time.
+    fn claim_for_dispatch(&mut self) -> ClaimOutcome {
+        if let Some(ref outcome) = self.finished {
+            return ClaimOutcome::Finished(outcome.clone());
+        }
+        if self.cancel.is_cancelled() {
+            return ClaimOutcome::Finished(
+                self.terminate_immediately(TerminationReason::Cancelled),
+            );
+        }
+
+        let prev = std::mem::replace(&mut self.pending, PendingSlotState::None);
+        match prev {
+            PendingSlotState::ReadyToDispatch(ticket) => {
+                let auth_class = self
+                    .permissions
+                    .read()
+                    .expect("permission policy lock poisoned")
+                    .authorize_and_classify(&ticket.request);
+
+                match auth_class {
+                    Err(target) => ClaimOutcome::Finished(self.terminate_immediately(
+                        TerminationReason::PermissionDenied {
+                            step_seq: ticket.step_seq,
+                            target,
+                        },
+                    )),
+                    Ok(side_effect) => {
+                        if side_effect == SideEffectClass::Mutating {
+                            self.telemetry.mutating_dispatches =
+                                self.telemetry.mutating_dispatches.saturating_add(1);
+                            self.forbid_default_fallback = true;
+                        }
+                        self.pending = PendingSlotState::DispatchedOnce {
+                            ticket: ticket.clone(),
+                            side_effect,
+                        };
+                        ClaimOutcome::Claimed(ticket)
+                    }
+                }
+            }
+            PendingSlotState::DispatchedOnce { ticket, .. } => {
+                // Defensive invariant: a ticket already dispatched once must never re-dispatch.
+                self.forbid_default_fallback = true;
+                ClaimOutcome::Finished(self.terminate_immediately(
+                    TerminationReason::ScriptFailure {
+                        kind: WorkerFailureKind::ProtocolViolation,
+                        code: ScriptDiagnosticCode::EnvelopeMismatch,
+                    },
+                ))
+                .with_consumed_step(ticket.step_seq)
+            }
+            PendingSlotState::None => ClaimOutcome::Finished(self.terminate_immediately(
+                TerminationReason::ScriptFailure {
+                    kind: WorkerFailureKind::ProtocolViolation,
+                    code: ScriptDiagnosticCode::EnvelopeMismatch,
+                },
+            )),
         }
     }
 
-    /// Validates and delivers a response for the single pending request, advancing the live Generator.
+    /// Delivers the outcome of an already-dispatched driver call (`run_turn`).
     ///
-    /// Duplicate, stale, cross-execution, out-of-order, late, or oversized responses return
-    /// `Err(ResponseRejectError)` WITHOUT sending any frame or advancing the Generator.
+    /// Re-verifies cancellation and live permission BEFORE reinjecting into QuickJS, and treats
+    /// any oversized/over-depth driver response (including `RecoverableError`) as terminal
+    /// with `fallback_to_default_allowed = false`.
+    fn complete_dispatched_step(&mut self, outcome: DriverDispatchOutcome) -> SessionStep {
+        if self.cancel.is_cancelled() {
+            let out = self.terminate_immediately(TerminationReason::Cancelled);
+            return SessionStep::Finished(out);
+        }
+
+        let prev = std::mem::replace(&mut self.pending, PendingSlotState::None);
+        let PendingSlotState::DispatchedOnce { ticket, .. } = prev else {
+            let out = self.terminate_immediately(TerminationReason::ScriptFailure {
+                kind: WorkerFailureKind::ProtocolViolation,
+                code: ScriptDiagnosticCode::EnvelopeMismatch,
+            });
+            return SessionStep::Finished(out);
+        };
+
+        // Re-check live permission right before reinjection/settlement: if revoked while waiting
+        // (e.g., via side_hook before return), do NOT reinject or allow `return yield` to complete!
+        let post_wait_auth = self
+            .permissions
+            .read()
+            .expect("permission policy lock poisoned")
+            .authorize(&ticket.request);
+        if let Err(target) = post_wait_auth {
+            let out = self.terminate_immediately(TerminationReason::PermissionDenied {
+                step_seq: ticket.step_seq,
+                target,
+            });
+            return SessionStep::Finished(out);
+        }
+
+        let outbound_frame = match outcome {
+            DriverDispatchOutcome::UncertainWriteOutcome { .. } => {
+                self.forbid_default_fallback = true;
+                let out = self.terminate_immediately(TerminationReason::UncertainWriteOutcome {
+                    step_seq: ticket.step_seq,
+                });
+                return SessionStep::Finished(out);
+            }
+            DriverDispatchOutcome::Resolve(val) => {
+                if let Err(proto_err) = validate_value_bounds(&val, &self.limits) {
+                    self.forbid_default_fallback = true;
+                    let out =
+                        self.terminate_immediately(TerminationReason::InvalidDriverResponse {
+                            step_seq: ticket.step_seq,
+                            error: proto_err,
+                        });
+                    return SessionStep::Finished(out);
+                }
+                HostToWorkerFrame::ResumeValue {
+                    execution_id: ticket.execution_id,
+                    step_seq: ticket.step_seq,
+                    request_id: ticket.request_id,
+                    value: val,
+                }
+            }
+            DriverDispatchOutcome::RecoverableError(err) => {
+                let err_check = err.validate(&self.limits).and_then(|()| {
+                    let v =
+                        serde_json::to_value(&err).map_err(|e| ProtocolError::MalformedJson {
+                            line: e.line(),
+                            column: e.column(),
+                        })?;
+                    validate_value_bounds(&v, &self.limits).map(|_| ())
+                });
+                if let Err(proto_err) = err_check {
+                    self.forbid_default_fallback = true;
+                    let out =
+                        self.terminate_immediately(TerminationReason::InvalidDriverResponse {
+                            step_seq: ticket.step_seq,
+                            error: proto_err,
+                        });
+                    return SessionStep::Finished(out);
+                }
+                HostToWorkerFrame::ResumeThrow {
+                    execution_id: ticket.execution_id,
+                    step_seq: ticket.step_seq,
+                    request_id: ticket.request_id,
+                    error: err,
+                }
+            }
+        };
+
+        self.send_and_advance(outbound_frame)
+    }
+
+    /// Manual step-by-step response submission API.
+    ///
+    /// Out-of-order, duplicate, stale, cross-execution, late, or over-bound responses return
+    /// `Err(ResponseRejectError)` WITHOUT consuming the pending ticket or advancing the Generator.
+    /// Cancellation or permission revocation while pending terminates and reaps immediately.
     pub fn submit_response(
         &mut self,
         response: SessionResponse,
     ) -> Result<SessionStep, ResponseRejectError> {
+        if self.finished.is_some() {
+            return Err(ResponseRejectError::SessionNotPending);
+        }
+
         if self.cancel.is_cancelled() {
             let out = self.terminate_immediately(TerminationReason::Cancelled);
             return Ok(SessionStep::Finished(out));
         }
 
-        if self.finished.is_some() {
-            return Err(ResponseRejectError::SessionNotPending);
-        }
+        let expected = match &self.pending {
+            PendingSlotState::ReadyToDispatch(t)
+            | PendingSlotState::DispatchedOnce { ticket: t, .. } => t,
+            PendingSlotState::None => return Err(ResponseRejectError::SessionNotPending),
+        };
 
-        let Some(ref expected) = self.pending else {
-            return Err(ResponseRejectError::SessionNotPending);
+        // Re-verify live authorization before accepting or reinjecting any pending response:
+        // if revoked while pending, terminate & reap immediately; subsequent late responses get SessionNotPending.
+        let auth_class = self
+            .permissions
+            .read()
+            .expect("permission policy lock poisoned")
+            .authorize_and_classify(&expected.request);
+        let side_effect = match auth_class {
+            Ok(se) => se,
+            Err(target) => {
+                let step_seq = expected.step_seq;
+                let out = self.terminate_immediately(TerminationReason::PermissionDenied {
+                    step_seq,
+                    target,
+                });
+                return Ok(SessionStep::Finished(out));
+            }
         };
 
         if response.execution_id != expected.execution_id {
-            return Err(ResponseRejectError::ExecutionMismatch {
-                expected: expected.execution_id.clone(),
-                actual: response.execution_id,
-            });
+            return Err(ResponseRejectError::ExecutionMismatch);
         }
 
         if response.step_seq != expected.step_seq || response.request_id != expected.request_id {
             return Err(ResponseRejectError::StepOrIdMismatch {
                 expected_step: expected.step_seq,
-                expected_id: expected.request_id.clone(),
                 actual_step: response.step_seq,
-                actual_id: response.request_id,
             });
         }
 
@@ -330,8 +560,13 @@ impl TurnSession {
                 }
             }
             SessionResponsePayload::RecoverableError(err) => {
+                err.validate(&self.limits)
+                    .map_err(ResponseRejectError::InvalidPayloadBounds)?;
                 let err_val = serde_json::to_value(&err)
-                    .map_err(|e| ProtocolError::MalformedJson(e.to_string()))
+                    .map_err(|e| ProtocolError::MalformedJson {
+                        line: e.line(),
+                        column: e.column(),
+                    })
                     .map_err(ResponseRejectError::InvalidPayloadBounds)?;
                 validate_value_bounds(&err_val, &self.limits)
                     .map_err(ResponseRejectError::InvalidPayloadBounds)?;
@@ -344,22 +579,41 @@ impl TurnSession {
             }
         };
 
-        // Consume the single pending ticket strictly once.
-        self.pending = None;
+        if matches!(self.pending, PendingSlotState::ReadyToDispatch(_))
+            && side_effect == SideEffectClass::Mutating
+        {
+            self.telemetry.mutating_dispatches =
+                self.telemetry.mutating_dispatches.saturating_add(1);
+            self.forbid_default_fallback = true;
+        }
+        self.pending = PendingSlotState::None;
+
+        Ok(self.send_and_advance(outbound_frame))
+    }
+
+    fn send_and_advance(&mut self, outbound_frame: HostToWorkerFrame) -> SessionStep {
+        let timeout = self.limits.host_step_watchdog_timeout();
+        let cancel = self.cancel.clone();
 
         let send_res = self
             .worker
             .as_mut()
             .expect("active session must hold worker")
-            .send_frame(&outbound_frame);
+            .send_frame_with_watchdog(&outbound_frame, timeout, &cancel);
 
-        if let Err(transport_err) = send_res {
-            let out = self.terminate_immediately(TerminationReason::WorkerTransport(transport_err));
-            return Ok(SessionStep::Finished(out));
+        match send_res {
+            Ok(()) => {}
+            Err(WorkerTransportError::Cancelled) => {
+                let out = self.terminate_immediately(TerminationReason::Cancelled);
+                return SessionStep::Finished(out);
+            }
+            Err(transport_err) => {
+                let out =
+                    self.terminate_immediately(TerminationReason::WorkerTransport(transport_err));
+                return SessionStep::Finished(out);
+            }
         }
 
-        let timeout = self.limits.host_step_watchdog_timeout();
-        let cancel = self.cancel.clone();
         let recv_res = self
             .worker
             .as_mut()
@@ -369,15 +623,15 @@ impl TurnSession {
         match recv_res {
             Ok(frame) => {
                 self.ingest_worker_frame(frame);
-                Ok(self.current_step())
+                self.current_step()
             }
             Err(WorkerTransportError::Cancelled) => {
                 let out = self.terminate_immediately(TerminationReason::Cancelled);
-                Ok(SessionStep::Finished(out))
+                SessionStep::Finished(out)
             }
             Err(err) => {
                 let out = self.terminate_immediately(TerminationReason::WorkerTransport(err));
-                Ok(SessionStep::Finished(out))
+                SessionStep::Finished(out)
             }
         }
     }
@@ -404,18 +658,26 @@ impl TurnSession {
 
         let start_frame = HostToWorkerFrame::StartTurn {
             execution_id: self.telemetry.execution_id.clone(),
+            request_nonce: self.request_nonce.clone(),
             source: self.program.source.to_string(),
             input,
             limits: self.limits.clone(),
         };
 
-        if let Err(err) = worker.send_frame(&start_frame) {
+        let timeout = self.limits.host_step_watchdog_timeout();
+        if let Err(err) = worker.send_frame_with_watchdog(&start_frame, timeout, &self.cancel) {
             worker.kill_and_reap();
-            self.terminate_immediately(TerminationReason::WorkerTransport(err));
+            match err {
+                WorkerTransportError::Cancelled => {
+                    self.terminate_immediately(TerminationReason::Cancelled);
+                }
+                other => {
+                    self.terminate_immediately(TerminationReason::WorkerTransport(other));
+                }
+            }
             return;
         }
 
-        let timeout = self.limits.host_step_watchdog_timeout();
         let frame_res = worker.recv_frame_with_watchdog(timeout, &self.cancel);
         self.worker = Some(worker);
 
@@ -457,27 +719,32 @@ impl TurnSession {
                     .max(quickjs_heap_bytes);
 
                 let expected_seq = self.telemetry.yield_count;
-                if execution_id != self.telemetry.execution_id || step_seq != expected_seq {
+                let expected_req_id = expected_step_request_id(
+                    &self.telemetry.execution_id,
+                    &self.request_nonce,
+                    expected_seq,
+                );
+
+                // Parent authoritatively verifies execution_id, step_seq, AND nonce-bound request_id!
+                if execution_id != self.telemetry.execution_id
+                    || step_seq != expected_seq
+                    || request_id != expected_req_id
+                {
                     self.terminate_immediately(TerminationReason::ScriptFailure {
                         kind: WorkerFailureKind::ProtocolViolation,
-                        detail: format!(
-                            "worker frame execution/step mismatch (expected {}/{}, got {}/{})",
-                            self.telemetry.execution_id, expected_seq, execution_id, step_seq
-                        ),
+                        code: ScriptDiagnosticCode::EnvelopeMismatch,
                     });
                     return;
                 }
 
-                // Parent re-validates request type, params, length, and depth independently.
-                if let Err(err) = request.validate(&self.limits) {
+                if request.validate(&self.limits).is_err() {
                     self.terminate_immediately(TerminationReason::ScriptFailure {
                         kind: WorkerFailureKind::InvalidRequest,
-                        detail: err.to_string(),
+                        code: ScriptDiagnosticCode::InvalidYieldRequest,
                     });
                     return;
                 }
 
-                // Enforce yield count ceiling (`64`).
                 let next_yield_count = self.telemetry.yield_count.saturating_add(1);
                 if next_yield_count > self.limits.max_yield_requests {
                     self.terminate_immediately(TerminationReason::YieldLimitExceeded {
@@ -487,34 +754,32 @@ impl TurnSession {
                     return;
                 }
 
-                // Enforce live permission policy BEFORE granting pending ticket (non-catchable termination on denial).
                 let auth_res = self
                     .permissions
                     .read()
                     .expect("permission policy lock poisoned")
                     .authorize(&request);
-                if let Err(denial) = auth_res {
+                if let Err(target) = auth_res {
                     self.terminate_immediately(TerminationReason::PermissionDenied {
                         step_seq,
-                        detail: denial,
+                        target,
                     });
                     return;
                 }
 
-                // Enforce shared turn budget across `think` and `tool` BEFORE granting pending ticket.
-                if let Err(exhausted) = self
+                if let Err(limit_kind) = self
                     .budget
                     .try_consume(&mut self.telemetry.budget_used, &request)
                 {
                     self.terminate_immediately(TerminationReason::BudgetExhausted {
                         step_seq,
-                        detail: exhausted,
+                        limit_kind,
                     });
                     return;
                 }
 
                 self.telemetry.yield_count = next_yield_count;
-                self.pending = Some(PendingRequestTicket {
+                self.pending = PendingSlotState::ReadyToDispatch(PendingRequestTicket {
                     execution_id,
                     step_seq,
                     request_id,
@@ -537,21 +802,25 @@ impl TurnSession {
                     .peak_quickjs_heap_bytes
                     .max(quickjs_heap_bytes);
 
+                if self.cancel.is_cancelled() {
+                    self.terminate_immediately(TerminationReason::Cancelled);
+                    return;
+                }
+
                 if execution_id != self.telemetry.execution_id
                     || total_yields != self.telemetry.yield_count
                 {
                     self.terminate_immediately(TerminationReason::ScriptFailure {
                         kind: WorkerFailureKind::ProtocolViolation,
-                        detail: "worker Completed envelope mismatched execution_id or yield count"
-                            .to_string(),
+                        code: ScriptDiagnosticCode::EnvelopeMismatch,
                     });
                     return;
                 }
 
-                if let Err(err) = validate_value_bounds(&value, &self.limits) {
+                if validate_value_bounds(&value, &self.limits).is_err() {
                     self.terminate_immediately(TerminationReason::ScriptFailure {
                         kind: WorkerFailureKind::PayloadLimitExceeded,
-                        detail: err.to_string(),
+                        code: ScriptDiagnosticCode::PayloadBoundsExceeded,
                     });
                     return;
                 }
@@ -568,21 +837,27 @@ impl TurnSession {
             }
             WorkerToHostFrame::Failed {
                 kind,
-                detail,
+                code,
                 cumulative_js_us,
                 ..
             } => {
                 self.telemetry.cumulative_js_us = cumulative_js_us;
-                self.terminate_immediately(TerminationReason::ScriptFailure { kind, detail });
+                self.terminate_immediately(TerminationReason::ScriptFailure { kind, code });
             }
             WorkerToHostFrame::CandidateValid { .. }
             | WorkerToHostFrame::CandidateInvalid { .. } => {
                 self.terminate_immediately(TerminationReason::ScriptFailure {
                     kind: WorkerFailureKind::ProtocolViolation,
-                    detail: "unexpected CandidateValidation frame during active turn".to_string(),
+                    code: ScriptDiagnosticCode::UnexpectedResumeFrame,
                 });
             }
         }
+    }
+}
+
+impl ClaimOutcome {
+    fn with_consumed_step(self, _step_seq: u32) -> Self {
+        self
     }
 }
 
@@ -605,7 +880,7 @@ impl ProgramHost {
         }
     }
 
-    pub fn with_default_worker(limits: ScriptLimits) -> Result<Self, String> {
+    pub fn with_default_worker(limits: ScriptLimits) -> Result<Self, std::io::ErrorKind> {
         let exe = WorkerExecutable::detect_default()?;
         Ok(Self::new(exe, limits))
     }
@@ -626,8 +901,7 @@ impl ProgramHost {
     }
 
     /// Validates a candidate ES module Program inside a dedicated isolated Worker subprocess
-    /// without dispatching any business requests. On failure or timeout, retains the existing
-    /// active version untouched; on success, atomically switches the active version for new turns.
+    /// without dispatching any business requests.
     pub fn publish_candidate(
         &self,
         source: impl Into<String>,
@@ -643,20 +917,25 @@ impl ProgramHost {
         let mut worker = WorkerSubprocess::spawn(&self.executable, &self.limits)
             .map_err(CandidateRejectError::WorkerFailure)?;
 
-        let req_id = format!("cand_{}", NEXT_EXECUTION_SEQ.fetch_add(1, Ordering::SeqCst));
+        let req_id = format!(
+            "cand_{}_{}",
+            NEXT_EXECUTION_SEQ.fetch_add(1, Ordering::SeqCst),
+            generate_nonce_hex()
+        );
         let frame = HostToWorkerFrame::ValidateCandidate {
             request_id: req_id.clone(),
             source: source.clone(),
             limits: self.limits.clone(),
         };
 
+        let cancel = CancellationToken::new();
+        let timeout = self.limits.host_step_watchdog_timeout();
         worker
-            .send_frame(&frame)
+            .send_frame_with_watchdog(&frame, timeout, &cancel)
             .map_err(CandidateRejectError::WorkerFailure)?;
 
-        let cancel = CancellationToken::new();
         let reply = worker
-            .recv_frame_with_watchdog(self.limits.host_step_watchdog_timeout(), &cancel)
+            .recv_frame_with_watchdog(timeout, &cancel)
             .map_err(CandidateRejectError::WorkerFailure)?;
         worker.graceful_shutdown_or_kill();
 
@@ -682,12 +961,14 @@ impl ProgramHost {
                 *guard = Some(Arc::clone(&verified));
                 Ok(verified)
             }
-            WorkerToHostFrame::CandidateInvalid { kind, detail, .. } => {
-                Err(CandidateRejectError::InvalidProgram { kind, detail })
-            }
-            other => Err(CandidateRejectError::InvalidProgram {
+            WorkerToHostFrame::CandidateInvalid {
+                request_id,
+                kind,
+                code,
+            } if request_id == req_id => Err(CandidateRejectError::InvalidProgram { kind, code }),
+            _ => Err(CandidateRejectError::InvalidProgram {
                 kind: WorkerFailureKind::ProtocolViolation,
-                detail: format!("unexpected validation reply frame: {:?}", other),
+                code: ScriptDiagnosticCode::EnvelopeMismatch,
             }),
         }
     }
@@ -699,10 +980,10 @@ impl ProgramHost {
         permissions: SharedPermissions,
         budget: TurnBudget,
         cancel: CancellationToken,
-    ) -> Result<TurnSession, String> {
+    ) -> Result<TurnSession, &'static str> {
         let prog = self
             .active_program()
-            .ok_or_else(|| "no active VerifiedProgram published on ProgramHost".to_string())?;
+            .ok_or("no active VerifiedProgram published on ProgramHost")?;
         Ok(TurnSession::start(
             &self.executable,
             prog,
@@ -714,8 +995,9 @@ impl ProgramHost {
         ))
     }
 
-    /// Executes a complete single turn end-to-end against `driver`, enforcing live permissions,
-    /// shared budgets, driver wait timeout, cancellation, and post-write non-retry semantics.
+    /// Executes a complete single turn end-to-end against `driver`, owning bounded wait polling,
+    /// mid-wait cancellation and live permission revocation, single-dispatch ticket enforcement,
+    /// and strict post-write / invalid-driver-response non-fallback termination.
     pub fn run_turn<D: TurnDriver>(
         &self,
         input: Value,
@@ -723,74 +1005,80 @@ impl ProgramHost {
         budget: TurnBudget,
         cancel: CancellationToken,
         driver: &mut D,
-    ) -> Result<TurnOutcome, String> {
+    ) -> Result<TurnOutcome, &'static str> {
         let mut session =
             self.start_session(input, Arc::clone(&permissions), budget, cancel.clone())?;
 
         loop {
-            match session.current_step() {
-                SessionStep::Finished(outcome) => return Ok(outcome),
-                SessionStep::Pending(ticket) => {
-                    if cancel.is_cancelled() {
-                        return Ok(session.terminate_immediately(TerminationReason::Cancelled));
-                    }
+            let ticket = match session.claim_for_dispatch() {
+                ClaimOutcome::Finished(outcome) => return Ok(outcome),
+                ClaimOutcome::Claimed(ticket) => ticket,
+            };
 
-                    let side_effect = {
-                        let perms = permissions.read().expect("permissions lock poisoned");
-                        perms.side_effect_of(&ticket.request)
-                    };
-                    session.mark_pending_dispatched(side_effect);
+            let wait_timeout = self.limits.driver_wait_timeout();
+            let wait_start = Instant::now();
 
-                    let wait_start = Instant::now();
-                    let dispatch_out =
-                        driver.dispatch(&ticket.execution_id, ticket.step_seq, &ticket.request);
-                    let wait_elapsed = wait_start.elapsed();
-
-                    if cancel.is_cancelled() {
-                        return Ok(session.terminate_immediately(TerminationReason::Cancelled));
-                    }
-
-                    if wait_elapsed > self.limits.driver_wait_timeout() {
-                        return Ok(session.terminate_immediately(
-                            TerminationReason::DriverWaitTimeout {
-                                step_seq: ticket.step_seq,
-                                timeout_ms: self.limits.max_driver_wait_ms,
-                            },
-                        ));
-                    }
-
-                    match dispatch_out {
-                        DriverDispatchOutcome::Resolve(val) => {
-                            let _ = session.submit_response(SessionResponse {
-                                execution_id: ticket.execution_id,
-                                step_seq: ticket.step_seq,
-                                request_id: ticket.request_id,
-                                payload: SessionResponsePayload::Value(val),
-                            });
-                        }
-                        DriverDispatchOutcome::RecoverableError(err) => {
-                            let _ = session.submit_response(SessionResponse {
-                                execution_id: ticket.execution_id,
-                                step_seq: ticket.step_seq,
-                                request_id: ticket.request_id,
-                                payload: SessionResponsePayload::RecoverableError(err),
-                            });
-                        }
-                        DriverDispatchOutcome::UncertainWriteOutcome { detail } => {
-                            let tool_name = match &ticket.request {
-                                ScriptRequest::Tool { name, .. } => name.clone(),
-                                ScriptRequest::Think { .. } => "think".to_string(),
-                            };
+            let dispatch_out =
+                match driver.submit(&ticket.execution_id, ticket.step_seq, &ticket.request) {
+                    DriverSubmission::Ready(out) => {
+                        if wait_start.elapsed() > wait_timeout {
                             return Ok(session.terminate_immediately(
-                                TerminationReason::UncertainWriteOutcome {
+                                TerminationReason::DriverWaitTimeout {
                                     step_seq: ticket.step_seq,
-                                    tool_name,
-                                    detail,
+                                    timeout_ms: self.limits.max_driver_wait_ms,
                                 },
                             ));
                         }
+                        out
                     }
-                }
+                    DriverSubmission::Pending(mut pending_call) => {
+                        loop {
+                            if cancel.is_cancelled() {
+                                pending_call.abort();
+                                return Ok(
+                                    session.terminate_immediately(TerminationReason::Cancelled)
+                                );
+                            }
+
+                            // Check live permissions while awaiting driver response:
+                            // revocation mid-wait aborts immediately without reinjection or settlement!
+                            let live_auth = permissions
+                                .read()
+                                .expect("permission policy lock poisoned")
+                                .authorize(&ticket.request);
+                            if let Err(target) = live_auth {
+                                pending_call.abort();
+                                return Ok(session.terminate_immediately(
+                                    TerminationReason::PermissionDenied {
+                                        step_seq: ticket.step_seq,
+                                        target,
+                                    },
+                                ));
+                            }
+
+                            let elapsed = wait_start.elapsed();
+                            if let Some(ready_out) = pending_call.poll(elapsed) {
+                                break ready_out;
+                            }
+
+                            if elapsed >= wait_timeout {
+                                pending_call.abort();
+                                return Ok(session.terminate_immediately(
+                                    TerminationReason::DriverWaitTimeout {
+                                        step_seq: ticket.step_seq,
+                                        timeout_ms: self.limits.max_driver_wait_ms,
+                                    },
+                                ));
+                            }
+
+                            let remaining = wait_timeout.saturating_sub(elapsed);
+                            thread::sleep(remaining.min(Duration::from_millis(1)));
+                        }
+                    }
+                };
+
+            if let SessionStep::Finished(outcome) = session.complete_dispatched_step(dispatch_out) {
+                return Ok(outcome);
             }
         }
     }

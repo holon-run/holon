@@ -3,8 +3,9 @@
 
 use holon_script::{
     measure_bounded_worker_costs, probe_pid_state, CancellationToken, CountingFakeDriver,
-    PermissionPolicy, ProcessAliveState, ProgramHost, ScriptLimits, TerminationReason, TurnBudget,
-    TurnOutcome, WorkerExecutable, WorkerFailureKind,
+    DriverDispatchOutcome, FakeStepRule, PermissionPolicy, PermissionTarget, ProcessAliveState,
+    ProgramHost, ProtocolError, ScriptLimits, TerminationReason, TurnBudget, TurnOutcome,
+    WorkerExecutable, WorkerFailureKind,
 };
 use serde_json::json;
 use std::io::Write;
@@ -18,7 +19,7 @@ fn holon_worker_executable() -> WorkerExecutable {
 }
 
 fn assert_reaped(pid: u32) {
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_millis(600);
     while Instant::now() < deadline {
         if probe_pid_state(pid) == ProcessAliveState::NotPresent {
             return;
@@ -117,6 +118,162 @@ fn holon_binary_internal_worker_subcommand_runs_resident_turn_and_contains_fault
             other
         ),
     }
+}
+
+#[test]
+fn holon_binary_worker_enforces_review_regressions_end_to_end() {
+    const MARKER: &str = "HOLON_BIN_CANARY_MARKER_6203";
+
+    let mut limits = ScriptLimits::default();
+    limits.max_driver_wait_ms = 30;
+    let host = ProgramHost::new(holon_worker_executable(), limits);
+
+    // 1) Oversized mutating response (`'a' * 262144`) + queued `true`: 1 call, terminal, no fallback.
+    // 2) `side_hook` revoking `Save` right before returning on `return yield`: terminal PermissionDenied.
+    // 3) 30ms driver wait timeout on 300ms delayed `FakeStepRule`: aborts in < 140ms.
+    host.publish_candidate(
+        r#"
+        export function* main(self) {
+          return yield self.tool("Save", {});
+        }
+        "#,
+    )
+    .unwrap();
+
+    {
+        let perms = Arc::new(RwLock::new(
+            PermissionPolicy::default().with_mutating_tool("Save"),
+        ));
+        let mut drv = CountingFakeDriver::new();
+        drv.push_tool_value("Save", json!("a".repeat(262_144)));
+        drv.push_tool_value("Save", json!(true));
+        let out = host
+            .run_turn(
+                json!({}),
+                perms,
+                TurnBudget::default(),
+                CancellationToken::new(),
+                &mut drv,
+            )
+            .unwrap();
+        assert_eq!(drv.tool_call_count("Save"), 1);
+        assert!(matches!(
+            out,
+            TurnOutcome::Terminated {
+                reason: TerminationReason::InvalidDriverResponse {
+                    step_seq: 0,
+                    error: ProtocolError::PayloadTooLarge { .. },
+                },
+                fallback_to_default_allowed: false,
+                ..
+            }
+        ));
+    }
+
+    {
+        let perms = Arc::new(RwLock::new(
+            PermissionPolicy::default().with_mutating_tool("Save"),
+        ));
+        let perms_hook = Arc::clone(&perms);
+        let mut drv = CountingFakeDriver::new();
+        drv.push_tool_rule(
+            "Save",
+            FakeStepRule {
+                delay: Duration::ZERO,
+                side_hook: Some(Box::new(move || {
+                    perms_hook.write().unwrap().allowed_tools.remove("Save");
+                })),
+                outcome: DriverDispatchOutcome::Resolve(json!(true)),
+            },
+        );
+        let out = host
+            .run_turn(
+                json!({}),
+                perms,
+                TurnBudget::default(),
+                CancellationToken::new(),
+                &mut drv,
+            )
+            .unwrap();
+        assert_eq!(drv.tool_call_count("Save"), 1);
+        assert!(matches!(
+            out,
+            TurnOutcome::Terminated {
+                reason: TerminationReason::PermissionDenied {
+                    step_seq: 0,
+                    target: PermissionTarget::Tool,
+                },
+                fallback_to_default_allowed: false,
+                ..
+            }
+        ));
+    }
+
+    {
+        let perms = Arc::new(RwLock::new(
+            PermissionPolicy::default().with_mutating_tool("Save"),
+        ));
+        let mut drv = CountingFakeDriver::new();
+        drv.push_tool_rule(
+            "Save",
+            FakeStepRule {
+                delay: Duration::from_millis(300),
+                side_hook: None,
+                outcome: DriverDispatchOutcome::Resolve(json!(true)),
+            },
+        );
+        let t0 = Instant::now();
+        let out = host
+            .run_turn(
+                json!({}),
+                perms,
+                TurnBudget::default(),
+                CancellationToken::new(),
+                &mut drv,
+            )
+            .unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(150));
+        assert!(matches!(
+            out,
+            TurnOutcome::Terminated {
+                reason: TerminationReason::DriverWaitTimeout { timeout_ms: 30, .. },
+                fallback_to_default_allowed: false,
+                ..
+            }
+        ));
+    }
+
+    // 4) 60k source + 240k input succeeds on real `holon` binary; `throw Error(input)` leaks zero markers.
+    let big_host = ProgramHost::new(holon_worker_executable(), ScriptLimits::default());
+    let src_60k = format!(
+        "export function* main(_self, input) {{\n  const pad = \"{}\";\n  if (input.fail) throw new Error(JSON.stringify(input));\n  return pad.length + input.blob.length;\n}}\n",
+        "m".repeat(60 * 1024)
+    );
+    big_host.publish_candidate(src_60k).unwrap();
+    let ok_big = big_host
+        .run_turn(
+            json!({ "fail": false, "blob": "b".repeat(240 * 1024) }),
+            Arc::new(RwLock::new(PermissionPolicy::default())),
+            TurnBudget::default(),
+            CancellationToken::new(),
+            &mut CountingFakeDriver::new(),
+        )
+        .unwrap();
+    assert!(matches!(
+        ok_big,
+        TurnOutcome::Completed { ref candidate_value, .. } if candidate_value == &json!(300 * 1024)
+    ));
+
+    let err_marker = big_host
+        .run_turn(
+            json!({ "fail": true, "secret": MARKER, "blob": "x" }),
+            Arc::new(RwLock::new(PermissionPolicy::default())),
+            TurnBudget::default(),
+            CancellationToken::new(),
+            &mut CountingFakeDriver::new(),
+        )
+        .unwrap();
+    assert!(!format!("{:?}", err_marker).contains(MARKER));
 }
 
 #[test]

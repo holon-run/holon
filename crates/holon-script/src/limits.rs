@@ -1,6 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+/// Exact worker hard upper ceiling on any bootstrap wire frame (`1040 KiB` = `1,064,960` bytes):
+/// `6 * 128 KiB` (worst-case `\uXXXX` JSON escaping of a `128 KiB` `source`)
+/// + `256 KiB` (max serialized JSON `input`)
+/// + `16 KiB` (frame envelope metadata).
+pub const HARD_MAX_BOOTSTRAP_FRAME_BYTES: usize = 6 * (128 * 1024) + (256 * 1024) + (16 * 1024);
+
 /// Initial single-turn resource bounds calibrated per issue #6203.
 ///
 /// These bounds protect the runtime against runaway or malformed local programs
@@ -11,7 +17,7 @@ pub struct ScriptLimits {
     pub max_program_bytes: usize,
     /// Maximum serialized JSON byte length of a single input, request, or response (`256 KiB`).
     pub max_payload_bytes: usize,
-    /// Maximum wire frame byte length over parent/worker stdio pipes (`max_payload_bytes + 16 KiB` envelope).
+    /// Maximum wire frame byte length for single-payload step/reply frames (`max_payload_bytes + 16 KiB`).
     pub max_frame_bytes: usize,
     /// Maximum JSON nesting depth (`64`).
     pub max_json_depth: usize,
@@ -66,5 +72,23 @@ impl ScriptLimits {
 
     pub fn driver_wait_timeout(&self) -> Duration {
         Duration::from_millis(self.max_driver_wait_ms)
+    }
+
+    /// Wire cap for single-payload frames (`Worker -> Host` and post-bootstrap `Host -> Worker`).
+    pub fn step_frame_max_bytes(&self) -> usize {
+        self.max_frame_bytes
+            .max(self.max_payload_bytes.saturating_add(16 * 1024))
+    }
+
+    /// Wire cap for the initial `StartTurn` / `ValidateCandidate` bootstrap frame, which carries
+    /// both JSON-escaped `source` (worst-case 6x `\uXXXX` expansion of `max_program_bytes`) and
+    /// `input` (`<= max_payload_bytes`) plus envelope metadata, without relaxing per-item limits.
+    pub fn bootstrap_frame_max_bytes(&self) -> usize {
+        self.max_program_bytes
+            .saturating_mul(6)
+            .saturating_add(self.max_payload_bytes)
+            .saturating_add(16 * 1024)
+            .max(self.step_frame_max_bytes())
+            .min(HARD_MAX_BOOTSTRAP_FRAME_BYTES)
     }
 }

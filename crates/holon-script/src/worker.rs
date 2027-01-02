@@ -1,7 +1,8 @@
-use crate::limits::ScriptLimits;
+use crate::limits::{ScriptLimits, HARD_MAX_BOOTSTRAP_FRAME_BYTES};
 use crate::protocol::{
-    read_bounded_frame, validate_value_bounds, write_bounded_frame, HostToWorkerFrame,
-    ProtocolError, ScriptRequest, WorkerFailureKind, WorkerToHostFrame,
+    expected_step_request_id, read_bounded_frame, validate_value_bounds, write_bounded_frame,
+    HostToWorkerFrame, ProtocolError, ScriptDiagnosticCode, ScriptRequest, WorkerFailureKind,
+    WorkerToHostFrame,
 };
 use rquickjs::promise::PromiseState;
 use rquickjs::{
@@ -66,39 +67,37 @@ const CONTROLLER_JS: &str = r#"
     return val;
   };
 
-  const normalizeJsonSafe = (val, allowUndefinedAsNull, label) => {
+  const normalizeJsonSafe = (val, allowUndefinedAsNull) => {
     if (val === undefined) {
       if (allowUndefinedAsNull) {
-        return null;
+        return { ok: true, value: null };
       }
-      throw new TypeError(label + " cannot be undefined");
+      return { ok: false };
     }
     if (typeof val === "function" || typeof val === "symbol" || typeof val === "bigint") {
-      throw new TypeError(label + " must be JSON-serializable");
+      return { ok: false };
     }
     let encoded;
     try {
       encoded = JSON.stringify(val, (_k, v) => {
         if (typeof v === "number" && !Number.isFinite(v)) {
-          throw new TypeError(label + " cannot contain NaN or Infinity");
+          throw new TypeError("non_finite_number");
         }
         if (typeof v === "bigint" || typeof v === "function" || typeof v === "symbol") {
-          throw new TypeError(label + " contains non-JSON type");
+          throw new TypeError("non_json_type");
         }
         return v;
       });
-    } catch (err) {
-      throw new TypeError(
-        label + " serialization failed: " + (err && err.message ? err.message : String(err))
-      );
+    } catch (_err) {
+      return { ok: false };
     }
     if (encoded === undefined) {
       if (allowUndefinedAsNull) {
-        return null;
+        return { ok: true, value: null };
       }
-      throw new TypeError(label + " serialized to undefined");
+      return { ok: false };
     }
-    return JSON.parse(encoded);
+    return { ok: true, value: JSON.parse(encoded) };
   };
 
   // Inert request constructors: calling self.think / self.tool without `yield`
@@ -142,114 +141,75 @@ const CONTROLLER_JS: &str = r#"
 
   const validateEntry = (mainVal) => {
     if (typeof mainVal !== "function") {
-      return {
-        ok: false,
-        detail: "module must export `function* main(self, input)` (missing or non-function `main`)"
-      };
+      return { ok: false, code: "missing_or_non_function_main" };
     }
     const tag = Object.prototype.toString.call(mainVal);
     if (mainVal.constructor !== GEN_FN_CONSTRUCTOR || tag !== "[object GeneratorFunction]") {
-      return {
-        ok: false,
-        detail: "`main` must be a synchronous generator (`export function* main(self, input)`), got " + tag
-      };
+      return { ok: false, code: "non_generator_main" };
     }
-    return { ok: true };
+    return { ok: true, code: null };
   };
 
   const formatStepResult = (step) => {
     if (!step || typeof step !== "object") {
-      return JSON.stringify({
-        state: "invalid_request",
-        detail: "generator step did not return an iterator result object"
-      });
+      return JSON.stringify({ state: "invalid_request" });
     }
 
     if (step.done) {
-      let clean;
-      try {
-        clean = normalizeJsonSafe(step.value, true, "generator return value");
-      } catch (err) {
-        return JSON.stringify({
-          state: "invalid_return",
-          detail: err && err.message ? err.message : String(err)
-        });
+      const res = normalizeJsonSafe(step.value, true);
+      if (!res.ok) {
+        return JSON.stringify({ state: "invalid_return" });
       }
       return JSON.stringify({
         state: "completed",
-        value: clean
+        value: res.value
       });
     }
 
     const yielded = step.value;
     if (!yielded || typeof yielded !== "object" || yielded[REQUEST_TAG] !== true) {
-      return JSON.stringify({
-        state: "invalid_request",
-        detail: "generator may only `yield self.think(input)` or `yield self.tool(name, args)`"
-      });
+      return JSON.stringify({ state: "invalid_request" });
     }
 
     if (yielded.kind === "think") {
       if (!yielded.hasArg || yielded.rawInput === undefined) {
-        return JSON.stringify({
-          state: "invalid_request",
-          detail: "`self.think(input)` requires a defined JSON-serializable input argument"
-        });
+        return JSON.stringify({ state: "invalid_request" });
       }
-      let cleanInput;
-      try {
-        cleanInput = normalizeJsonSafe(yielded.rawInput, false, "self.think input");
-      } catch (err) {
-        return JSON.stringify({
-          state: "invalid_request",
-          detail: err && err.message ? err.message : String(err)
-        });
+      const res = normalizeJsonSafe(yielded.rawInput, false);
+      if (!res.ok) {
+        return JSON.stringify({ state: "invalid_request" });
       }
       return JSON.stringify({
         state: "yielded",
         request: {
           kind: "think",
-          input: cleanInput
+          input: res.value
         }
       });
     }
 
     if (yielded.kind === "tool") {
       if (!yielded.hasName || typeof yielded.rawName !== "string" || yielded.rawName.trim().length === 0) {
-        return JSON.stringify({
-          state: "invalid_request",
-          detail: "`self.tool(name, args)` requires a non-empty string tool name"
-        });
+        return JSON.stringify({ state: "invalid_request" });
       }
       if (yielded.rawArgs === null || typeof yielded.rawArgs !== "object" || Array.isArray(yielded.rawArgs)) {
-        return JSON.stringify({
-          state: "invalid_request",
-          detail: "`self.tool(name, args)` requires `args` to be a plain JSON object"
-        });
+        return JSON.stringify({ state: "invalid_request" });
       }
-      let cleanArgs;
-      try {
-        cleanArgs = normalizeJsonSafe(yielded.rawArgs, false, "self.tool args");
-      } catch (err) {
-        return JSON.stringify({
-          state: "invalid_request",
-          detail: err && err.message ? err.message : String(err)
-        });
+      const res = normalizeJsonSafe(yielded.rawArgs, false);
+      if (!res.ok) {
+        return JSON.stringify({ state: "invalid_request" });
       }
       return JSON.stringify({
         state: "yielded",
         request: {
           kind: "tool",
           name: yielded.rawName,
-          args: cleanArgs
+          args: res.value
         }
       });
     }
 
-    return JSON.stringify({
-      state: "invalid_request",
-      detail: "unknown request descriptor kind"
-    });
+    return JSON.stringify({ state: "invalid_request" });
   };
 
   return {
@@ -259,13 +219,13 @@ const CONTROLLER_JS: &str = r#"
     createSession(mainVal, inputJson) {
       const check = validateEntry(mainVal);
       if (!check.ok) {
-        throw new TypeError(check.detail);
+        throw new TypeError("invalid_entrypoint");
       }
       const frozenInput = deepFreeze(JSON.parse(inputJson));
       const gen = mainVal(selfApi, frozenInput);
       const genTag = Object.prototype.toString.call(gen);
       if (!gen || typeof gen.next !== "function" || typeof gen.throw !== "function" || genTag !== "[object Generator]") {
-        throw new TypeError("`main(self, input)` did not return a synchronous Generator");
+        throw new TypeError("invalid_generator_instance");
       }
 
       return function stepGenerator(mode, payloadJson) {
@@ -286,7 +246,7 @@ const CONTROLLER_JS: &str = r#"
           Object.freeze(err);
           return formatStepResult(gen.throw(err));
         }
-        throw new Error("unknown generator step mode: " + mode);
+        throw new Error("unknown_step_mode");
       };
     }
   };
@@ -297,7 +257,7 @@ const CONTROLLER_JS: &str = r#"
 struct EntryCheckOut {
     ok: bool,
     #[serde(default)]
-    detail: String,
+    code: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -305,8 +265,8 @@ struct EntryCheckOut {
 enum RawStepOut {
     Yielded { request: ScriptRequest },
     Completed { value: Value },
-    InvalidRequest { detail: String },
-    InvalidReturn { detail: String },
+    InvalidRequest,
+    InvalidReturn,
 }
 
 struct JsTimerGate {
@@ -370,93 +330,84 @@ impl JsTimerGate {
     }
 }
 
-struct CaughtFailure {
+/// Internal classification signals extracted from QuickJS WITHOUT propagating raw exception text.
+struct CaughtHints {
     default_kind: WorkerFailureKind,
-    message: String,
-    is_null_val: bool,
+    default_code: ScriptDiagnosticCode,
+    looks_like_oom: bool,
+    looks_like_stack_overflow: bool,
 }
 
-fn extract_caught_error(default_kind: WorkerFailureKind, caught: CaughtError<'_>) -> CaughtFailure {
+fn extract_caught_hints(
+    default_kind: WorkerFailureKind,
+    default_code: ScriptDiagnosticCode,
+    caught: CaughtError<'_>,
+) -> CaughtHints {
     let is_null_val = matches!(&caught, CaughtError::Value(v) if v.is_null());
-    let message = match &caught {
-        CaughtError::Exception(ex) => {
-            let msg = ex.message().unwrap_or_default();
-            let stack = ex.stack().unwrap_or_default();
-            format!("{} {}", msg.trim(), stack.trim())
-                .trim()
-                .to_string()
-        }
-        CaughtError::Value(val) => format!("thrown non-Error value ({:?})", val.type_of()),
-        CaughtError::Error(err) => format!("QuickJS runtime error: {}", err),
+    let mut looks_like_oom = is_null_val;
+    let mut looks_like_stack_overflow = false;
+
+    // Inspect engine indicators solely as boolean flags; immediately drop raw JS text/stacks.
+    let probe = match &caught {
+        CaughtError::Exception(ex) => ex.message().unwrap_or_default(),
+        CaughtError::Value(_) => String::new(),
+        CaughtError::Error(err) => err.to_string(),
     };
-    CaughtFailure {
+    let lower = probe.to_ascii_lowercase();
+    if lower.contains("out of memory") || lower.contains("allocation") {
+        looks_like_oom = true;
+    }
+    if lower.contains("stack overflow") || lower.contains("maximum call stack size exceeded") {
+        looks_like_stack_overflow = true;
+    }
+
+    CaughtHints {
         default_kind,
-        message,
-        is_null_val,
+        default_code,
+        looks_like_oom,
+        looks_like_stack_overflow,
     }
 }
 
 /// Must only be called OUTSIDE `Context::with(...)` so `Runtime`'s internal `RefCell` is free.
+/// Returns strictly controlled enums (zero untrusted strings).
 fn classify_caught_failure(
-    caught: CaughtFailure,
+    hints: CaughtHints,
     timer: &JsTimerGate,
     rt: &Runtime,
     limits: &ScriptLimits,
-) -> (WorkerFailureKind, String) {
+) -> (WorkerFailureKind, ScriptDiagnosticCode) {
     if timer.turn_total_timed_out.load(Ordering::SeqCst) {
         return (
             WorkerFailureKind::TurnCpuTimeout,
-            format!(
-                "cumulative turn JS execution exceeded {} ms limit",
-                limits.max_turn_js_ms
-            ),
+            ScriptDiagnosticCode::TurnCpuLimitExceeded,
         );
     }
     if timer.single_step_timed_out.load(Ordering::SeqCst) {
         return (
             WorkerFailureKind::SingleStepCpuTimeout,
-            format!(
-                "single-step JS execution exceeded {} ms limit",
-                limits.max_single_js_ms
-            ),
+            ScriptDiagnosticCode::SingleStepCpuLimitExceeded,
         );
     }
 
-    let lower = caught.message.to_lowercase();
     let mem_used = rt.memory_usage().memory_used_size.max(0) as usize;
     let near_heap_cap = limits.js_heap_limit_bytes > 0
         && mem_used.saturating_add(131_072) >= limits.js_heap_limit_bytes;
-    if lower.contains("out of memory")
-        || caught.is_null_val
-        || (lower.contains("allocation") && near_heap_cap)
-    {
+    if hints.looks_like_oom && (near_heap_cap || mem_used > 0) {
         return (
             WorkerFailureKind::MemoryLimitExceeded,
-            format!(
-                "QuickJS heap ceiling ({} bytes) exceeded",
-                limits.js_heap_limit_bytes
-            ),
+            ScriptDiagnosticCode::HeapMemoryLimitExceeded,
         );
     }
 
-    if lower.contains("stack overflow") || lower.contains("maximum call stack size exceeded") {
+    if hints.looks_like_stack_overflow {
         return (
             WorkerFailureKind::StackLimitExceeded,
-            format!(
-                "QuickJS stack ceiling ({} bytes) exceeded",
-                limits.js_stack_limit_bytes
-            ),
+            ScriptDiagnosticCode::CallStackLimitExceeded,
         );
     }
 
-    (
-        caught.default_kind,
-        if caught.message.is_empty() {
-            "QuickJS evaluation failed".to_string()
-        } else {
-            caught.message
-        },
-    )
+    (hints.default_kind, hints.default_code)
 }
 
 /// Entrypoint for the isolated QuickJS child process (`holon __holon-script-worker`).
@@ -468,20 +419,20 @@ pub fn run_stdio_worker() -> ExitCode {
 
     let default_limits = ScriptLimits::default();
     let first_frame: HostToWorkerFrame =
-        match read_bounded_frame(&mut reader, default_limits.max_frame_bytes.max(512 * 1024)) {
+        match read_bounded_frame(&mut reader, HARD_MAX_BOOTSTRAP_FRAME_BYTES) {
             Ok(f) => f,
             Err(ProtocolError::UnexpectedEof) => return ExitCode::SUCCESS,
-            Err(err) => {
+            Err(_) => {
                 let _ = write_bounded_frame(
                     &mut writer,
                     &WorkerToHostFrame::Failed {
                         execution_id: None,
                         worker_pid: std::process::id(),
                         kind: WorkerFailureKind::ProtocolViolation,
-                        detail: err.to_string(),
+                        code: ScriptDiagnosticCode::MalformedWireFrame,
                         cumulative_js_us: 0,
                     },
-                    default_limits.max_frame_bytes,
+                    default_limits.step_frame_max_bytes(),
                 );
                 return ExitCode::from(2);
             }
@@ -495,16 +446,18 @@ pub fn run_stdio_worker() -> ExitCode {
             limits,
         } => {
             let reply = handle_validate_candidate(request_id, &source, &limits);
-            let _ = write_bounded_frame(&mut writer, &reply, limits.max_frame_bytes);
+            let _ = write_bounded_frame(&mut writer, &reply, limits.step_frame_max_bytes());
             ExitCode::SUCCESS
         }
         HostToWorkerFrame::StartTurn {
             execution_id,
+            request_nonce,
             source,
             input,
             limits,
         } => handle_resident_turn_loop(
             execution_id,
+            request_nonce,
             &source,
             input,
             limits,
@@ -523,11 +476,10 @@ pub fn run_stdio_worker() -> ExitCode {
                     execution_id: exec_id,
                     worker_pid: std::process::id(),
                     kind: WorkerFailureKind::ProtocolViolation,
-                    detail: "worker expected StartTurn or ValidateCandidate as initial frame"
-                        .to_string(),
+                    code: ScriptDiagnosticCode::UnexpectedInitialFrame,
                     cumulative_js_us: 0,
                 },
-                default_limits.max_frame_bytes,
+                default_limits.step_frame_max_bytes(),
             );
             ExitCode::from(3)
         }
@@ -536,9 +488,9 @@ pub fn run_stdio_worker() -> ExitCode {
 
 fn init_bounded_runtime(
     limits: &ScriptLimits,
-) -> Result<(Runtime, Context, Arc<JsTimerGate>, u64), String> {
+) -> Result<(Runtime, Context, Arc<JsTimerGate>, u64), ScriptDiagnosticCode> {
     let init_start = Instant::now();
-    let rt = Runtime::new().map_err(|e| format!("QuickJS Runtime::new failed: {}", e))?;
+    let rt = Runtime::new().map_err(|_| ScriptDiagnosticCode::HeapMemoryLimitExceeded)?;
     rt.set_memory_limit(limits.js_heap_limit_bytes);
     rt.set_max_stack_size(limits.js_stack_limit_bytes);
 
@@ -546,28 +498,38 @@ fn init_bounded_runtime(
     let timer_hook = Arc::clone(&timer);
     rt.set_interrupt_handler(Some(Box::new(move || timer_hook.poll_interrupt())));
 
-    let ctx = Context::full(&rt).map_err(|e| format!("QuickJS Context::full failed: {}", e))?;
+    let ctx = Context::full(&rt).map_err(|_| ScriptDiagnosticCode::HeapMemoryLimitExceeded)?;
     let init_us = init_start.elapsed().as_micros() as u64;
     Ok((rt, ctx, timer, init_us))
 }
 
-fn load_module_and_main<'js>(ctx: &Ctx<'js>, source: &str) -> Result<JsValue<'js>, CaughtFailure> {
+fn load_module_and_main<'js>(ctx: &Ctx<'js>, source: &str) -> Result<JsValue<'js>, CaughtHints> {
     let clean_src = source.strip_prefix('\u{feff}').unwrap_or(source);
     let declared = Module::declare(ctx.clone(), "program.mjs", clean_src)
         .catch(ctx)
-        .map_err(|e| extract_caught_error(WorkerFailureKind::ModuleLoadError, e))?;
-    let (evaluated, promise) = declared
-        .eval()
-        .catch(ctx)
-        .map_err(|e| extract_caught_error(WorkerFailureKind::ModuleLoadError, e))?;
+        .map_err(|e| {
+            extract_caught_hints(
+                WorkerFailureKind::ModuleLoadError,
+                ScriptDiagnosticCode::ModuleSyntaxOrLoadError,
+                e,
+            )
+        })?;
+    let (evaluated, promise) = declared.eval().catch(ctx).map_err(|e| {
+        extract_caught_hints(
+            WorkerFailureKind::ModuleLoadError,
+            ScriptDiagnosticCode::ModuleSyntaxOrLoadError,
+            e,
+        )
+    })?;
 
     match promise.state() {
         PromiseState::Resolved => {}
         PromiseState::Pending => {
-            return Err(CaughtFailure {
+            return Err(CaughtHints {
                 default_kind: WorkerFailureKind::BackgroundJobForbidden,
-                message: "top-level await / pending module Promise is forbidden".to_string(),
-                is_null_val: false,
+                default_code: ScriptDiagnosticCode::TopLevelAwaitForbidden,
+                looks_like_oom: false,
+                looks_like_stack_overflow: false,
             });
         }
         PromiseState::Rejected => {
@@ -575,20 +537,30 @@ fn load_module_and_main<'js>(ctx: &Ctx<'js>, source: &str) -> Result<JsValue<'js
                 .finish::<()>()
                 .catch(ctx)
                 .err()
-                .map(|e| extract_caught_error(WorkerFailureKind::ModuleLoadError, e))
-                .unwrap_or(CaughtFailure {
+                .map(|e| {
+                    extract_caught_hints(
+                        WorkerFailureKind::ModuleLoadError,
+                        ScriptDiagnosticCode::ModuleSyntaxOrLoadError,
+                        e,
+                    )
+                })
+                .unwrap_or(CaughtHints {
                     default_kind: WorkerFailureKind::ModuleLoadError,
-                    message: "module evaluation rejected".to_string(),
-                    is_null_val: false,
+                    default_code: ScriptDiagnosticCode::ModuleSyntaxOrLoadError,
+                    looks_like_oom: false,
+                    looks_like_stack_overflow: false,
                 });
             return Err(err);
         }
     }
 
-    evaluated
-        .get("main")
-        .catch(ctx)
-        .map_err(|e| extract_caught_error(WorkerFailureKind::InvalidEntrypoint, e))
+    evaluated.get("main").catch(ctx).map_err(|e| {
+        extract_caught_hints(
+            WorkerFailureKind::InvalidEntrypoint,
+            ScriptDiagnosticCode::MissingOrNonFunctionMain,
+            e,
+        )
+    })
 }
 
 fn handle_validate_candidate(
@@ -601,53 +573,60 @@ fn handle_validate_candidate(
         return WorkerToHostFrame::CandidateInvalid {
             request_id,
             kind: WorkerFailureKind::PayloadLimitExceeded,
-            detail: format!(
-                "program source ({} bytes) exceeds max_program_bytes ({})",
-                source.len(),
-                limits.max_program_bytes
-            ),
+            code: ScriptDiagnosticCode::ProgramSizeExceeded,
         };
     }
 
     let (rt, ctx, timer, quickjs_init_us) = match init_bounded_runtime(limits) {
         Ok(t) => t,
-        Err(detail) => {
+        Err(code) => {
             return WorkerToHostFrame::CandidateInvalid {
                 request_id,
                 kind: WorkerFailureKind::MemoryLimitExceeded,
-                detail,
+                code,
             };
         }
     };
 
     let arm_at = timer.arm(limits.single_js_timeout(), limits.turn_js_timeout());
-    let eval_res: Result<String, CaughtFailure> = ctx.with(|ctx| {
+    let eval_res: Result<String, CaughtHints> = ctx.with(|ctx| {
         let controller: Object = ctx
             .eval(CONTROLLER_JS.as_bytes())
             .catch(&ctx)
-            .map_err(|e| extract_caught_error(WorkerFailureKind::ModuleLoadError, e))?;
-        let check_fn: Function = controller
-            .get("checkExport")
-            .catch(&ctx)
-            .map_err(|e| extract_caught_error(WorkerFailureKind::ModuleLoadError, e))?;
+            .map_err(|e| {
+                extract_caught_hints(
+                    WorkerFailureKind::ModuleLoadError,
+                    ScriptDiagnosticCode::ControllerInitFailed,
+                    e,
+                )
+            })?;
+        let check_fn: Function = controller.get("checkExport").catch(&ctx).map_err(|e| {
+            extract_caught_hints(
+                WorkerFailureKind::ModuleLoadError,
+                ScriptDiagnosticCode::ControllerInitFailed,
+                e,
+            )
+        })?;
 
         let main_val = load_module_and_main(&ctx, source)?;
-        check_fn
-            .call((main_val,))
-            .catch(&ctx)
-            .map_err(|e| extract_caught_error(WorkerFailureKind::InvalidEntrypoint, e))
+        check_fn.call((main_val,)).catch(&ctx).map_err(|e| {
+            extract_caught_hints(
+                WorkerFailureKind::InvalidEntrypoint,
+                ScriptDiagnosticCode::NonGeneratorMain,
+                e,
+            )
+        })
     });
     let validate_elapsed = timer.disarm(arm_at);
 
-    // Now outside `ctx.with(...)`, so `rt` RefCell is free for `is_job_pending` & `memory_usage`.
     let raw_check = match eval_res {
         Ok(s) => s,
-        Err(caught) => {
-            let (kind, detail) = classify_caught_failure(caught, &timer, &rt, limits);
+        Err(hints) => {
+            let (kind, code) = classify_caught_failure(hints, &timer, &rt, limits);
             return WorkerToHostFrame::CandidateInvalid {
                 request_id,
                 kind,
-                detail,
+                code,
             };
         }
     };
@@ -656,8 +635,7 @@ fn handle_validate_candidate(
         return WorkerToHostFrame::CandidateInvalid {
             request_id,
             kind: WorkerFailureKind::BackgroundJobForbidden,
-            detail: "background Promise microtasks are forbidden during candidate validation"
-                .to_string(),
+            code: ScriptDiagnosticCode::BackgroundMicrotaskForbidden,
         };
     }
 
@@ -669,21 +647,29 @@ fn handle_validate_candidate(
             validate_js_us: validate_elapsed.as_micros() as u64,
             quickjs_heap_bytes: rt.memory_usage().memory_used_size.max(0) as u64,
         },
-        Ok(parsed) => WorkerToHostFrame::CandidateInvalid {
+        Ok(parsed) => {
+            let code = if parsed.code.as_deref() == Some("missing_or_non_function_main") {
+                ScriptDiagnosticCode::MissingOrNonFunctionMain
+            } else {
+                ScriptDiagnosticCode::NonGeneratorMain
+            };
+            WorkerToHostFrame::CandidateInvalid {
+                request_id,
+                kind: WorkerFailureKind::InvalidEntrypoint,
+                code,
+            }
+        }
+        Err(_) => WorkerToHostFrame::CandidateInvalid {
             request_id,
             kind: WorkerFailureKind::InvalidEntrypoint,
-            detail: parsed.detail,
-        },
-        Err(e) => WorkerToHostFrame::CandidateInvalid {
-            request_id,
-            kind: WorkerFailureKind::InvalidEntrypoint,
-            detail: e.to_string(),
+            code: ScriptDiagnosticCode::NonGeneratorMain,
         },
     }
 }
 
 fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
     execution_id: String,
+    request_nonce: String,
     source: &str,
     input: Value,
     limits: ScriptLimits,
@@ -691,6 +677,7 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
     writer: &mut W,
 ) -> ExitCode {
     let worker_pid = std::process::id();
+    let step_frame_max = limits.step_frame_max_bytes();
 
     if source.len() > limits.max_program_bytes {
         let _ = write_bounded_frame(
@@ -699,113 +686,123 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
                 execution_id: Some(execution_id),
                 worker_pid,
                 kind: WorkerFailureKind::PayloadLimitExceeded,
-                detail: format!(
-                    "program source ({} bytes) exceeds max_program_bytes ({})",
-                    source.len(),
-                    limits.max_program_bytes
-                ),
+                code: ScriptDiagnosticCode::ProgramSizeExceeded,
                 cumulative_js_us: 0,
             },
-            limits.max_frame_bytes,
+            step_frame_max,
         );
         return ExitCode::SUCCESS;
     }
 
-    if let Err(err) = validate_value_bounds(&input, &limits) {
+    if validate_value_bounds(&input, &limits).is_err() {
         let _ = write_bounded_frame(
             writer,
             &WorkerToHostFrame::Failed {
                 execution_id: Some(execution_id),
                 worker_pid,
                 kind: WorkerFailureKind::PayloadLimitExceeded,
-                detail: err.to_string(),
+                code: ScriptDiagnosticCode::PayloadBoundsExceeded,
                 cumulative_js_us: 0,
             },
-            limits.max_frame_bytes,
+            step_frame_max,
         );
         return ExitCode::SUCCESS;
     }
 
     let (rt, ctx, timer, quickjs_init_us) = match init_bounded_runtime(&limits) {
         Ok(t) => t,
-        Err(detail) => {
+        Err(code) => {
             let _ = write_bounded_frame(
                 writer,
                 &WorkerToHostFrame::Failed {
                     execution_id: Some(execution_id),
                     worker_pid,
                     kind: WorkerFailureKind::MemoryLimitExceeded,
-                    detail,
+                    code,
                     cumulative_js_us: 0,
                 },
-                limits.max_frame_bytes,
+                step_frame_max,
             );
             return ExitCode::SUCCESS;
         }
     };
 
-    let input_json = match serde_json::to_string(&input) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = write_bounded_frame(
-                writer,
-                &WorkerToHostFrame::Failed {
-                    execution_id: Some(execution_id),
-                    worker_pid,
-                    kind: WorkerFailureKind::PayloadLimitExceeded,
-                    detail: e.to_string(),
-                    cumulative_js_us: 0,
-                },
-                limits.max_frame_bytes,
-            );
-            return ExitCode::SUCCESS;
-        }
+    let Ok(input_json) = serde_json::to_string(&input) else {
+        let _ = write_bounded_frame(
+            writer,
+            &WorkerToHostFrame::Failed {
+                execution_id: Some(execution_id),
+                worker_pid,
+                kind: WorkerFailureKind::PayloadLimitExceeded,
+                code: ScriptDiagnosticCode::PayloadBoundsExceeded,
+                cumulative_js_us: 0,
+            },
+            step_frame_max,
+        );
+        return ExitCode::SUCCESS;
     };
 
     let mut cumulative_js = Duration::ZERO;
 
-    // Initial load + Generator creation + first `next()`, saving live step closure via `Persistent`.
     let arm_at = timer.arm(limits.single_js_timeout(), limits.turn_js_timeout());
-    let init_res: Result<(Persistent<Function<'static>>, String), CaughtFailure> =
-        ctx.with(|ctx| {
-            let controller: Object = ctx
-                .eval(CONTROLLER_JS.as_bytes())
-                .catch(&ctx)
-                .map_err(|e| extract_caught_error(WorkerFailureKind::ModuleLoadError, e))?;
-            let create_session_fn: Function = controller
-                .get("createSession")
-                .catch(&ctx)
-                .map_err(|e| extract_caught_error(WorkerFailureKind::ModuleLoadError, e))?;
+    let init_res: Result<(Persistent<Function<'static>>, String), CaughtHints> = ctx.with(|ctx| {
+        let controller: Object = ctx
+            .eval(CONTROLLER_JS.as_bytes())
+            .catch(&ctx)
+            .map_err(|e| {
+                extract_caught_hints(
+                    WorkerFailureKind::ModuleLoadError,
+                    ScriptDiagnosticCode::ControllerInitFailed,
+                    e,
+                )
+            })?;
+        let create_session_fn: Function =
+            controller.get("createSession").catch(&ctx).map_err(|e| {
+                extract_caught_hints(
+                    WorkerFailureKind::ModuleLoadError,
+                    ScriptDiagnosticCode::ControllerInitFailed,
+                    e,
+                )
+            })?;
 
-            let main_val = load_module_and_main(&ctx, source)?;
-            let step_fn: Function = create_session_fn
-                .call((main_val, input_json))
-                .catch(&ctx)
-                .map_err(|e| extract_caught_error(WorkerFailureKind::InvalidEntrypoint, e))?;
-            let raw_first: String = step_fn
-                .call(("start", "null"))
-                .catch(&ctx)
-                .map_err(|e| extract_caught_error(WorkerFailureKind::UncaughtException, e))?;
-            let saved_fn = Persistent::save(&ctx, step_fn);
-            Ok((saved_fn, raw_first))
-        });
+        let main_val = load_module_and_main(&ctx, source)?;
+        let step_fn: Function = create_session_fn
+            .call((main_val, input_json))
+            .catch(&ctx)
+            .map_err(|e| {
+                extract_caught_hints(
+                    WorkerFailureKind::InvalidEntrypoint,
+                    ScriptDiagnosticCode::GeneratorCreationFailed,
+                    e,
+                )
+            })?;
+        let raw_first: String = step_fn.call(("start", "null")).catch(&ctx).map_err(|e| {
+            extract_caught_hints(
+                WorkerFailureKind::UncaughtException,
+                ScriptDiagnosticCode::UncaughtJsException,
+                e,
+            )
+        })?;
+        let saved_fn = Persistent::save(&ctx, step_fn);
+        Ok((saved_fn, raw_first))
+    });
     let first_elapsed = timer.disarm(arm_at);
     cumulative_js += first_elapsed;
 
     let (persistent_step_fn, mut current_raw_out) = match init_res {
         Ok(pair) => pair,
-        Err(caught) => {
-            let (kind, detail) = classify_caught_failure(caught, &timer, &rt, &limits);
+        Err(hints) => {
+            let (kind, code) = classify_caught_failure(hints, &timer, &rt, &limits);
             let _ = write_bounded_frame(
                 writer,
                 &WorkerToHostFrame::Failed {
                     execution_id: Some(execution_id),
                     worker_pid,
                     kind,
-                    detail,
+                    code,
                     cumulative_js_us: cumulative_js.as_micros() as u64,
                 },
-                limits.max_frame_bytes,
+                step_frame_max,
             );
             return ExitCode::SUCCESS;
         }
@@ -818,12 +815,10 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
                 execution_id: Some(execution_id),
                 worker_pid,
                 kind: WorkerFailureKind::BackgroundJobForbidden,
-                detail:
-                    "background Promise microtasks are forbidden in synchronous Generator turns"
-                        .to_string(),
+                code: ScriptDiagnosticCode::BackgroundMicrotaskForbidden,
                 cumulative_js_us: cumulative_js.as_micros() as u64,
             },
-            limits.max_frame_bytes,
+            step_frame_max,
         );
         return ExitCode::SUCCESS;
     }
@@ -835,22 +830,19 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
         let cumulative_js_us = cumulative_js.as_micros() as u64;
         let heap_bytes = rt.memory_usage().memory_used_size.max(0) as u64;
 
-        let parsed: RawStepOut = match serde_json::from_str(&current_raw_out) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = write_bounded_frame(
-                    writer,
-                    &WorkerToHostFrame::Failed {
-                        execution_id: Some(execution_id),
-                        worker_pid,
-                        kind: WorkerFailureKind::InvalidRequest,
-                        detail: format!("failed to parse step output: {}", e),
-                        cumulative_js_us,
-                    },
-                    limits.max_frame_bytes,
-                );
-                return ExitCode::SUCCESS;
-            }
+        let Ok(parsed) = serde_json::from_str::<RawStepOut>(&current_raw_out) else {
+            let _ = write_bounded_frame(
+                writer,
+                &WorkerToHostFrame::Failed {
+                    execution_id: Some(execution_id),
+                    worker_pid,
+                    kind: WorkerFailureKind::InvalidRequest,
+                    code: ScriptDiagnosticCode::InvalidYieldRequest,
+                    cumulative_js_us,
+                },
+                step_frame_max,
+            );
+            return ExitCode::SUCCESS;
         };
 
         let pending_req_id: String;
@@ -858,17 +850,17 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
 
         match parsed {
             RawStepOut::Completed { value } => {
-                if let Err(err) = validate_value_bounds(&value, &limits) {
+                if validate_value_bounds(&value, &limits).is_err() {
                     let _ = write_bounded_frame(
                         writer,
                         &WorkerToHostFrame::Failed {
                             execution_id: Some(execution_id),
                             worker_pid,
                             kind: WorkerFailureKind::PayloadLimitExceeded,
-                            detail: err.to_string(),
+                            code: ScriptDiagnosticCode::PayloadBoundsExceeded,
                             cumulative_js_us,
                         },
-                        limits.max_frame_bytes,
+                        step_frame_max,
                     );
                     return ExitCode::SUCCESS;
                 }
@@ -884,46 +876,50 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
                         cumulative_js_us,
                         quickjs_heap_bytes: heap_bytes,
                     },
-                    limits.max_frame_bytes,
+                    step_frame_max,
                 );
                 return ExitCode::SUCCESS;
             }
-            RawStepOut::InvalidRequest { detail } => {
+            RawStepOut::InvalidRequest => {
                 let _ = write_bounded_frame(
                     writer,
                     &WorkerToHostFrame::Failed {
                         execution_id: Some(execution_id),
                         worker_pid,
                         kind: WorkerFailureKind::InvalidRequest,
-                        detail,
+                        code: ScriptDiagnosticCode::InvalidYieldRequest,
                         cumulative_js_us,
                     },
-                    limits.max_frame_bytes,
+                    step_frame_max,
                 );
                 return ExitCode::SUCCESS;
             }
-            RawStepOut::InvalidReturn { detail } => {
+            RawStepOut::InvalidReturn => {
                 let _ = write_bounded_frame(
                     writer,
                     &WorkerToHostFrame::Failed {
                         execution_id: Some(execution_id),
                         worker_pid,
                         kind: WorkerFailureKind::UncaughtException,
-                        detail,
+                        code: ScriptDiagnosticCode::InvalidReturnValue,
                         cumulative_js_us,
                     },
-                    limits.max_frame_bytes,
+                    step_frame_max,
                 );
                 return ExitCode::SUCCESS;
             }
             RawStepOut::Yielded { request } => {
                 if let Err(err) = request.validate(&limits) {
-                    let kind = match err {
+                    let (kind, code) = match err {
                         ProtocolError::PayloadTooLarge { .. }
-                        | ProtocolError::DepthExceeded { .. } => {
-                            WorkerFailureKind::PayloadLimitExceeded
-                        }
-                        _ => WorkerFailureKind::InvalidRequest,
+                        | ProtocolError::DepthExceeded { .. } => (
+                            WorkerFailureKind::PayloadLimitExceeded,
+                            ScriptDiagnosticCode::PayloadBoundsExceeded,
+                        ),
+                        _ => (
+                            WorkerFailureKind::InvalidRequest,
+                            ScriptDiagnosticCode::InvalidYieldRequest,
+                        ),
                     };
                     let _ = write_bounded_frame(
                         writer,
@@ -931,17 +927,18 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
                             execution_id: Some(execution_id),
                             worker_pid,
                             kind,
-                            detail: err.to_string(),
+                            code,
                             cumulative_js_us,
                         },
-                        limits.max_frame_bytes,
+                        step_frame_max,
                     );
                     return ExitCode::SUCCESS;
                 }
 
                 pending_seq = next_step_seq;
                 next_step_seq = next_step_seq.saturating_add(1);
-                pending_req_id = format!("{}:req:{}", execution_id, pending_seq);
+                pending_req_id =
+                    expected_step_request_id(&execution_id, &request_nonce, pending_seq);
 
                 if write_bounded_frame(
                     writer,
@@ -956,7 +953,7 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
                         cumulative_js_us,
                         quickjs_heap_bytes: heap_bytes,
                     },
-                    limits.max_frame_bytes,
+                    step_frame_max,
                 )
                 .is_err()
                 {
@@ -965,22 +962,21 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
             }
         }
 
-        // Wait on stdin for the single matching ResumeValue / ResumeThrow / Shutdown frame.
-        // Timer is disarmed during blocking pipe wait, so slow host responses consume 0 JS time.
-        let incoming: HostToWorkerFrame = match read_bounded_frame(reader, limits.max_frame_bytes) {
+        // Wait on stdin for matching ResumeValue / ResumeThrow / Shutdown (0 JS CPU time charged).
+        let incoming: HostToWorkerFrame = match read_bounded_frame(reader, step_frame_max) {
             Ok(f) => f,
             Err(ProtocolError::UnexpectedEof) => return ExitCode::SUCCESS,
-            Err(err) => {
+            Err(_) => {
                 let _ = write_bounded_frame(
                     writer,
                     &WorkerToHostFrame::Failed {
                         execution_id: Some(execution_id),
                         worker_pid,
                         kind: WorkerFailureKind::ProtocolViolation,
-                        detail: err.to_string(),
+                        code: ScriptDiagnosticCode::MalformedWireFrame,
                         cumulative_js_us: cumulative_js.as_micros() as u64,
                     },
-                    limits.max_frame_bytes,
+                    step_frame_max,
                 );
                 return ExitCode::from(5);
             }
@@ -995,34 +991,30 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
                 value,
             } => {
                 if rx_exec != execution_id || rx_seq != pending_seq || rx_req != pending_req_id {
-                    let detail = format!(
-                        "mismatched resume envelope (expected {}/{}/{}, got {}/{}/{})",
-                        execution_id, pending_seq, pending_req_id, rx_exec, rx_seq, rx_req
-                    );
                     let _ = write_bounded_frame(
                         writer,
                         &WorkerToHostFrame::Failed {
                             execution_id: Some(execution_id),
                             worker_pid,
                             kind: WorkerFailureKind::ProtocolViolation,
-                            detail,
+                            code: ScriptDiagnosticCode::EnvelopeMismatch,
                             cumulative_js_us: cumulative_js.as_micros() as u64,
                         },
-                        limits.max_frame_bytes,
+                        step_frame_max,
                     );
                     return ExitCode::from(6);
                 }
-                if let Err(err) = validate_value_bounds(&value, &limits) {
+                if validate_value_bounds(&value, &limits).is_err() {
                     let _ = write_bounded_frame(
                         writer,
                         &WorkerToHostFrame::Failed {
                             execution_id: Some(execution_id),
                             worker_pid,
                             kind: WorkerFailureKind::PayloadLimitExceeded,
-                            detail: err.to_string(),
+                            code: ScriptDiagnosticCode::PayloadBoundsExceeded,
                             cumulative_js_us: cumulative_js.as_micros() as u64,
                         },
-                        limits.max_frame_bytes,
+                        step_frame_max,
                     );
                     return ExitCode::from(6);
                 }
@@ -1042,10 +1034,24 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
                             execution_id: Some(execution_id),
                             worker_pid,
                             kind: WorkerFailureKind::ProtocolViolation,
-                            detail: "mismatched ResumeThrow envelope".to_string(),
+                            code: ScriptDiagnosticCode::EnvelopeMismatch,
                             cumulative_js_us: cumulative_js.as_micros() as u64,
                         },
-                        limits.max_frame_bytes,
+                        step_frame_max,
+                    );
+                    return ExitCode::from(6);
+                }
+                if error.validate(&limits).is_err() {
+                    let _ = write_bounded_frame(
+                        writer,
+                        &WorkerToHostFrame::Failed {
+                            execution_id: Some(execution_id),
+                            worker_pid,
+                            kind: WorkerFailureKind::PayloadLimitExceeded,
+                            code: ScriptDiagnosticCode::PayloadBoundsExceeded,
+                            cumulative_js_us: cumulative_js.as_micros() as u64,
+                        },
+                        step_frame_max,
                     );
                     return ExitCode::from(6);
                 }
@@ -1059,10 +1065,10 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
                         execution_id: Some(execution_id),
                         worker_pid,
                         kind: WorkerFailureKind::ProtocolViolation,
-                        detail: "unexpected HostToWorkerFrame while suspended".to_string(),
+                        code: ScriptDiagnosticCode::UnexpectedResumeFrame,
                         cumulative_js_us: cumulative_js.as_micros() as u64,
                     },
-                    limits.max_frame_bytes,
+                    step_frame_max,
                 );
                 return ExitCode::from(6);
             }
@@ -1079,31 +1085,32 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
                     execution_id: Some(execution_id),
                     worker_pid,
                     kind: WorkerFailureKind::TurnCpuTimeout,
-                    detail: format!(
-                        "cumulative turn JS execution exceeded {} ms limit",
-                        limits.max_turn_js_ms
-                    ),
+                    code: ScriptDiagnosticCode::TurnCpuLimitExceeded,
                     cumulative_js_us: cumulative_js.as_micros() as u64,
                 },
-                limits.max_frame_bytes,
+                step_frame_max,
             );
             return ExitCode::SUCCESS;
         };
 
         let step_arm = timer.arm(limits.single_js_timeout(), remaining_turn);
-        let step_res: Result<String, CaughtFailure> = ctx.with(|ctx| {
+        let step_res: Result<String, CaughtHints> = ctx.with(|ctx| {
             let step_fn = persistent_step_fn
                 .clone()
                 .restore(&ctx)
-                .map_err(|e| CaughtFailure {
+                .map_err(|_| CaughtHints {
                     default_kind: WorkerFailureKind::ProtocolViolation,
-                    message: e.to_string(),
-                    is_null_val: false,
+                    default_code: ScriptDiagnosticCode::ControllerInitFailed,
+                    looks_like_oom: false,
+                    looks_like_stack_overflow: false,
                 })?;
-            step_fn
-                .call((mode, payload_json))
-                .catch(&ctx)
-                .map_err(|e| extract_caught_error(WorkerFailureKind::UncaughtException, e))
+            step_fn.call((mode, payload_json)).catch(&ctx).map_err(|e| {
+                extract_caught_hints(
+                    WorkerFailureKind::UncaughtException,
+                    ScriptDiagnosticCode::UncaughtJsException,
+                    e,
+                )
+            })
         });
         let elapsed = timer.disarm(step_arm);
         cumulative_js += elapsed;
@@ -1111,18 +1118,18 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
 
         let raw_next = match step_res {
             Ok(raw) => raw,
-            Err(caught) => {
-                let (kind, detail) = classify_caught_failure(caught, &timer, &rt, &limits);
+            Err(hints) => {
+                let (kind, code) = classify_caught_failure(hints, &timer, &rt, &limits);
                 let _ = write_bounded_frame(
                     writer,
                     &WorkerToHostFrame::Failed {
                         execution_id: Some(execution_id),
                         worker_pid,
                         kind,
-                        detail,
+                        code,
                         cumulative_js_us: cumulative_js.as_micros() as u64,
                     },
-                    limits.max_frame_bytes,
+                    step_frame_max,
                 );
                 return ExitCode::SUCCESS;
             }
@@ -1135,12 +1142,10 @@ fn handle_resident_turn_loop<R: io::Read, W: io::Write>(
                     execution_id: Some(execution_id),
                     worker_pid,
                     kind: WorkerFailureKind::BackgroundJobForbidden,
-                    detail:
-                        "background Promise microtasks are forbidden in synchronous Generator turns"
-                            .to_string(),
+                    code: ScriptDiagnosticCode::BackgroundMicrotaskForbidden,
                     cumulative_js_us: cumulative_js.as_micros() as u64,
                 },
-                limits.max_frame_bytes,
+                step_frame_max,
             );
             return ExitCode::SUCCESS;
         }

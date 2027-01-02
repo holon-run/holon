@@ -7,7 +7,8 @@ pub mod subprocess;
 pub mod worker;
 
 pub use driver::{
-    BudgetConsumption, CountingFakeDriver, DriverDispatchOutcome, FakeStepRule, PermissionPolicy,
+    BudgetConsumption, BudgetLimitKind, CountingFakeDriver, DriverDispatchOutcome,
+    DriverSubmission, FakeStepRule, PendingDriverCall, PermissionPolicy, PermissionTarget,
     RecordedCallKind, RecordedDriverCall, SharedPermissions, SideEffectClass, TurnBudget,
     TurnDriver,
 };
@@ -16,12 +17,13 @@ pub use host::{
     SessionResponsePayload, SessionStep, TerminationReason, TurnOutcome, TurnSession,
     TurnTelemetry, VerifiedProgram,
 };
-pub use limits::ScriptLimits;
+pub use limits::{ScriptLimits, HARD_MAX_BOOTSTRAP_FRAME_BYTES};
 pub use metrics::{
     measure_bounded_worker_costs, HostCostReport, LatencyDistributionUs, MemoryFootprintSample,
 };
 pub use protocol::{
-    ProtocolError, RecoverableErrorKind, RecoverableErrorPayload, ScriptRequest, WorkerFailureKind,
+    expected_step_request_id, InvalidRequestCode, ProtocolError, RecoverableErrorKind,
+    RecoverableErrorPayload, ScriptDiagnosticCode, ScriptRequest, WorkerFailureKind,
 };
 pub use subprocess::{
     probe_pid_state, sample_proc_memory, CancellationToken, ProcMemorySample, ProcessAliveState,

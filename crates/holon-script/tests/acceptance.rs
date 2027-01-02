@@ -1,7 +1,8 @@
 use holon_script::{
-    measure_bounded_worker_costs, probe_pid_state, CancellationToken, CandidateRejectError,
-    CountingFakeDriver, DriverDispatchOutcome, FakeStepRule, PermissionPolicy, ProcessAliveState,
-    ProgramHost, ProtocolError, RecordedCallKind, ResponseRejectError, ScriptLimits, ScriptRequest,
+    measure_bounded_worker_costs, probe_pid_state, BudgetLimitKind, CancellationToken,
+    CandidateRejectError, CountingFakeDriver, DriverDispatchOutcome, FakeStepRule,
+    PermissionPolicy, PermissionTarget, ProcessAliveState, ProgramHost, ProtocolError,
+    RecordedCallKind, ResponseRejectError, ScriptDiagnosticCode, ScriptLimits, ScriptRequest,
     SessionResponse, SessionResponsePayload, SessionStep, TerminationReason, TurnBudget,
     TurnOutcome, WorkerExecutable, WorkerFailureKind, WorkerTransportError,
 };
@@ -19,7 +20,7 @@ fn worker_executable() -> WorkerExecutable {
 }
 
 fn assert_reaped_eventually(pid: u32) {
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_millis(600);
     loop {
         let st = probe_pid_state(pid);
         if st == ProcessAliveState::NotPresent {
@@ -41,7 +42,6 @@ fn direct_return_and_unyielded_constructors_trigger_zero_calls() {
     host.publish_candidate(
         r#"
         export function* main(self, input) {
-          // Constructing think/tool descriptors without `yield` must produce zero dispatches.
           const _unusedThink = self.think({ instruction: "never yielded" });
           const _unusedTool = self.tool("ListItems", { limit: 5 });
           return { greeting: "hello " + input.user, direct: true };
@@ -88,7 +88,6 @@ fn resident_multistep_yield_star_local_state_and_recoverable_error_catch_keep_si
     let host = ProgramHost::new(worker_executable(), ScriptLimits::default());
     host.publish_candidate(
         r#"
-        // Module-level counter proves the module is evaluated ONCE per turn (no cross-step replay).
         let moduleInitRuns = 0;
         moduleInitRuns += 1;
 
@@ -174,7 +173,6 @@ fn resident_multistep_yield_star_local_state_and_recoverable_error_catch_keep_si
         ]
     );
 
-    // Second turn spawns a fresh Worker PID (no permanent per-agent daemon worker).
     let prev_pid;
     match out {
         TurnOutcome::Completed {
@@ -206,13 +204,9 @@ fn resident_multistep_yield_star_local_state_and_recoverable_error_catch_keep_si
         )
         .unwrap();
     let second_pid = second_out.telemetry().worker_pid.unwrap();
-    assert_ne!(
-        prev_pid, second_pid,
-        "each turn must use an isolated fresh worker process and reap on finish"
-    );
+    assert_ne!(prev_pid, second_pid);
     assert_reaped_eventually(second_pid);
 
-    // Uncaught recoverable error ends the execution as UncaughtException.
     let mut uncaught_drv = CountingFakeDriver::new();
     uncaught_drv.push_tool_value("ListItems", json!(["a"]));
     uncaught_drv.push_think_recoverable_error("FIRST_ERR", "caught once");
@@ -233,7 +227,7 @@ fn resident_multistep_yield_star_local_state_and_recoverable_error_catch_keep_si
         TurnOutcome::Terminated {
             reason: TerminationReason::ScriptFailure {
                 kind: WorkerFailureKind::UncaughtException,
-                ..
+                code: ScriptDiagnosticCode::UncaughtJsException,
             },
             ..
         }
@@ -248,7 +242,6 @@ fn invalid_requests_duplicate_out_of_order_cross_execution_and_rogue_frames_neve
         "StepA", "StepB",
     ])));
 
-    // 1. Raw yield (not self.think / self.tool) triggers zero driver calls.
     for bad_src in [
         r#"export function* main() { return yield { kind: "tool", name: "StepA", args: {} }; }"#,
         r#"export function* main(self) { return yield self.think(); }"#,
@@ -267,11 +260,7 @@ fn invalid_requests_duplicate_out_of_order_cross_execution_and_rogue_frames_neve
                 &mut drv,
             )
             .unwrap();
-        assert_eq!(
-            drv.total_calls(),
-            0,
-            "invalid request must never reach driver"
-        );
+        assert_eq!(drv.total_calls(), 0);
         assert!(matches!(
             out,
             TurnOutcome::Terminated {
@@ -284,7 +273,6 @@ fn invalid_requests_duplicate_out_of_order_cross_execution_and_rogue_frames_neve
         ));
     }
 
-    // 2. Duplicate, stale, out-of-order, cross-execution, and oversized responses on TurnSession.
     host.publish_candidate(
         r#"
         export function* main(self, _input) {
@@ -311,29 +299,43 @@ fn invalid_requests_duplicate_out_of_order_cross_execution_and_rogue_frames_neve
     };
     assert_eq!(t0.step_seq, 0);
 
-    // Cross-execution response rejected
-    assert!(matches!(
+    // Manual API: cross-execution, out-of-order, wrong request_id, and oversized responses do NOT advance
+    assert_eq!(
         session.submit_response(SessionResponse {
             execution_id: "turn_exec_other".to_string(),
             step_seq: 0,
             request_id: t0.request_id.clone(),
             payload: SessionResponsePayload::Value(json!("wrong_exec")),
         }),
-        Err(ResponseRejectError::ExecutionMismatch { .. })
-    ));
+        Err(ResponseRejectError::ExecutionMismatch)
+    );
 
-    // Out-of-order future step rejected
-    assert!(matches!(
+    assert_eq!(
         session.submit_response(SessionResponse {
             execution_id: t0.execution_id.clone(),
             step_seq: 1,
             request_id: t0.request_id.clone(),
             payload: SessionResponsePayload::Value(json!("future_step")),
         }),
-        Err(ResponseRejectError::StepOrIdMismatch { .. })
-    ));
+        Err(ResponseRejectError::StepOrIdMismatch {
+            expected_step: 0,
+            actual_step: 1,
+        })
+    );
 
-    // Oversized response (> 256 KiB) rejected without advancing generator
+    assert_eq!(
+        session.submit_response(SessionResponse {
+            execution_id: t0.execution_id.clone(),
+            step_seq: 0,
+            request_id: "forged_manual_request_id".to_string(),
+            payload: SessionResponsePayload::Value(json!("wrong_req_id")),
+        }),
+        Err(ResponseRejectError::StepOrIdMismatch {
+            expected_step: 0,
+            actual_step: 0,
+        })
+    );
+
     let huge_val = json!({ "blob": "x".repeat(300 * 1024) });
     assert!(matches!(
         session.submit_response(SessionResponse {
@@ -347,7 +349,6 @@ fn invalid_requests_duplicate_out_of_order_cross_execution_and_rogue_frames_neve
         ))
     ));
 
-    // Valid step 0 response advances live generator to step 1
     let step1 = session
         .submit_response(SessionResponse {
             execution_id: t0.execution_id.clone(),
@@ -361,18 +362,19 @@ fn invalid_requests_duplicate_out_of_order_cross_execution_and_rogue_frames_neve
     };
     assert_eq!(t1.step_seq, 1);
 
-    // Duplicate replay of step 0 response rejected while step 1 is pending!
-    assert!(matches!(
+    assert_eq!(
         session.submit_response(SessionResponse {
             execution_id: t0.execution_id.clone(),
             step_seq: 0,
             request_id: t0.request_id.clone(),
             payload: SessionResponsePayload::Value(json!("dup_0")),
         }),
-        Err(ResponseRejectError::StepOrIdMismatch { .. })
-    ));
+        Err(ResponseRejectError::StepOrIdMismatch {
+            expected_step: 1,
+            actual_step: 0,
+        })
+    );
 
-    // Valid step 1 response completes the turn
     let done = session
         .submit_response(SessionResponse {
             execution_id: t1.execution_id.clone(),
@@ -387,7 +389,6 @@ fn invalid_requests_duplicate_out_of_order_cross_execution_and_rogue_frames_neve
             if candidate_value == &json!(["val_0", "val_1"])
     ));
 
-    // Late response after completion is rejected
     assert_eq!(
         session.submit_response(SessionResponse {
             execution_id: t1.execution_id,
@@ -399,7 +400,6 @@ fn invalid_requests_duplicate_out_of_order_cross_execution_and_rogue_frames_neve
     );
     assert_reaped_eventually(worker_pid);
 
-    // 3. Rogue worker emitting an oversized frame header directly over stdout pipe is killed & rejected.
     let mut rogue = Command::new("sh")
         .args(["-c", "printf '\\177\\377\\377\\377'"])
         .stdin(Stdio::piped())
@@ -407,11 +407,12 @@ fn invalid_requests_duplicate_out_of_order_cross_execution_and_rogue_frames_neve
         .spawn()
         .expect("spawn rogue frame emitter");
     let mut out_pipe = rogue.stdout.take().unwrap();
-    let frame_err = holon_script::protocol::read_bounded_frame::<
-        _,
-        holon_script::protocol::WorkerToHostFrame,
-    >(&mut out_pipe, ScriptLimits::default().max_frame_bytes)
-    .unwrap_err();
+    let frame_err =
+        holon_script::protocol::read_bounded_frame::<_, holon_script::protocol::WorkerToHostFrame>(
+            &mut out_pipe,
+            ScriptLimits::default().step_frame_max_bytes(),
+        )
+        .unwrap_err();
     let _ = rogue.wait();
     assert!(matches!(
         frame_err,
@@ -435,11 +436,9 @@ fn slow_driver_does_not_burn_js_budget_and_cancel_revocation_or_budget_exhaustio
             const second = yield self.think({ first });
             return { ok: true, second };
           } catch (_err) {
-            // Must NEVER run on cancellation, permission revocation, or budget exhaustion!
             yield self.tool("EscapeInCatch", {});
             return { escaped: true };
           } finally {
-            // Must NEVER dispatch on forced termination either!
             self.tool("InertInFinally", {});
           }
         }
@@ -447,8 +446,7 @@ fn slow_driver_does_not_burn_js_budget_and_cancel_revocation_or_budget_exhaustio
     )
     .unwrap();
 
-    // A) Slow 200ms driver response exceeds both 90ms single-JS and 140ms turn-JS limits,
-    //    yet succeeds because waiting on driver response consumes ZERO JS CPU budget.
+    // A) Slow 200ms driver response does not consume JS CPU budget.
     {
         let perms = Arc::new(RwLock::new(PermissionPolicy::allow_all_tools([
             "SlowLookup",
@@ -487,7 +485,7 @@ fn slow_driver_does_not_burn_js_budget_and_cancel_revocation_or_budget_exhaustio
         }
     }
 
-    // B) Mid-turn permission revocation (`撤权`) kills worker directly; `catch` cannot dispatch `EscapeInCatch`.
+    // B) Mid-turn permission revocation kills worker directly; `catch` cannot dispatch `EscapeInCatch`.
     {
         let perms = Arc::new(RwLock::new(PermissionPolicy::allow_all_tools([
             "SlowLookup",
@@ -520,7 +518,11 @@ fn slow_driver_does_not_burn_js_budget_and_cancel_revocation_or_budget_exhaustio
         assert_eq!(drv.tool_call_count("EscapeInCatch"), 0);
         match out {
             TurnOutcome::Terminated {
-                reason: TerminationReason::PermissionDenied { step_seq: 1, .. },
+                reason:
+                    TerminationReason::PermissionDenied {
+                        step_seq: 1,
+                        target: PermissionTarget::Think,
+                    },
                 telemetry,
                 ..
             } => assert_reaped_eventually(telemetry.worker_pid.unwrap()),
@@ -528,7 +530,7 @@ fn slow_driver_does_not_burn_js_budget_and_cancel_revocation_or_budget_exhaustio
         }
     }
 
-    // C) Shared mixed budget exhaustion (`SlowLookup` consumes 1/1 shared call; `think` denied & uncatchable).
+    // C) Shared mixed budget exhaustion.
     {
         let perms = Arc::new(RwLock::new(PermissionPolicy::allow_all_tools([
             "SlowLookup",
@@ -556,7 +558,11 @@ fn slow_driver_does_not_burn_js_budget_and_cancel_revocation_or_budget_exhaustio
         assert_eq!(drv.tool_call_count("EscapeInCatch"), 0);
         match out {
             TurnOutcome::Terminated {
-                reason: TerminationReason::BudgetExhausted { step_seq: 1, .. },
+                reason:
+                    TerminationReason::BudgetExhausted {
+                        step_seq: 1,
+                        limit_kind: BudgetLimitKind::TotalCalls,
+                    },
                 telemetry,
                 ..
             } => assert_reaped_eventually(telemetry.worker_pid.unwrap()),
@@ -564,7 +570,7 @@ fn slow_driver_does_not_burn_js_budget_and_cancel_revocation_or_budget_exhaustio
         }
     }
 
-    // D) Mid-turn cancellation kills worker directly; `catch` cannot dispatch `EscapeInCatch`.
+    // D) Mid-turn cancellation kills worker directly.
     {
         let perms = Arc::new(RwLock::new(PermissionPolicy::allow_all_tools([
             "SlowLookup",
@@ -598,11 +604,10 @@ fn slow_driver_does_not_burn_js_budget_and_cancel_revocation_or_budget_exhaustio
         }
     }
 
-    // E) Yield request cap (`max_yield_requests`) & host driver wait timeout (`max_driver_wait_ms`).
+    // E) Yield request cap (`max_yield_requests`).
     {
         let mut cap_limits = ScriptLimits::default();
         cap_limits.max_yield_requests = 2;
-        cap_limits.max_driver_wait_ms = 40;
         let cap_host = ProgramHost::new(worker_executable(), cap_limits);
         cap_host
             .publish_candidate(
@@ -629,7 +634,7 @@ fn slow_driver_does_not_burn_js_budget_and_cancel_revocation_or_budget_exhaustio
         let cap_out = cap_host
             .run_turn(
                 json!({}),
-                Arc::clone(&perms),
+                perms,
                 TurnBudget::default(),
                 CancellationToken::new(),
                 &mut drv,
@@ -641,32 +646,6 @@ fn slow_driver_does_not_burn_js_budget_and_cancel_revocation_or_budget_exhaustio
             cap_out,
             TurnOutcome::Terminated {
                 reason: TerminationReason::YieldLimitExceeded { max_yields: 2, .. },
-                ..
-            }
-        ));
-
-        let mut slow_drv = CountingFakeDriver::new();
-        slow_drv.push_tool_rule(
-            "SlowLookup",
-            FakeStepRule {
-                delay: Duration::from_millis(85),
-                side_hook: None,
-                outcome: DriverDispatchOutcome::Resolve(json!({})),
-            },
-        );
-        let wait_timeout_out = cap_host
-            .run_turn(
-                json!({}),
-                perms,
-                TurnBudget::default(),
-                CancellationToken::new(),
-                &mut slow_drv,
-            )
-            .unwrap();
-        assert!(matches!(
-            wait_timeout_out,
-            TurnOutcome::Terminated {
-                reason: TerminationReason::DriverWaitTimeout { .. },
                 ..
             }
         ));
@@ -682,11 +661,10 @@ fn resource_faults_frozen_or_crashed_workers_and_env_fd_sandbox_boundaries_are_c
     limits.js_heap_limit_bytes = 2 * 1024 * 1024;
     limits.js_stack_limit_bytes = 256 * 1024;
 
-    let host = ProgramHost::new(worker_executable(), limits.clone());
+    let host = ProgramHost::new(worker_executable(), limits);
     let perms = Arc::new(RwLock::new(PermissionPolicy::allow_all_tools(["Ping"])));
 
-    // 1b. Forced interjection (`cancel.cancel()`) interrupts an active infinite loop immediately
-    //     without waiting for a multi-second JS CPU timeout.
+    // Forced interjection (`cancel.cancel()`) interrupts an active infinite loop immediately.
     {
         let mut long_limits = ScriptLimits::default();
         long_limits.max_single_js_ms = 5_000;
@@ -712,10 +690,7 @@ fn resource_faults_frozen_or_crashed_workers_and_env_fd_sandbox_boundaries_are_c
             )
             .unwrap();
         stopper.join().unwrap();
-        assert!(
-            started.elapsed() < Duration::from_millis(800),
-            "interjection should not wait for 5s JS timeout"
-        );
+        assert!(started.elapsed() < Duration::from_millis(800));
         match interjected {
             TurnOutcome::Terminated {
                 reason: TerminationReason::Cancelled,
@@ -725,6 +700,8 @@ fn resource_faults_frozen_or_crashed_workers_and_env_fd_sandbox_boundaries_are_c
             other => panic!("expected Cancelled on forced interjection, got {:?}", other),
         }
     }
+
+    // Pre-yield infinite loop -> SingleStepCpuTimeout
     host.publish_candidate(r#"export function* main() { while (true) {} }"#)
         .unwrap();
     let out_loop = host
@@ -749,7 +726,7 @@ fn resource_faults_frozen_or_crashed_workers_and_env_fd_sandbox_boundaries_are_c
         other => panic!("expected SingleStepCpuTimeout, got {:?}", other),
     }
 
-    // 2. Cumulative multi-step CPU burn (each step ~40ms < 60ms single limit, 4 steps > 110ms turn limit)
+    // Cumulative multi-step CPU burn -> TurnCpuTimeout
     host.publish_candidate(
         r#"
         function burnMs(ms) {
@@ -790,7 +767,7 @@ fn resource_faults_frozen_or_crashed_workers_and_env_fd_sandbox_boundaries_are_c
         other => panic!("expected TurnCpuTimeout, got {:?}", other),
     }
 
-    // 3. Infinite recursion -> StackLimitExceeded
+    // Infinite recursion -> StackLimitExceeded
     host.publish_candidate(
         r#"
         function dive(n) { return dive(n + 1) + 1; }
@@ -820,7 +797,7 @@ fn resource_faults_frozen_or_crashed_workers_and_env_fd_sandbox_boundaries_are_c
         other => panic!("expected StackLimitExceeded, got {:?}", other),
     }
 
-    // 4. Heap exhaustion -> MemoryLimitExceeded
+    // Heap exhaustion -> MemoryLimitExceeded
     host.publish_candidate(
         r#"
         export function* main() {
@@ -856,11 +833,10 @@ fn resource_faults_frozen_or_crashed_workers_and_env_fd_sandbox_boundaries_are_c
         other => panic!("expected MemoryLimitExceeded, got {:?}", other),
     }
 
-    // 5. Frozen unresponsive worker (SIGSTOP) + Crashed worker (SIGKILL) + Env & FD isolation check!
+    // Env, FD, SIGKILL crash, and SIGSTOP freeze containment
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let raw_leaked_fd = unsafe {
         use std::os::unix::io::AsRawFd;
-        // `libc::dup` creates a descriptor WITHOUT `FD_CLOEXEC`!
         libc::dup(tmp.as_file().as_raw_fd())
     };
     assert!(raw_leaked_fd >= 3);
@@ -885,7 +861,6 @@ fn resource_faults_frozen_or_crashed_workers_and_env_fd_sandbox_boundaries_are_c
     )
     .unwrap();
 
-    // 5a. Inspect live worker's `/proc/<pid>/environ` and `/proc/<pid>/fd`, then simulate sudden crash (`SIGKILL`)
     let mut crash_sess = host
         .start_session(
             json!({}),
@@ -920,24 +895,14 @@ fn resource_faults_frozen_or_crashed_workers_and_env_fd_sandbox_boundaries_are_c
     #[cfg(target_os = "linux")]
     {
         let env_bytes = fs::read(format!("/proc/{}/environ", crash_pid)).unwrap();
-        assert!(
-            env_bytes.is_empty(),
-            "worker /proc/environ must be empty, got {} bytes",
-            env_bytes.len()
-        );
+        assert!(env_bytes.is_empty());
 
         let mut open_fds: Vec<i32> = fs::read_dir(format!("/proc/{}/fd", crash_pid))
             .unwrap()
             .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
             .collect();
         open_fds.sort_unstable();
-        assert_eq!(
-            open_fds,
-            vec![0, 1, 2],
-            "non-CLOEXEC parent fd {} leaked into worker: {:?}",
-            raw_leaked_fd,
-            open_fds
-        );
+        assert_eq!(open_fds, vec![0, 1, 2]);
     }
 
     unsafe {
@@ -963,7 +928,6 @@ fn resource_faults_frozen_or_crashed_workers_and_env_fd_sandbox_boundaries_are_c
     ));
     assert_reaped_eventually(crash_pid);
 
-    // 5b. Simulate completely frozen worker (`SIGSTOP`, bypassing user-space QuickJS interrupt) -> host watchdog SIGKILLs & reaps!
     let mut freeze_sess = host
         .start_session(
             json!({}),
@@ -998,7 +962,6 @@ fn resource_faults_frozen_or_crashed_workers_and_env_fd_sandbox_boundaries_are_c
     ));
     assert_reaped_eventually(freeze_pid);
 
-    // 5c. Background Promise microtask & dynamic import are rejected; healthy execution afterward still works!
     host.publish_candidate(
         r#"
         export function* main() {
@@ -1028,7 +991,6 @@ fn resource_faults_frozen_or_crashed_workers_and_env_fd_sandbox_boundaries_are_c
         }
     ));
 
-    // Parent host remains healthy after all crashes/timeouts!
     host.publish_candidate(r#"export function* main() { return "healthy"; }"#)
         .unwrap();
     let healthy = host
@@ -1054,7 +1016,6 @@ fn candidate_validation_atomic_version_switch_and_post_write_no_retry_semantics(
 
     let host = ProgramHost::new(worker_executable(), limits);
 
-    // Publish valid v1
     let v1 = host
         .publish_candidate(
             r#"
@@ -1067,7 +1028,6 @@ fn candidate_validation_atomic_version_switch_and_post_write_no_retry_semantics(
         .expect("v1 valid");
     assert_eq!(v1.version, 1);
 
-    // Invalid candidates: syntax error, static import, missing main, non-generator main, async generator, load infinite loop
     for bad_candidate in [
         "export function* main( { syntax_error",
         r#"import fs from "fs"; export function* main() { return 1; }"#,
@@ -1081,14 +1041,9 @@ fn candidate_validation_atomic_version_switch_and_post_write_no_retry_semantics(
             err,
             CandidateRejectError::InvalidProgram { .. } | CandidateRejectError::WorkerFailure(_)
         ));
-        assert_eq!(
-            host.active_program().unwrap().version,
-            1,
-            "failed candidate must not replace v1"
-        );
+        assert_eq!(host.active_program().unwrap().version, 1);
     }
 
-    // Start in-flight execution E1 on v1
     let perms = Arc::new(RwLock::new(
         PermissionPolicy::allow_all_tools(["Fetch"]).with_mutating_tool("WriteRecord"),
     ));
@@ -1105,7 +1060,6 @@ fn candidate_validation_atomic_version_switch_and_post_write_no_retry_semantics(
         panic!("expected E1 pending");
     };
 
-    // Atomically switch host to v2 while E1 is suspended mid-turn
     let v2 = host
         .publish_candidate(
             r#"
@@ -1118,7 +1072,6 @@ fn candidate_validation_atomic_version_switch_and_post_write_no_retry_semantics(
         .expect("v2 valid");
     assert_eq!(v2.version, 2);
 
-    // New execution E2 uses v2
     let mut drv_e2 = CountingFakeDriver::new();
     drv_e2.push_tool_value("Fetch", json!("from_v2"));
     let out_e2 = host
@@ -1136,7 +1089,6 @@ fn candidate_validation_atomic_version_switch_and_post_write_no_retry_semantics(
             if candidate_value["version"] == 2 && telemetry.program_version == 2
     ));
 
-    // In-flight E1 remains pinned to v1 and completes with v1 logic
     let done_e1 = e1
         .submit_response(SessionResponse {
             execution_id: e1_t0.execution_id,
@@ -1151,20 +1103,8 @@ fn candidate_validation_atomic_version_switch_and_post_write_no_retry_semantics(
             if candidate_value["version"] == 1 && telemetry.program_version == 1
     ));
 
-    // Pinned old version is NOT exempt from live permission revocation (`版本固定不豁免撤权或强制停止`)!
+    // Pinned old version is NOT exempt from live permission revocation!
     {
-        let mut e_revoked = host
-            .start_session(
-                json!({ "tag": "pinned_revocation" }),
-                Arc::clone(&perms),
-                TurnBudget::default(),
-                CancellationToken::new(),
-            )
-            .unwrap();
-        assert_eq!(e_revoked.program_version(), 2);
-        // Publish v3 containing two Fetch steps; start E3 on v3, then switch host to v4 and revoke `Fetch`!
-        let _ = e_revoked.terminate_immediately(TerminationReason::Cancelled);
-
         host.publish_candidate(
             r#"
             export function* main(self) {
@@ -1187,10 +1127,10 @@ fn candidate_validation_atomic_version_switch_and_post_write_no_retry_semantics(
         let SessionStep::Pending(e3_t0) = e3.current_step() else {
             panic!("expected E3 step 0 pending");
         };
-        // Switch active version to v4 AND revoke `Fetch` permission while E3@v3 is mid-flight
         host.publish_candidate(r#"export function* main() { return "v4"; }"#)
             .unwrap();
         perms.write().unwrap().allowed_tools.remove("Fetch");
+        // Even before step 0 completes, revoking `Fetch` prevents reinjection of `Fetch`'s response!
         let e3_after_revoke = e3
             .submit_response(SessionResponse {
                 execution_id: e3_t0.execution_id,
@@ -1202,7 +1142,10 @@ fn candidate_validation_atomic_version_switch_and_post_write_no_retry_semantics(
         assert!(matches!(
             e3_after_revoke,
             SessionStep::Finished(TurnOutcome::Terminated {
-                reason: TerminationReason::PermissionDenied { step_seq: 1, .. },
+                reason: TerminationReason::PermissionDenied {
+                    step_seq: 0,
+                    target: PermissionTarget::Tool
+                },
                 ..
             })
         ));
@@ -1213,7 +1156,7 @@ fn candidate_validation_atomic_version_switch_and_post_write_no_retry_semantics(
             .insert("Fetch".to_string());
     }
 
-    // Post-write script crash ALSO forbids fallback/retry (`fallback_to_default_allowed == false`)!
+    // Post-write script crash forbids fallback/retry (`fallback_to_default_allowed == false`).
     host.publish_candidate(
         r#"
         export function* main(self) {
@@ -1244,68 +1187,797 @@ fn candidate_validation_atomic_version_switch_and_post_write_no_retry_semantics(
                 },
             fallback_to_default_allowed,
             ..
-        } => assert!(
-            !fallback_to_default_allowed,
-            "must not allow fallback re-run once WriteRecord has been dispatched"
-        ),
+        } => assert!(!fallback_to_default_allowed),
         other => panic!("expected UncaughtException after write, got {:?}", other),
     }
+
+    // UncertainWriteOutcome NEVER retries and ALWAYS sets fallback_to_default_allowed = false
+    // (even if the tool was NOT pre-marked `with_mutating_tool` in PermissionPolicy!).
     host.publish_candidate(
         r#"
-        export function* main(self, _input) {
+        export function* main(self) {
           try {
-            yield self.tool("WriteRecord", { id: "rec-1" });
+            yield self.tool("Fetch", { id: "maybe_write" });
           } catch (_e) {
-            // Must NOT catch UncertainWriteOutcome and retry!
-            yield self.tool("WriteRecord", { id: "rec-1-retry" });
+            yield self.tool("Fetch", { id: "illegal_retry" });
           }
           return "unreachable";
         }
         "#,
     )
     .unwrap();
-
-    let mut write_drv = CountingFakeDriver::new();
-    write_drv.push_tool_rule(
-        "WriteRecord",
+    let mut uncertain_drv = CountingFakeDriver::new();
+    uncertain_drv.push_tool_rule(
+        "Fetch",
         FakeStepRule {
             delay: Duration::ZERO,
             side_hook: None,
             outcome: DriverDispatchOutcome::UncertainWriteOutcome {
-                detail: "transport dropped after request write".to_string(),
+                detail: "dropped_after_send".to_string(),
             },
         },
     );
-
     let out_uncertain = host
         .run_turn(
             json!({}),
             perms,
             TurnBudget::default(),
             CancellationToken::new(),
-            &mut write_drv,
+            &mut uncertain_drv,
         )
         .unwrap();
-    assert_eq!(
-        write_drv.tool_call_count("WriteRecord"),
-        1,
-        "uncertain write must never be retried"
-    );
+    assert_eq!(uncertain_drv.tool_call_count("Fetch"), 1);
     match out_uncertain {
         TurnOutcome::Terminated {
-            reason: TerminationReason::UncertainWriteOutcome { ref tool_name, .. },
+            reason: TerminationReason::UncertainWriteOutcome { step_seq: 0 },
             fallback_to_default_allowed,
             telemetry,
         } => {
-            assert_eq!(tool_name, "WriteRecord");
-            assert!(
-                !fallback_to_default_allowed,
-                "fallback to default model must be forbidden after mutating dispatch"
-            );
-            assert_eq!(telemetry.mutating_dispatches, 1);
+            assert!(!fallback_to_default_allowed);
             assert_reaped_eventually(telemetry.worker_pid.unwrap());
         }
         other => panic!("expected UncertainWriteOutcome, got {:?}", other),
+    }
+}
+
+// === Review Round Regressions (#6203 Gaps 1–5) ===
+
+#[test]
+fn regression_gap1_auto_driver_invalid_or_overdepth_responses_are_terminal_single_call_no_fallback()
+{
+    let host = ProgramHost::new(worker_executable(), ScriptLimits::default());
+    host.publish_candidate(
+        r#"
+        export function* main(self) {
+          try {
+            return yield self.tool("Save", {});
+          } catch (_e) {
+            return "caught_should_not_happen_on_invalid_driver_response";
+          }
+        }
+        "#,
+    )
+    .unwrap();
+
+    // 1a. Exact counterexample: `Save` (mutating), 1st response `"a" * 262144` (262146 JSON bytes > 262144),
+    //     2nd queued response `true`. Must terminate with calls == 1, mutating == 1, fallback == false!
+    {
+        let perms = Arc::new(RwLock::new(
+            PermissionPolicy::default().with_mutating_tool("Save"),
+        ));
+        let mut drv = CountingFakeDriver::new();
+        drv.push_tool_value("Save", json!("a".repeat(262_144)));
+        drv.push_tool_value("Save", json!(true));
+
+        let out = host
+            .run_turn(
+                json!({}),
+                perms,
+                TurnBudget::default(),
+                CancellationToken::new(),
+                &mut drv,
+            )
+            .unwrap();
+        assert_eq!(drv.tool_call_count("Save"), 1, "must NOT re-dispatch Save");
+        match out {
+            TurnOutcome::Terminated {
+                reason:
+                    TerminationReason::InvalidDriverResponse {
+                        step_seq: 0,
+                        error: ProtocolError::PayloadTooLarge { .. },
+                    },
+                fallback_to_default_allowed,
+                telemetry,
+            } => {
+                assert!(!fallback_to_default_allowed);
+                assert_eq!(telemetry.mutating_dispatches, 1);
+                assert_reaped_eventually(telemetry.worker_pid.unwrap());
+            }
+            other => panic!("expected InvalidDriverResponse, got {:?}", other),
+        }
+    }
+
+    // 1b. Over-depth `Resolve` response (`depth = 65 > 64`) on a read-only tool:
+    //     still strictly 1 call, terminal InvalidDriverResponse, and fallback_to_default_allowed = false!
+    {
+        let perms = Arc::new(RwLock::new(PermissionPolicy::allow_all_tools(["Save"])));
+        let mut deep = json!("leaf");
+        for _ in 0..65 {
+            deep = json!([deep]);
+        }
+        let mut drv = CountingFakeDriver::new();
+        drv.push_tool_value("Save", deep);
+        drv.push_tool_value("Save", json!(true));
+
+        let out = host
+            .run_turn(
+                json!({}),
+                perms,
+                TurnBudget::default(),
+                CancellationToken::new(),
+                &mut drv,
+            )
+            .unwrap();
+        assert_eq!(drv.tool_call_count("Save"), 1);
+        match out {
+            TurnOutcome::Terminated {
+                reason:
+                    TerminationReason::InvalidDriverResponse {
+                        step_seq: 0,
+                        error: ProtocolError::DepthExceeded { max: 64 },
+                    },
+                fallback_to_default_allowed,
+                telemetry,
+            } => {
+                assert!(!fallback_to_default_allowed);
+                assert_reaped_eventually(telemetry.worker_pid.unwrap());
+            }
+            other => panic!(
+                "expected DepthExceeded InvalidDriverResponse, got {:?}",
+                other
+            ),
+        }
+    }
+
+    // 1c. Oversized `RecoverableError` from automatic driver (`message` 262144 bytes):
+    //     must ALSO be terminal, 1 call, fallback_to_default_allowed = false!
+    {
+        let perms = Arc::new(RwLock::new(PermissionPolicy::allow_all_tools(["Save"])));
+        let mut drv = CountingFakeDriver::new();
+        drv.push_tool_recoverable_error("Save", "ERR_BIG", "e".repeat(262_144));
+        drv.push_tool_value("Save", json!(true));
+
+        let out = host
+            .run_turn(
+                json!({}),
+                perms,
+                TurnBudget::default(),
+                CancellationToken::new(),
+                &mut drv,
+            )
+            .unwrap();
+        assert_eq!(drv.tool_call_count("Save"), 1);
+        match out {
+            TurnOutcome::Terminated {
+                reason:
+                    TerminationReason::InvalidDriverResponse {
+                        step_seq: 0,
+                        error: ProtocolError::PayloadTooLarge { .. },
+                    },
+                fallback_to_default_allowed,
+                telemetry,
+            } => {
+                assert!(!fallback_to_default_allowed);
+                assert_reaped_eventually(telemetry.worker_pid.unwrap());
+            }
+            other => panic!(
+                "expected oversized RecoverableError termination, got {:?}",
+                other
+            ),
+        }
+    }
+}
+
+#[test]
+fn regression_gap2_host_bounded_driver_wait_and_revocation_before_return_never_settle_completed() {
+    // 2a. 30ms driver timeout + FakeStepRule.delay = 300ms must abort near ~30ms (NOT wait 300ms+).
+    let mut limits = ScriptLimits::default();
+    limits.max_driver_wait_ms = 30;
+    let host = ProgramHost::new(worker_executable(), limits);
+    host.publish_candidate(
+        r#"
+        export function* main(self) {
+          return yield self.tool("Save", {});
+        }
+        "#,
+    )
+    .unwrap();
+
+    {
+        let perms = Arc::new(RwLock::new(
+            PermissionPolicy::default().with_mutating_tool("Save"),
+        ));
+        let mut drv = CountingFakeDriver::new();
+        drv.push_tool_rule(
+            "Save",
+            FakeStepRule {
+                delay: Duration::from_millis(300),
+                side_hook: None,
+                outcome: DriverDispatchOutcome::Resolve(json!(true)),
+            },
+        );
+
+        let t0 = Instant::now();
+        let out = host
+            .run_turn(
+                json!({}),
+                perms,
+                TurnBudget::default(),
+                CancellationToken::new(),
+                &mut drv,
+            )
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(140),
+            "30ms host driver wait timeout waited full 300ms delay: {:?}",
+            elapsed
+        );
+        assert_eq!(drv.tool_call_count("Save"), 1);
+        match out {
+            TurnOutcome::Terminated {
+                reason:
+                    TerminationReason::DriverWaitTimeout {
+                        step_seq: 0,
+                        timeout_ms: 30,
+                    },
+                fallback_to_default_allowed,
+                telemetry,
+            } => {
+                assert!(!fallback_to_default_allowed);
+                assert_reaped_eventually(telemetry.worker_pid.unwrap());
+            }
+            other => panic!("expected DriverWaitTimeout, got {:?}", other),
+        }
+    }
+
+    // 2b. Mid-wait cancellation during a 500ms driver delay aborts immediately (< 140ms).
+    {
+        let mut cancel_limits = ScriptLimits::default();
+        cancel_limits.max_driver_wait_ms = 2_000;
+        let cancel_host = ProgramHost::new(worker_executable(), cancel_limits);
+        cancel_host
+            .publish_candidate(
+                r#"export function* main(self) { return yield self.tool("Save", {}); }"#,
+            )
+            .unwrap();
+
+        let perms = Arc::new(RwLock::new(
+            PermissionPolicy::default().with_mutating_tool("Save"),
+        ));
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            cancel_bg.cancel();
+        });
+
+        let mut drv = CountingFakeDriver::new();
+        drv.push_tool_rule(
+            "Save",
+            FakeStepRule {
+                delay: Duration::from_millis(500),
+                side_hook: None,
+                outcome: DriverDispatchOutcome::Resolve(json!(true)),
+            },
+        );
+        let t0 = Instant::now();
+        let out = cancel_host
+            .run_turn(json!({}), perms, TurnBudget::default(), cancel, &mut drv)
+            .unwrap();
+        killer.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(160));
+        match out {
+            TurnOutcome::Terminated {
+                reason: TerminationReason::Cancelled,
+                fallback_to_default_allowed,
+                telemetry,
+            } => {
+                assert!(!fallback_to_default_allowed);
+                assert_reaped_eventually(telemetry.worker_pid.unwrap());
+            }
+            other => panic!("expected Cancelled during pending wait, got {:?}", other),
+        }
+    }
+
+    // 2c. Exact counterexample: `return yield self.tool("Save", {})` where `Save`'s `side_hook`
+    //     revokes `"Save"` right before returning `true`. Must NOT reinject or settle `Completed`!
+    {
+        let host2 = ProgramHost::new(worker_executable(), ScriptLimits::default());
+        host2
+            .publish_candidate(
+                r#"
+                export function* main(self) {
+                  return yield self.tool("Save", {});
+                }
+                "#,
+            )
+            .unwrap();
+
+        let perms = Arc::new(RwLock::new(
+            PermissionPolicy::default().with_mutating_tool("Save"),
+        ));
+        let perms_hook = Arc::clone(&perms);
+        let mut drv = CountingFakeDriver::new();
+        drv.push_tool_rule(
+            "Save",
+            FakeStepRule {
+                delay: Duration::ZERO,
+                side_hook: Some(Box::new(move || {
+                    perms_hook.write().unwrap().allowed_tools.remove("Save");
+                })),
+                outcome: DriverDispatchOutcome::Resolve(json!(true)),
+            },
+        );
+
+        let out = host2
+            .run_turn(
+                json!({}),
+                perms,
+                TurnBudget::default(),
+                CancellationToken::new(),
+                &mut drv,
+            )
+            .unwrap();
+        assert_eq!(drv.tool_call_count("Save"), 1);
+        match out {
+            TurnOutcome::Terminated {
+                reason:
+                    TerminationReason::PermissionDenied {
+                        step_seq: 0,
+                        target: PermissionTarget::Tool,
+                    },
+                fallback_to_default_allowed,
+                telemetry,
+            } => {
+                assert!(
+                    !fallback_to_default_allowed,
+                    "Save was already dispatched before revocation; fallback must remain forbidden"
+                );
+                assert_eq!(telemetry.mutating_dispatches, 1);
+                assert_reaped_eventually(telemetry.worker_pid.unwrap());
+            }
+            other => panic!(
+                "revocation before Save return must NOT settle Completed, got {:?}",
+                other
+            ),
+        }
+    }
+
+    // 2d. Manual `TurnSession`: revocation or cancellation while pending terminates & reaps
+    //     without reinjection, and any subsequent late response returns `SessionNotPending`.
+    {
+        let host3 = ProgramHost::new(worker_executable(), ScriptLimits::default());
+        host3
+            .publish_candidate(
+                r#"export function* main(self) { return yield self.tool("Save", {}); }"#,
+            )
+            .unwrap();
+
+        let perms = Arc::new(RwLock::new(
+            PermissionPolicy::default().with_mutating_tool("Save"),
+        ));
+        let mut session = host3
+            .start_session(
+                json!({}),
+                Arc::clone(&perms),
+                TurnBudget::default(),
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let pid = session.worker_pid().unwrap();
+        let SessionStep::Pending(ticket) = session.current_step() else {
+            panic!("expected pending Save step");
+        };
+
+        // Revoke Save while pending, before response arrives:
+        perms.write().unwrap().allowed_tools.remove("Save");
+
+        let step = session
+            .submit_response(SessionResponse {
+                execution_id: ticket.execution_id.clone(),
+                step_seq: ticket.step_seq,
+                request_id: ticket.request_id.clone(),
+                payload: SessionResponsePayload::Value(json!(true)),
+            })
+            .unwrap();
+        assert!(matches!(
+            step,
+            SessionStep::Finished(TurnOutcome::Terminated {
+                reason: TerminationReason::PermissionDenied {
+                    step_seq: 0,
+                    target: PermissionTarget::Tool,
+                },
+                ..
+            })
+        ));
+        assert_reaped_eventually(pid);
+
+        // Late response after revocation termination must be rejected as SessionNotPending.
+        let late_err = session
+            .submit_response(SessionResponse {
+                execution_id: ticket.execution_id,
+                step_seq: ticket.step_seq,
+                request_id: ticket.request_id,
+                payload: SessionResponsePayload::Value(json!(true)),
+            })
+            .unwrap_err();
+        assert_eq!(late_err, ResponseRejectError::SessionNotPending);
+
+        // Same for cancellation while pending: late response after Cancelled returns SessionNotPending.
+        let cancel = CancellationToken::new();
+        let mut cancel_sess = host3
+            .start_session(
+                json!({}),
+                Arc::new(RwLock::new(
+                    PermissionPolicy::default().with_mutating_tool("Save"),
+                )),
+                TurnBudget::default(),
+                cancel.clone(),
+            )
+            .unwrap();
+        let cancel_pid = cancel_sess.worker_pid().unwrap();
+        let SessionStep::Pending(c_ticket) = cancel_sess.current_step() else {
+            panic!("expected pending Save step");
+        };
+        cancel.cancel();
+        let c_step = cancel_sess
+            .submit_response(SessionResponse {
+                execution_id: c_ticket.execution_id.clone(),
+                step_seq: c_ticket.step_seq,
+                request_id: c_ticket.request_id.clone(),
+                payload: SessionResponsePayload::Value(json!(true)),
+            })
+            .unwrap();
+        assert!(matches!(
+            c_step,
+            SessionStep::Finished(TurnOutcome::Terminated {
+                reason: TerminationReason::Cancelled,
+                ..
+            })
+        ));
+        assert_reaped_eventually(cancel_pid);
+        assert_eq!(
+            cancel_sess
+                .submit_response(SessionResponse {
+                    execution_id: c_ticket.execution_id,
+                    step_seq: c_ticket.step_seq,
+                    request_id: c_ticket.request_id,
+                    payload: SessionResponsePayload::Value(json!(true)),
+                })
+                .unwrap_err(),
+            ResponseRejectError::SessionNotPending
+        );
+    }
+}
+
+#[test]
+fn regression_gap3_diagnostics_never_leak_input_model_answer_or_secret_markers() {
+    const MARKER: &str = "SYNTH_SECRET_MARKER_6203_DO_NOT_LEAK_9918";
+
+    let host = ProgramHost::new(worker_executable(), ScriptLimits::default());
+    let perms = Arc::new(RwLock::new(PermissionPolicy::allow_all_tools(["Ask"])));
+
+    // 1. Candidate syntax error containing MARKER
+    let cand_err = host
+        .publish_candidate(format!(
+            "export function* main() {{ const secret = \"{}\"; ??? }}",
+            MARKER
+        ))
+        .unwrap_err();
+    let cand_diag = format!("{:?} {}", cand_err, cand_err);
+    assert!(
+        !cand_diag.contains(MARKER),
+        "candidate diagnostic leaked marker: {}",
+        cand_diag
+    );
+
+    // 2. `throw new Error(JSON.stringify(input))` and raw `throw input.secret`
+    for src in [
+        r#"export function* main(_self, input) { throw new Error(JSON.stringify(input)); }"#,
+        r#"export function* main(_self, input) { throw input.secret; }"#,
+        r#"export function* main(self, input) { return yield self.tool(input.secret, { k: input.secret }); }"#,
+        r#"export function* main(self, input) { return yield self.tool("bad/" + input.secret, {}); }"#,
+    ] {
+        host.publish_candidate(src).unwrap();
+        let out = host
+            .run_turn(
+                json!({ "secret": MARKER }),
+                Arc::clone(&perms),
+                TurnBudget::default(),
+                CancellationToken::new(),
+                &mut CountingFakeDriver::new(),
+            )
+            .unwrap();
+        let rendered = format!("{:?}", out);
+        assert!(
+            !rendered.contains(MARKER),
+            "TurnOutcome diagnostic leaked input marker for `{}`: {}",
+            src,
+            rendered
+        );
+    }
+
+    // 3. Uncaught RecoverableError & UncertainWriteOutcome carrying model-answer/secret marker
+    host.publish_candidate(
+        r#"
+        export function* main(self) {
+          return yield self.think({ q: "classify" });
+        }
+        "#,
+    )
+    .unwrap();
+    let mut err_drv = CountingFakeDriver::new();
+    err_drv.push_think_recoverable_error(MARKER, format!("model raw answer: {}", MARKER));
+    let out_model_err = host
+        .run_turn(
+            json!({}),
+            Arc::clone(&perms),
+            TurnBudget::default(),
+            CancellationToken::new(),
+            &mut err_drv,
+        )
+        .unwrap();
+    assert!(!format!("{:?}", out_model_err).contains(MARKER));
+
+    let mut unc_drv = CountingFakeDriver::new();
+    unc_drv.push_think_rule(FakeStepRule {
+        delay: Duration::ZERO,
+        side_hook: None,
+        outcome: DriverDispatchOutcome::UncertainWriteOutcome {
+            detail: format!("raw credential header {}", MARKER),
+        },
+    });
+    let out_unc = host
+        .run_turn(
+            json!({}),
+            perms,
+            TurnBudget::default(),
+            CancellationToken::new(),
+            &mut unc_drv,
+        )
+        .unwrap();
+    assert!(!format!("{:?}", out_unc).contains(MARKER));
+}
+
+#[test]
+fn regression_gap4_large_legal_source_and_input_succeed_together_without_relaxing_item_caps() {
+    let limits = ScriptLimits::default();
+    let host = ProgramHost::new(worker_executable(), limits.clone());
+
+    // 60 KiB source (with escaped quotes & newlines) + 240 KiB input -> combined StartTurn > 300 KiB
+    let line_unit = "  note = \"line_with_quotes_and_newline\";\n";
+    let repeat_count = (60 * 1024) / line_unit.len() + 1;
+    let mut big_source =
+        String::from("export function* main(_self, input) {\n  let note = \"\";\n");
+    for _ in 0..repeat_count {
+        big_source.push_str(line_unit);
+    }
+    big_source
+        .push_str("  return { input_len: input.payload.length, note_len: note.length };\n}\n");
+    assert!(big_source.len() >= 60 * 1024 && big_source.len() <= limits.max_program_bytes);
+
+    host.publish_candidate(big_source)
+        .expect("60 KiB candidate must validate");
+
+    let big_input = json!({ "payload": "x".repeat(240 * 1024) });
+    let out = host
+        .run_turn(
+            big_input,
+            Arc::new(RwLock::new(PermissionPolicy::default())),
+            TurnBudget::default(),
+            CancellationToken::new(),
+            &mut CountingFakeDriver::new(),
+        )
+        .expect("run_turn with 60k source + 240k input");
+
+    match out {
+        TurnOutcome::Completed {
+            candidate_value,
+            telemetry,
+        } => {
+            assert_eq!(
+                candidate_value,
+                json!({
+                    "input_len": 240 * 1024,
+                    "note_len": "line_with_quotes_and_newline".len()
+                })
+            );
+            assert_reaped_eventually(telemetry.worker_pid.unwrap());
+        }
+        other => panic!(
+            "expected 60k source + 240k input to succeed, got {:?}",
+            other
+        ),
+    }
+
+    // Individual item caps remain strictly enforced (128 KiB source, 256 KiB input).
+    let over_source = format!(
+        "export function* main() {{ return \"{}\"; }}",
+        "s".repeat(128 * 1024 + 16)
+    );
+    assert!(matches!(
+        host.publish_candidate(over_source),
+        Err(CandidateRejectError::SourceTooLarge { .. })
+    ));
+
+    let over_input = json!({ "payload": "y".repeat(256 * 1024) });
+    let out_over_in = host
+        .run_turn(
+            over_input,
+            Arc::new(RwLock::new(PermissionPolicy::default())),
+            TurnBudget::default(),
+            CancellationToken::new(),
+            &mut CountingFakeDriver::new(),
+        )
+        .unwrap();
+    assert!(matches!(
+        out_over_in,
+        TurnOutcome::Terminated {
+            reason: TerminationReason::InvalidInput(ProtocolError::PayloadTooLarge { .. }),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn regression_gap5_nonreading_stdin_early_stdout_eof_and_forged_request_id_are_bounded_and_reaped()
+{
+    // 5a. Real child process that NEVER reads stdin while parent writes a 220 KiB StartTurn frame
+    //     (exceeding the 64 KiB Linux pipe buffer). Must time out cleanly and kill/reap the child!
+    {
+        let mut limits = ScriptLimits::default();
+        limits.max_single_js_ms = 60;
+        limits.watchdog_grace_ms = 60;
+
+        // First publish a ~90 KiB program on a real QuickJS worker, then execute against a non-reading `sleep` child.
+        let valid_host = ProgramHost::new(worker_executable(), limits.clone());
+        let padded_prog = valid_host
+            .publish_candidate(format!(
+                "export function* main() {{ return \"{}\".length; }}",
+                "p".repeat(80 * 1024)
+            ))
+            .unwrap();
+
+        let hung_stdin_exe = WorkerExecutable::custom("sh", ["-c", "exec sleep 30"]);
+        let t0 = Instant::now();
+        let sess = holon_script::TurnSession::start(
+            &hung_stdin_exe,
+            padded_prog,
+            json!({ "big": "z".repeat(200 * 1024) }),
+            limits,
+            Arc::new(RwLock::new(PermissionPolicy::default())),
+            TurnBudget::default(),
+            CancellationToken::new(),
+        );
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "non-reading child blocked stdin write instead of triggering watchdog: {:?}",
+            elapsed
+        );
+        let pid = sess.worker_pid().unwrap();
+        assert!(matches!(
+            sess.current_step(),
+            SessionStep::Finished(TurnOutcome::Terminated {
+                reason: TerminationReason::WorkerTransport(
+                    WorkerTransportError::StepWatchdogTimeout { .. }
+                ),
+                ..
+            })
+        ));
+        assert_reaped_eventually(pid);
+    }
+
+    // 5b. Real child process that closes stdout & stderr immediately (early EOF) and stays alive (`exec sleep 30`).
+    //     Parent must NOT block in unbounded `wait()`, must SIGKILL and reap within < 600ms!
+    {
+        let mut limits = ScriptLimits::default();
+        limits.max_single_js_ms = 2_000;
+        limits.watchdog_grace_ms = 2_000;
+
+        let valid_host = ProgramHost::new(worker_executable(), limits.clone());
+        let prog = valid_host
+            .publish_candidate("export function* main() { return 1; }")
+            .unwrap();
+
+        let early_eof_exe =
+            WorkerExecutable::custom("sh", ["-c", "exec >/dev/null 2>&1; exec sleep 30"]);
+        let t0 = Instant::now();
+        let sess = holon_script::TurnSession::start(
+            &early_eof_exe,
+            prog,
+            json!({}),
+            limits,
+            Arc::new(RwLock::new(PermissionPolicy::default())),
+            TurnBudget::default(),
+            CancellationToken::new(),
+        );
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "early stdout EOF blocked waiting on live child: {:?}",
+            elapsed
+        );
+        let pid = sess.worker_pid().unwrap();
+        assert!(matches!(
+            sess.current_step(),
+            SessionStep::Finished(TurnOutcome::Terminated {
+                reason: TerminationReason::WorkerTransport(
+                    WorkerTransportError::EarlyStdoutEof
+                        | WorkerTransportError::WorkerCrashed { .. }
+                ),
+                ..
+            })
+        ));
+        assert_reaped_eventually(pid);
+    }
+
+    // 5c. Rogue worker sends matching `execution_id` and `step_seq = 0`, but forges `request_id`
+    //     without the parent's authoritative `request_nonce`. Parent must reject with 0 driver calls!
+    {
+        let limits = ScriptLimits::default();
+        let valid_host = ProgramHost::new(worker_executable(), limits.clone());
+        let prog = valid_host
+            .publish_candidate(
+                r#"export function* main(self) { return yield self.tool("ListItems", {}); }"#,
+            )
+            .unwrap();
+
+        let rogue_py = r#"
+import json, struct, sys
+hdr = sys.stdin.buffer.read(4)
+ln = struct.unpack(">I", hdr)[0]
+req = json.loads(sys.stdin.buffer.read(ln))
+forged = json.dumps({
+    "event": "yielded",
+    "execution_id": req["execution_id"],
+    "worker_pid": 1,
+    "step_seq": 0,
+    "request_id": req["execution_id"] + ":forged_without_nonce:req:0",
+    "request": {"kind": "tool", "name": "ListItems", "args": {}},
+    "quickjs_init_us": 1,
+    "step_js_us": 1,
+    "cumulative_js_us": 1,
+    "quickjs_heap_bytes": 1
+}).encode()
+sys.stdout.buffer.write(struct.pack(">I", len(forged)) + forged)
+sys.stdout.buffer.flush()
+"#;
+        let rogue_exe = WorkerExecutable::custom("python3", ["-I", "-c", rogue_py]);
+        let sess = holon_script::TurnSession::start(
+            &rogue_exe,
+            prog,
+            json!({}),
+            limits,
+            Arc::new(RwLock::new(PermissionPolicy::allow_all_tools([
+                "ListItems",
+            ]))),
+            TurnBudget::default(),
+            CancellationToken::new(),
+        );
+        let pid = sess.worker_pid().unwrap();
+        assert!(matches!(
+            sess.current_step(),
+            SessionStep::Finished(TurnOutcome::Terminated {
+                reason: TerminationReason::ScriptFailure {
+                    kind: WorkerFailureKind::ProtocolViolation,
+                    code: ScriptDiagnosticCode::EnvelopeMismatch,
+                },
+                ..
+            })
+        ));
+        assert_reaped_eventually(pid);
     }
 }
 

@@ -1,4 +1,7 @@
-use crate::driver::{BudgetConsumption, PermissionPolicy, SideEffectClass, TurnBudget};
+use crate::driver::{
+    BudgetConsumption, BudgetLimitKind, PermissionPolicy, PermissionTarget, SideEffectClass,
+    TurnBudget,
+};
 use crate::protocol::ScriptRequest;
 use serde_json::json;
 
@@ -22,27 +25,28 @@ fn shared_turn_budget_tracks_mixed_think_and_tool_requests_without_reset() {
         args: json!({}),
     };
 
-    assert!(budget.try_consume(&mut used, &think_req).is_ok());
+    assert_eq!(budget.try_consume(&mut used, &think_req), Ok(()));
     assert_eq!(used.total_calls, 1);
     assert_eq!(used.cost_units, 2);
 
-    assert!(budget.try_consume(&mut used, &tool_req).is_ok());
+    assert_eq!(budget.try_consume(&mut used, &tool_req), Ok(()));
     assert_eq!(used.total_calls, 2);
     assert_eq!(used.cost_units, 3);
 
-    // Second think brings cost to 5 (allowed) and total_calls to 3
-    assert!(budget.try_consume(&mut used, &think_req).is_ok());
+    assert_eq!(budget.try_consume(&mut used, &think_req), Ok(()));
     assert_eq!(used.total_calls, 3);
     assert_eq!(used.cost_units, 5);
 
-    // 4th request exceeds max_total_calls and leaves consumption unchanged
-    assert!(budget.try_consume(&mut used, &tool_req).is_err());
+    assert_eq!(
+        budget.try_consume(&mut used, &tool_req),
+        Err(BudgetLimitKind::TotalCalls)
+    );
     assert_eq!(used.total_calls, 3);
     assert_eq!(used.cost_units, 5);
 }
 
 #[test]
-fn permission_policy_enforces_live_tool_and_think_grants_and_mutating_tags() {
+fn permission_policy_enforces_atomic_authorize_and_classify_without_echoing_tool_names() {
     let mut policy = PermissionPolicy::allow_all_tools(["ReadDoc"]).with_mutating_tool("SendMsg");
 
     let read_req = ScriptRequest::Tool {
@@ -55,16 +59,31 @@ fn permission_policy_enforces_live_tool_and_think_grants_and_mutating_tags() {
     };
     let think_req = ScriptRequest::Think { input: json!("hi") };
 
-    assert_eq!(policy.side_effect_of(&read_req), SideEffectClass::ReadOnly);
-    assert_eq!(policy.side_effect_of(&write_req), SideEffectClass::Mutating);
-    assert!(policy.authorize(&read_req).is_ok());
-    assert!(policy.authorize(&write_req).is_ok());
-    assert!(policy.authorize(&think_req).is_ok());
+    assert_eq!(
+        policy.authorize_and_classify(&read_req),
+        Ok(SideEffectClass::ReadOnly)
+    );
+    assert_eq!(
+        policy.authorize_and_classify(&write_req),
+        Ok(SideEffectClass::Mutating)
+    );
+    assert_eq!(
+        policy.authorize_and_classify(&think_req),
+        Ok(SideEffectClass::ReadOnly)
+    );
 
-    // Revoke SendMsg and think
     policy.allowed_tools.remove("SendMsg");
     policy.allow_think = false;
-    assert!(policy.authorize(&write_req).is_err());
-    assert!(policy.authorize(&think_req).is_err());
-    assert!(policy.authorize(&read_req).is_ok());
+    assert_eq!(
+        policy.authorize_and_classify(&write_req),
+        Err(PermissionTarget::Tool)
+    );
+    assert_eq!(
+        policy.authorize_and_classify(&think_req),
+        Err(PermissionTarget::Think)
+    );
+    assert_eq!(
+        policy.authorize_and_classify(&read_req),
+        Ok(SideEffectClass::ReadOnly)
+    );
 }

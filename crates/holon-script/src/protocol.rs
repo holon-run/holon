@@ -4,22 +4,69 @@ use serde_json::Value;
 use std::io::{self, Read, Write};
 use thiserror::Error;
 
+/// Controlled classification for invalid script-constructed requests (never echoes raw JS data).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InvalidRequestCode {
+    NonRequestYield,
+    MissingThinkInput,
+    NonSerializableThinkInput,
+    InvalidToolName,
+    NonObjectToolArgs,
+    NonSerializableToolArgs,
+    UnknownRequestKind,
+}
+
+/// Controlled diagnostic code emitted by the QuickJS worker without exposing raw inputs,
+/// model answers, credentials, exception messages, or JS stack traces.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptDiagnosticCode {
+    ControllerInitFailed,
+    ModuleSyntaxOrLoadError,
+    MissingOrNonFunctionMain,
+    NonGeneratorMain,
+    GeneratorCreationFailed,
+    UncaughtJsException,
+    InvalidReturnValue,
+    InvalidYieldRequest,
+    SingleStepCpuLimitExceeded,
+    TurnCpuLimitExceeded,
+    HeapMemoryLimitExceeded,
+    CallStackLimitExceeded,
+    ProgramSizeExceeded,
+    PayloadBoundsExceeded,
+    BackgroundMicrotaskForbidden,
+    TopLevelAwaitForbidden,
+    UnexpectedInitialFrame,
+    UnexpectedResumeFrame,
+    EnvelopeMismatch,
+    MalformedWireFrame,
+}
+
+/// Controlled protocol/bounds errors containing only structural/numeric fields (zero raw payloads).
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
     #[error("unexpected EOF reading protocol frame")]
     UnexpectedEof,
     #[error("frame length {length} invalid or exceeds max_frame_bytes ({max})")]
     FrameSizeOutOfBounds { length: usize, max: usize },
-    #[error("I/O error on worker pipe: {0}")]
-    Io(String),
-    #[error("malformed protocol JSON frame: {0}")]
-    MalformedJson(String),
+    #[error("I/O error on worker pipe ({kind:?})")]
+    Io { kind: io::ErrorKind },
+    #[error("malformed protocol JSON frame at line {line}, column {column}")]
+    MalformedJson { line: usize, column: usize },
     #[error("payload size ({actual} bytes) exceeds max_payload_bytes ({max})")]
     PayloadTooLarge { actual: usize, max: usize },
     #[error("JSON nesting depth exceeds max_json_depth ({max})")]
     DepthExceeded { max: usize },
-    #[error("invalid script request: {0}")]
-    InvalidRequest(String),
+    #[error("invalid script request ({0:?})")]
+    InvalidRequest(InvalidRequestCode),
+}
+
+/// Derives the deterministic per-step `request_id` bound to `(execution_id, request_nonce, step_seq)`.
+/// Both parent and worker compute and verify this exact token instead of blindly trusting wire text.
+pub fn expected_step_request_id(execution_id: &str, request_nonce: &str, step_seq: u32) -> String {
+    format!("{}:{}:req:{}", execution_id, request_nonce, step_seq)
 }
 
 /// Request yielded by `export function* main(self, input)` to the parent host.
@@ -48,7 +95,7 @@ impl ScriptRequest {
                 let trimmed = name.trim();
                 if trimmed.is_empty() || name.len() > 128 || name != trimmed {
                     return Err(ProtocolError::InvalidRequest(
-                        "tool name must be a trimmed non-empty string <= 128 bytes".to_string(),
+                        InvalidRequestCode::InvalidToolName,
                     ));
                 }
                 if !name
@@ -56,12 +103,12 @@ impl ScriptRequest {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
                 {
                     return Err(ProtocolError::InvalidRequest(
-                        "tool name contains invalid characters".to_string(),
+                        InvalidRequestCode::InvalidToolName,
                     ));
                 }
                 if !args.is_object() {
                     return Err(ProtocolError::InvalidRequest(
-                        "tool args must be a JSON object".to_string(),
+                        InvalidRequestCode::NonObjectToolArgs,
                     ));
                 }
                 validate_value_bounds(args, limits)?;
@@ -78,6 +125,28 @@ pub struct RecoverableErrorPayload {
     pub code: String,
     pub message: String,
     pub retryable: bool,
+}
+
+impl RecoverableErrorPayload {
+    pub fn validate(&self, limits: &ScriptLimits) -> Result<(), ProtocolError> {
+        if self.code.is_empty() || self.code.len() > 128 {
+            return Err(ProtocolError::PayloadTooLarge {
+                actual: self.code.len(),
+                max: 128,
+            });
+        }
+        let encoded = serde_json::to_vec(self).map_err(|e| ProtocolError::MalformedJson {
+            line: e.line(),
+            column: e.column(),
+        })?;
+        if encoded.len() > limits.max_payload_bytes {
+            return Err(ProtocolError::PayloadTooLarge {
+                actual: encoded.len(),
+                max: limits.max_payload_bytes,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -113,6 +182,7 @@ pub enum HostToWorkerFrame {
     },
     StartTurn {
         execution_id: String,
+        request_nonce: String,
         source: String,
         input: Value,
         limits: ScriptLimits,
@@ -145,7 +215,7 @@ pub enum WorkerToHostFrame {
     CandidateInvalid {
         request_id: String,
         kind: WorkerFailureKind,
-        detail: String,
+        code: ScriptDiagnosticCode,
     },
     Yielded {
         execution_id: String,
@@ -172,7 +242,7 @@ pub enum WorkerToHostFrame {
         execution_id: Option<String>,
         worker_pid: u32,
         kind: WorkerFailureKind,
-        detail: String,
+        code: ScriptDiagnosticCode,
         cumulative_js_us: u64,
     },
 }
@@ -202,7 +272,10 @@ pub fn check_json_depth(val: &Value, max_depth: usize) -> Result<(), ProtocolErr
 
 pub fn validate_value_bounds(val: &Value, limits: &ScriptLimits) -> Result<usize, ProtocolError> {
     check_json_depth(val, limits.max_json_depth)?;
-    let bytes = serde_json::to_vec(val).map_err(|e| ProtocolError::MalformedJson(e.to_string()))?;
+    let bytes = serde_json::to_vec(val).map_err(|e| ProtocolError::MalformedJson {
+        line: e.line(),
+        column: e.column(),
+    })?;
     if bytes.len() > limits.max_payload_bytes {
         return Err(ProtocolError::PayloadTooLarge {
             actual: bytes.len(),
@@ -212,31 +285,42 @@ pub fn validate_value_bounds(val: &Value, limits: &ScriptLimits) -> Result<usize
     Ok(bytes.len())
 }
 
-/// Writes a 4-byte big-endian length-prefixed JSON frame, rejecting oversized frames before I/O.
-pub fn write_bounded_frame<W: Write, T: Serialize>(
-    writer: &mut W,
+/// Encodes a 4-byte big-endian length-prefixed JSON frame into a `Vec<u8>`, enforcing `max_frame_bytes`.
+pub fn encode_bounded_frame<T: Serialize>(
     frame: &T,
     max_frame_bytes: usize,
-) -> Result<usize, ProtocolError> {
-    let payload =
-        serde_json::to_vec(frame).map_err(|e| ProtocolError::MalformedJson(e.to_string()))?;
+) -> Result<Vec<u8>, ProtocolError> {
+    let payload = serde_json::to_vec(frame).map_err(|e| ProtocolError::MalformedJson {
+        line: e.line(),
+        column: e.column(),
+    })?;
     if payload.is_empty() || payload.len() > max_frame_bytes || payload.len() > u32::MAX as usize {
         return Err(ProtocolError::FrameSizeOutOfBounds {
             length: payload.len(),
             max: max_frame_bytes,
         });
     }
-    let header = (payload.len() as u32).to_be_bytes();
+    let mut wire = Vec::with_capacity(4 + payload.len());
+    wire.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    wire.extend_from_slice(&payload);
+    Ok(wire)
+}
+
+/// Writes a 4-byte big-endian length-prefixed JSON frame synchronously (used inside worker stdout).
+pub fn write_bounded_frame<W: Write, T: Serialize>(
+    writer: &mut W,
+    frame: &T,
+    max_frame_bytes: usize,
+) -> Result<usize, ProtocolError> {
+    let wire = encode_bounded_frame(frame, max_frame_bytes)?;
+    let payload_len = wire.len() - 4;
     writer
-        .write_all(&header)
-        .map_err(|e| ProtocolError::Io(e.to_string()))?;
-    writer
-        .write_all(&payload)
-        .map_err(|e| ProtocolError::Io(e.to_string()))?;
+        .write_all(&wire)
+        .map_err(|e| ProtocolError::Io { kind: e.kind() })?;
     writer
         .flush()
-        .map_err(|e| ProtocolError::Io(e.to_string()))?;
-    Ok(payload.len())
+        .map_err(|e| ProtocolError::Io { kind: e.kind() })?;
+    Ok(payload_len)
 }
 
 /// Reads a 4-byte big-endian length-prefixed JSON frame, checking length BEFORE buffer allocation.
@@ -250,7 +334,7 @@ pub fn read_bounded_frame<R: Read, T: DeserializeOwned>(
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
             return Err(ProtocolError::UnexpectedEof);
         }
-        Err(e) => return Err(ProtocolError::Io(e.to_string())),
+        Err(e) => return Err(ProtocolError::Io { kind: e.kind() }),
     }
 
     let len = u32::from_be_bytes(header) as usize;
@@ -264,10 +348,13 @@ pub fn read_bounded_frame<R: Read, T: DeserializeOwned>(
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).map_err(|e| match e.kind() {
         io::ErrorKind::UnexpectedEof => ProtocolError::UnexpectedEof,
-        _ => ProtocolError::Io(e.to_string()),
+        kind => ProtocolError::Io { kind },
     })?;
 
-    serde_json::from_slice(&buf).map_err(|e| ProtocolError::MalformedJson(e.to_string()))
+    serde_json::from_slice(&buf).map_err(|e| ProtocolError::MalformedJson {
+        line: e.line(),
+        column: e.column(),
+    })
 }
 
 #[cfg(test)]
