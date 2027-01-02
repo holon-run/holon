@@ -4247,9 +4247,65 @@
               "sealed_id_cleanup": {
                 "description": "All local projections cleared for the sealed ID, across observers and incarnations.",
                 "properties": {
+                  "agent_bootstraps": {
+                    "default": 0,
+                    "description": "`agent_bootstraps` rows queued for permanent deletion (#6083).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "agent_capability_policy_records": {
+                    "default": 0,
+                    "description": "`agent_capability_policy_records` rows across revisions queued for\n permanent deletion (#6083).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "agent_capability_policy_rules": {
+                    "default": 0,
+                    "description": "`agent_capability_policy_rules` rows across revisions queued for\n permanent deletion (#6083).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "agent_durability_records": {
+                    "default": 0,
+                    "description": "`agent_durability_records` rows across revisions queued for\n permanent deletion (#6083).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "agent_lifecycle_attachment_records": {
+                    "default": 0,
+                    "description": "`agent_lifecycle_attachment_records` rows across revisions queued for\n permanent deletion (#6083).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "agent_message_policy_records": {
+                    "default": 0,
+                    "description": "`agent_message_policy_records` rows across revisions queued for\n permanent deletion (#6083).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "agent_message_policy_rules": {
+                    "default": 0,
+                    "description": "`agent_message_policy_rules` rows across revisions queued for\n permanent deletion (#6083).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
                   "agent_recreated_audits": {
                     "default": 0,
                     "description": "Target-scoped (`audit_events.agent_id = <agent_id>`) `agent_recreated`\n rows across incarnations queued for permanent deletion (#6047).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "agent_states": {
+                    "default": 0,
+                    "description": "Passive `agent_states` rows (`status = stopped`, no active execution,\n wake, or unarchived worktree binding) queued for permanent deletion (#6083).",
                     "format": "uint64",
                     "minimum": 0,
                     "type": "integer"
@@ -4288,6 +4344,11 @@
                     "description": "True when one or more target-scoped lifecycle `audit_events` rows will\n be permanently deleted without payload archival.",
                     "type": "boolean"
                   },
+                  "irreversible_state_and_policy_erasure": {
+                    "default": false,
+                    "description": "True when one or more passive canonical state/policy rows will be\n permanently deleted without payload archival (#6083).",
+                    "type": "boolean"
+                  },
                   "notifications": {
                     "format": "uint64",
                     "minimum": 0,
@@ -4297,6 +4358,13 @@
                     "format": "uint64",
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "state_and_policy_erasure_notice": {
+                    "description": "Explicit warning when passive canonical state/policy rows will be\n permanently erased; only the sanitized host-scoped summary survives commit (#6083).",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -9444,9 +9512,65 @@
               "sealed_id_cleanup": {
                 "description": "All local projections cleared for the sealed ID, across observers and incarnations.",
                 "properties": {
+                  "agent_bootstraps": {
+                    "default": 0,
+                    "description": "`agent_bootstraps` rows queued for permanent deletion (#6083).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "agent_capability_policy_records": {
+                    "default": 0,
+                    "description": "`agent_capability_policy_records` rows across revisions queued for\n permanent deletion (#6083).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "agent_capability_policy_rules": {
+                    "default": 0,
+                    "description": "`agent_capability_policy_rules` rows across revisions queued for\n permanent deletion (#6083).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "agent_durability_records": {
+                    "default": 0,
+                    "description": "`agent_durability_records` rows across revisions queued for\n permanent deletion (#6083).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "agent_lifecycle_attachment_records": {
+                    "default": 0,
+                    "description": "`agent_lifecycle_attachment_records` rows across revisions queued for\n permanent deletion (#6083).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "agent_message_policy_records": {
+                    "default": 0,
+                    "description": "`agent_message_policy_records` rows across revisions queued for\n permanent deletion (#6083).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "agent_message_policy_rules": {
+                    "default": 0,
+                    "description": "`agent_message_policy_rules` rows across revisions queued for\n permanent deletion (#6083).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
                   "agent_recreated_audits": {
                     "default": 0,
                     "description": "Target-scoped (`audit_events.agent_id = <agent_id>`) `agent_recreated`\n rows across incarnations queued for permanent deletion (#6047).",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "agent_states": {
+                    "default": 0,
+                    "description": "Passive `agent_states` rows (`status = stopped`, no active execution,\n wake, or unarchived worktree binding) queued for permanent deletion (#6083).",
                     "format": "uint64",
                     "minimum": 0,
                     "type": "integer"
@@ -9485,6 +9609,11 @@
                     "description": "True when one or more target-scoped lifecycle `audit_events` rows will\n be permanently deleted without payload archival.",
                     "type": "boolean"
                   },
+                  "irreversible_state_and_policy_erasure": {
+                    "default": false,
+                    "description": "True when one or more passive canonical state/policy rows will be\n permanently deleted without payload archival (#6083).",
+                    "type": "boolean"
+                  },
                   "notifications": {
                     "format": "uint64",
                     "minimum": 0,
@@ -9494,6 +9623,13 @@
                     "format": "uint64",
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "state_and_policy_erasure_notice": {
+                    "description": "Explicit warning when passive canonical state/policy rows will be\n permanently erased; only the sanitized host-scoped summary survives commit (#6083).",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   }
                 },
                 "required": [
@@ -37781,9 +37917,65 @@
                   "sealed_id_cleanup": {
                     "description": "All local projections cleared for the sealed ID, across observers and incarnations.",
                     "properties": {
+                      "agent_bootstraps": {
+                        "default": 0,
+                        "description": "`agent_bootstraps` rows queued for permanent deletion (#6083).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "agent_capability_policy_records": {
+                        "default": 0,
+                        "description": "`agent_capability_policy_records` rows across revisions queued for\n permanent deletion (#6083).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "agent_capability_policy_rules": {
+                        "default": 0,
+                        "description": "`agent_capability_policy_rules` rows across revisions queued for\n permanent deletion (#6083).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "agent_durability_records": {
+                        "default": 0,
+                        "description": "`agent_durability_records` rows across revisions queued for\n permanent deletion (#6083).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "agent_lifecycle_attachment_records": {
+                        "default": 0,
+                        "description": "`agent_lifecycle_attachment_records` rows across revisions queued for\n permanent deletion (#6083).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "agent_message_policy_records": {
+                        "default": 0,
+                        "description": "`agent_message_policy_records` rows across revisions queued for\n permanent deletion (#6083).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "agent_message_policy_rules": {
+                        "default": 0,
+                        "description": "`agent_message_policy_rules` rows across revisions queued for\n permanent deletion (#6083).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
                       "agent_recreated_audits": {
                         "default": 0,
                         "description": "Target-scoped (`audit_events.agent_id = <agent_id>`) `agent_recreated`\n rows across incarnations queued for permanent deletion (#6047).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "agent_states": {
+                        "default": 0,
+                        "description": "Passive `agent_states` rows (`status = stopped`, no active execution,\n wake, or unarchived worktree binding) queued for permanent deletion (#6083).",
                         "format": "uint64",
                         "minimum": 0,
                         "type": "integer"
@@ -37822,6 +38014,11 @@
                         "description": "True when one or more target-scoped lifecycle `audit_events` rows will\n be permanently deleted without payload archival.",
                         "type": "boolean"
                       },
+                      "irreversible_state_and_policy_erasure": {
+                        "default": false,
+                        "description": "True when one or more passive canonical state/policy rows will be\n permanently deleted without payload archival (#6083).",
+                        "type": "boolean"
+                      },
                       "notifications": {
                         "format": "uint64",
                         "minimum": 0,
@@ -37831,6 +38028,13 @@
                         "format": "uint64",
                         "minimum": 0,
                         "type": "integer"
+                      },
+                      "state_and_policy_erasure_notice": {
+                        "description": "Explicit warning when passive canonical state/policy rows will be\n permanently erased; only the sanitized host-scoped summary survives commit (#6083).",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
                       }
                     },
                     "required": [

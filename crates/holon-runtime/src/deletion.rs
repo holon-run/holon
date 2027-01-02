@@ -1229,12 +1229,22 @@ impl RuntimeHost {
             });
         let mut recovery_failure: Option<(anyhow::Error, bool)> = None;
         if !resume && !active_reverify {
+            let _ =
+                crate::runtime_db::agent_deletion_repair::rehome_proven_post_purge_target_audits(
+                    self.runtime_db(),
+                    &agent_id,
+                )?;
+            let has_command_leases = job
+                .force_delete_audit
+                .as_ref()
+                .is_some_and(|audit| !audit.command_leases.is_empty());
             use crate::runtime_db::agent_deletion_cleanup::DeletionPhaseRecoveryCheck;
             match crate::runtime_db::agent_deletion_cleanup::check_deletion_phase_recovery(
                 self.runtime_db(),
                 &agent_id,
                 job.phase,
                 job.mode,
+                has_command_leases,
             ) {
                 Ok(DeletionPhaseRecoveryCheck::Ready) => {}
                 Ok(DeletionPhaseRecoveryCheck::LegacyRestartRequired { reason }) => {
@@ -1386,7 +1396,24 @@ impl RuntimeHost {
                     if let Some(finalized_job) = finalized_job {
                         job = finalized_job;
                     }
-                    // Advance to next phase.
+                    // Advance to next phase (fast-forwarding past Quiesce..=Archive
+                    // if Fence just finished on an already-purged incarnation).
+                    if *phase == AgentDeletionPhase::Fence {
+                        if let Ok(
+                            crate::runtime_db::agent_deletion_cleanup::DeletionPhaseRecoveryCheck::ResumeAtIndex { .. },
+                        ) = crate::runtime_db::agent_deletion_cleanup::check_deletion_phase_recovery(
+                            self.runtime_db(),
+                            &agent_id,
+                            AgentDeletionPhase::Quiesce,
+                            job.mode,
+                            false,
+                        ) {
+                            job.phase = AgentDeletionPhase::Index;
+                            job.updated_at = Utc::now();
+                            self.runtime_db().agent_deletions().update(&job)?;
+                            continue;
+                        }
+                    }
                     if let Some(next) = phase.next() {
                         job.phase = next;
                         job.updated_at = Utc::now();
@@ -1692,12 +1719,6 @@ impl RuntimeHost {
                 .await?;
         }
 
-        let storage = if self.agent_data_dir(agent_id).exists() {
-            self.agent_storage(agent_id).ok()
-        } else {
-            None
-        };
-
         let now = Utc::now();
 
         // Safe cleanup must not enter the destructive per-Task cancellation path.
@@ -1728,9 +1749,12 @@ impl RuntimeHost {
             now,
         )?;
 
-        // Emit audit event via storage if available.
-        if let Some(storage) = storage {
-            let _ = storage.append_event(&AuditEvent::legacy(
+        // Attribute deletion control-plane quiescence audit to host scope
+        // (`agent_id = None`) so the deletion pipeline itself never appends new
+        // private per-agent `audit_events` rows.
+        let _ = self.runtime_db().audit_events().append(
+            None,
+            &AuditEvent::legacy(
                 "deletion_quiesce",
                 serde_json::json!({
                     "agent_id": agent_id,
@@ -1738,8 +1762,8 @@ impl RuntimeHost {
                     "waits_cancelled": waits_count,
                     "execution_settled": true,
                 }),
-            ));
-        }
+            ),
+        );
 
         Ok(())
     }

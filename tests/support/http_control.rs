@@ -1422,15 +1422,41 @@ pub async fn control_agent_create_admits_cleanup_repair_when_proof_is_missing() 
         .json(&serde_json::json!({}))
         .send()
         .await?;
-    wait_until_async_for(Duration::from_secs(15), || {
+    let wait_for_completed_deletion = |stage: &'static str| {
         let client = client.clone();
         let url = format!("{base}/api/control/agents/repair-reborn-http/delete-status");
         async move {
-            let status: serde_json::Value = client.get(url).send().await?.json().await?;
-            Ok(status["job"]["status"] == serde_json::json!("completed"))
+            let last_status = std::sync::Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
+            let last_for_poll = last_status.clone();
+            let poll_res = wait_until_async_for(Duration::from_secs(15), || {
+                let client = client.clone();
+                let url = url.clone();
+                let last_for_poll = last_for_poll.clone();
+                async move {
+                    let status: serde_json::Value = client.get(url).send().await?.json().await?;
+                    *last_for_poll.lock().unwrap() = status.clone();
+                    let job_status = &status["job"]["status"];
+                    if job_status == "needs_attention" || job_status == "quarantined" {
+                        anyhow::bail!(
+                            "deletion stopped during {stage}: {}",
+                            serde_json::to_string(&status).unwrap_or_default()
+                        );
+                    }
+                    Ok(job_status == "completed")
+                }
+            })
+            .await;
+            if let Err(err) = poll_res {
+                let snapshot = last_status.lock().unwrap().clone();
+                return Err(err.context(format!(
+                    "waiting for completed deletion at stage `{stage}`; last delete-status: {snapshot}"
+                )));
+            }
+            Ok(())
         }
-    })
-    .await?;
+    };
+
+    wait_for_completed_deletion("initial_delete").await?;
 
     // Simulate a legacy completed job whose proof was lost after the job
     // completed. Recreate must admit a cleanup repair instead of attempting
@@ -1459,15 +1485,7 @@ pub async fn control_agent_create_admits_cleanup_repair_when_proof_is_missing() 
         .as_str()
         .is_some_and(|hint| hint.contains("retry creating the agent")));
 
-    wait_until_async_for(Duration::from_secs(15), || {
-        let client = client.clone();
-        let url = format!("{base}/api/control/agents/repair-reborn-http/delete-status");
-        async move {
-            let status: serde_json::Value = client.get(url).send().await?.json().await?;
-            Ok(status["job"]["status"] == serde_json::json!("completed"))
-        }
-    })
-    .await?;
+    wait_for_completed_deletion("recreation_cleanup_repair").await?;
 
     let recreated: serde_json::Value = client
         .post(format!(

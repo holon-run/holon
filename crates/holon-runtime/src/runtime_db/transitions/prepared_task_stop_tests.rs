@@ -525,8 +525,9 @@ fn prepared_stop_child_is_only_original_readonly_scope_including_deleted_and_nev
             f.db.agent_identities().latest(&child.agent_id)?,
             Some(retired.clone())
         );
+        f.db.agent_states()
+            .upsert_for_fixture(&AgentState::new(&child.agent_id))?;
         f.db.transaction(|tx| {
-            upsert_agent_state_tx(tx,&AgentState::new(&child.agent_id))?;
             // Explicit poison: a readonly witness must never decode child State.
             tx.execute("UPDATE agent_states SET payload_json='not-json-child-State' WHERE agent_id=?1",[&child.agent_id])?;
             match corruption {

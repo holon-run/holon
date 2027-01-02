@@ -5869,11 +5869,66 @@ export interface components {
                 sealed_id_cleanup?: {
                     /**
                      * Format: uint64
+                     * @description `agent_bootstraps` rows queued for permanent deletion (#6083).
+                     * @default 0
+                     */
+                    agent_bootstraps: number;
+                    /**
+                     * Format: uint64
+                     * @description `agent_capability_policy_records` rows across revisions queued for
+                     *      permanent deletion (#6083).
+                     * @default 0
+                     */
+                    agent_capability_policy_records: number;
+                    /**
+                     * Format: uint64
+                     * @description `agent_capability_policy_rules` rows across revisions queued for
+                     *      permanent deletion (#6083).
+                     * @default 0
+                     */
+                    agent_capability_policy_rules: number;
+                    /**
+                     * Format: uint64
+                     * @description `agent_durability_records` rows across revisions queued for
+                     *      permanent deletion (#6083).
+                     * @default 0
+                     */
+                    agent_durability_records: number;
+                    /**
+                     * Format: uint64
+                     * @description `agent_lifecycle_attachment_records` rows across revisions queued for
+                     *      permanent deletion (#6083).
+                     * @default 0
+                     */
+                    agent_lifecycle_attachment_records: number;
+                    /**
+                     * Format: uint64
+                     * @description `agent_message_policy_records` rows across revisions queued for
+                     *      permanent deletion (#6083).
+                     * @default 0
+                     */
+                    agent_message_policy_records: number;
+                    /**
+                     * Format: uint64
+                     * @description `agent_message_policy_rules` rows across revisions queued for
+                     *      permanent deletion (#6083).
+                     * @default 0
+                     */
+                    agent_message_policy_rules: number;
+                    /**
+                     * Format: uint64
                      * @description Target-scoped (`audit_events.agent_id = <agent_id>`) `agent_recreated`
                      *      rows across incarnations queued for permanent deletion (#6047).
                      * @default 0
                      */
                     agent_recreated_audits: number;
+                    /**
+                     * Format: uint64
+                     * @description Passive `agent_states` rows (`status = stopped`, no active execution,
+                     *      wake, or unarchived worktree binding) queued for permanent deletion (#6083).
+                     * @default 0
+                     */
+                    agent_states: number;
                     /**
                      * @description Explicit warning when target-scoped lifecycle `audit_events` rows will
                      *      be permanently erased; only the sanitized host-scoped summary survives commit.
@@ -5898,10 +5953,21 @@ export interface components {
                      * @default false
                      */
                     irreversible_audit_erasure: boolean;
+                    /**
+                     * @description True when one or more passive canonical state/policy rows will be
+                     *      permanently deleted without payload archival (#6083).
+                     * @default false
+                     */
+                    irreversible_state_and_policy_erasure: boolean;
                     /** Format: uint64 */
                     notifications: number;
                     /** Format: uint64 */
                     read_cursors: number;
+                    /**
+                     * @description Explicit warning when passive canonical state/policy rows will be
+                     *      permanently erased; only the sanitized host-scoped summary survives commit (#6083).
+                     */
+                    state_and_policy_erasure_notice?: string | null;
                 } | null;
                 /** @enum {string} */
                 state: "history_limbo";
@@ -7427,11 +7493,66 @@ export interface components {
                 sealed_id_cleanup?: {
                     /**
                      * Format: uint64
+                     * @description `agent_bootstraps` rows queued for permanent deletion (#6083).
+                     * @default 0
+                     */
+                    agent_bootstraps: number;
+                    /**
+                     * Format: uint64
+                     * @description `agent_capability_policy_records` rows across revisions queued for
+                     *      permanent deletion (#6083).
+                     * @default 0
+                     */
+                    agent_capability_policy_records: number;
+                    /**
+                     * Format: uint64
+                     * @description `agent_capability_policy_rules` rows across revisions queued for
+                     *      permanent deletion (#6083).
+                     * @default 0
+                     */
+                    agent_capability_policy_rules: number;
+                    /**
+                     * Format: uint64
+                     * @description `agent_durability_records` rows across revisions queued for
+                     *      permanent deletion (#6083).
+                     * @default 0
+                     */
+                    agent_durability_records: number;
+                    /**
+                     * Format: uint64
+                     * @description `agent_lifecycle_attachment_records` rows across revisions queued for
+                     *      permanent deletion (#6083).
+                     * @default 0
+                     */
+                    agent_lifecycle_attachment_records: number;
+                    /**
+                     * Format: uint64
+                     * @description `agent_message_policy_records` rows across revisions queued for
+                     *      permanent deletion (#6083).
+                     * @default 0
+                     */
+                    agent_message_policy_records: number;
+                    /**
+                     * Format: uint64
+                     * @description `agent_message_policy_rules` rows across revisions queued for
+                     *      permanent deletion (#6083).
+                     * @default 0
+                     */
+                    agent_message_policy_rules: number;
+                    /**
+                     * Format: uint64
                      * @description Target-scoped (`audit_events.agent_id = <agent_id>`) `agent_recreated`
                      *      rows across incarnations queued for permanent deletion (#6047).
                      * @default 0
                      */
                     agent_recreated_audits: number;
+                    /**
+                     * Format: uint64
+                     * @description Passive `agent_states` rows (`status = stopped`, no active execution,
+                     *      wake, or unarchived worktree binding) queued for permanent deletion (#6083).
+                     * @default 0
+                     */
+                    agent_states: number;
                     /**
                      * @description Explicit warning when target-scoped lifecycle `audit_events` rows will
                      *      be permanently erased; only the sanitized host-scoped summary survives commit.
@@ -7456,10 +7577,21 @@ export interface components {
                      * @default false
                      */
                     irreversible_audit_erasure: boolean;
+                    /**
+                     * @description True when one or more passive canonical state/policy rows will be
+                     *      permanently deleted without payload archival (#6083).
+                     * @default false
+                     */
+                    irreversible_state_and_policy_erasure: boolean;
                     /** Format: uint64 */
                     notifications: number;
                     /** Format: uint64 */
                     read_cursors: number;
+                    /**
+                     * @description Explicit warning when passive canonical state/policy rows will be
+                     *      permanently erased; only the sanitized host-scoped summary survives commit (#6083).
+                     */
+                    state_and_policy_erasure_notice?: string | null;
                 } | null;
                 /** @enum {string} */
                 state: "history_limbo";
@@ -15681,11 +15813,66 @@ export interface components {
                     sealed_id_cleanup?: {
                         /**
                          * Format: uint64
+                         * @description `agent_bootstraps` rows queued for permanent deletion (#6083).
+                         * @default 0
+                         */
+                        agent_bootstraps: number;
+                        /**
+                         * Format: uint64
+                         * @description `agent_capability_policy_records` rows across revisions queued for
+                         *      permanent deletion (#6083).
+                         * @default 0
+                         */
+                        agent_capability_policy_records: number;
+                        /**
+                         * Format: uint64
+                         * @description `agent_capability_policy_rules` rows across revisions queued for
+                         *      permanent deletion (#6083).
+                         * @default 0
+                         */
+                        agent_capability_policy_rules: number;
+                        /**
+                         * Format: uint64
+                         * @description `agent_durability_records` rows across revisions queued for
+                         *      permanent deletion (#6083).
+                         * @default 0
+                         */
+                        agent_durability_records: number;
+                        /**
+                         * Format: uint64
+                         * @description `agent_lifecycle_attachment_records` rows across revisions queued for
+                         *      permanent deletion (#6083).
+                         * @default 0
+                         */
+                        agent_lifecycle_attachment_records: number;
+                        /**
+                         * Format: uint64
+                         * @description `agent_message_policy_records` rows across revisions queued for
+                         *      permanent deletion (#6083).
+                         * @default 0
+                         */
+                        agent_message_policy_records: number;
+                        /**
+                         * Format: uint64
+                         * @description `agent_message_policy_rules` rows across revisions queued for
+                         *      permanent deletion (#6083).
+                         * @default 0
+                         */
+                        agent_message_policy_rules: number;
+                        /**
+                         * Format: uint64
                          * @description Target-scoped (`audit_events.agent_id = <agent_id>`) `agent_recreated`
                          *      rows across incarnations queued for permanent deletion (#6047).
                          * @default 0
                          */
                         agent_recreated_audits: number;
+                        /**
+                         * Format: uint64
+                         * @description Passive `agent_states` rows (`status = stopped`, no active execution,
+                         *      wake, or unarchived worktree binding) queued for permanent deletion (#6083).
+                         * @default 0
+                         */
+                        agent_states: number;
                         /**
                          * @description Explicit warning when target-scoped lifecycle `audit_events` rows will
                          *      be permanently erased; only the sanitized host-scoped summary survives commit.
@@ -15710,10 +15897,21 @@ export interface components {
                          * @default false
                          */
                         irreversible_audit_erasure: boolean;
+                        /**
+                         * @description True when one or more passive canonical state/policy rows will be
+                         *      permanently deleted without payload archival (#6083).
+                         * @default false
+                         */
+                        irreversible_state_and_policy_erasure: boolean;
                         /** Format: uint64 */
                         notifications: number;
                         /** Format: uint64 */
                         read_cursors: number;
+                        /**
+                         * @description Explicit warning when passive canonical state/policy rows will be
+                         *      permanently erased; only the sanitized host-scoped summary survives commit (#6083).
+                         */
+                        state_and_policy_erasure_notice?: string | null;
                     } | null;
                     /** @enum {string} */
                     state: "history_limbo";
