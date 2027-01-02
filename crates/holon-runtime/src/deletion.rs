@@ -1340,7 +1340,17 @@ impl RuntimeHost {
                 continue;
             }
 
-            let result = if resume && *phase == AgentDeletionPhase::Workspace {
+            #[cfg(any(test, feature = "http-test-support"))]
+            let hook_result = match self.current_deletion_coordinator_phase_hook() {
+                Some(hook) => hook.on_phase(&agent_id, *phase).await,
+                None => Ok(()),
+            };
+            #[cfg(not(any(test, feature = "http-test-support")))]
+            let hook_result: Result<()> = Ok(());
+
+            let result = if let Err(err) = hook_result {
+                Err(err)
+            } else if resume && *phase == AgentDeletionPhase::Workspace {
                 match self.consume_workspace_resume(&job).await {
                     Ok(advanced) => {
                         // Consumption and the Workspace checkpoint committed together.

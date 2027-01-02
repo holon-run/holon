@@ -545,6 +545,10 @@ impl RuntimeHost {
                 #[cfg(any(test, feature = "http-test-support"))]
                 parent_deletion_admission_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "http-test-support"))]
+                public_deletion_test_hook: Mutex::new(None),
+                #[cfg(any(test, feature = "http-test-support"))]
+                deletion_coordinator_phase_hook: Mutex::new(None),
+                #[cfg(any(test, feature = "http-test-support"))]
                 promote_before_commit_fault: AtomicBool::new(false),
                 #[cfg(any(test, feature = "http-test-support"))]
                 force_delete_fail_audit_once: std::sync::atomic::AtomicBool::new(false),

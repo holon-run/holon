@@ -1028,3 +1028,210 @@ async fn new_client_refuses_shared_write_when_capability_false_or_status_missing
     );
     server.abort();
 }
+
+#[test]
+fn local_http_error_captures_request_id_and_formats_redacted_deletion_diagnostics() {
+    let body = r#"{"ok":false,"error":"SELECT * FROM secret WHERE p='/var/secret/db' Bearer sk-123","code":"runtime_db_error","domain":"storage","retryable":false,"context":{"actor":"control_request","operation":"deletion_response.resource_counts","deletion_stage":"read_after_submit","phase":"read_after_submit","deletion_accepted":"accepted","persistence_certainty":"unknown","sqlite_code_status":"missing","error_category":"runtime_internal","sql":"SELECT secret"}}"#;
+    let raw_http = format!(
+        "HTTP/1.1 500 Internal Server Error\r\n\
+         Content-Type: application/json\r\n\
+         x-request-id: req_delete_attr_01\r\n\
+         Content-Length: {}\r\n\
+         \r\n\
+         {body}",
+        body.len()
+    );
+
+    let parsed =
+        crate::parse_http_response_strict(raw_http.as_bytes()).expect("parse strict HTTP/1.1");
+    assert_eq!(parsed.request_id.as_deref(), Some("req_delete_attr_01"));
+
+    let err = crate::decode_or_error_with_request_id(
+        parsed.status_code,
+        parsed.body,
+        "/api/control/agents/reborn-cli",
+        parsed.request_id,
+    )
+    .expect_err("500 must return LocalHttpError");
+    let http_err = err.downcast_ref::<LocalHttpError>().unwrap();
+    assert_eq!(http_err.request_id.as_deref(), Some("req_delete_attr_01"));
+
+    let diag = http_err.format_sanitized_deletion_diagnostics(
+        "agent_deletion.delete_request",
+        "unknown",
+        "unknown",
+    );
+    assert!(diag.contains("request_id=req_delete_attr_01"), "{diag}");
+    assert!(
+        diag.contains("operation=deletion_response.resource_counts"),
+        "{diag}"
+    );
+    assert!(diag.contains("deletion_stage=read_after_submit"), "{diag}");
+    assert!(diag.contains("deletion_accepted=accepted"), "{diag}");
+    assert!(diag.contains("persistence_certainty=unknown"), "{diag}");
+    assert!(diag.contains("sqlite_code_status=missing"), "{diag}");
+    assert!(!diag.contains("sqlite_code="), "{diag}");
+    assert!(diag.contains("error_category=runtime_internal"), "{diag}");
+
+    let sanitized_display = http_err
+        .with_sanitized_public_deletion_display()
+        .to_string();
+    assert!(
+        sanitized_display.contains("runtime database operation failed [runtime_db_error]"),
+        "{sanitized_display}"
+    );
+    for output in [&diag, &sanitized_display] {
+        for forbidden in ["SELECT", "/var/secret", "Bearer", "sk-123"] {
+            assert!(
+                !output.contains(forbidden),
+                "output leaked {forbidden:?}: {output}"
+            );
+        }
+    }
+
+    // Known error codes preserve static messages and context-consistent static recovery
+    // guidance while dropping poisoned server-provided message/hint strings.
+    // 1. Pre-acceptance / unknown-acceptance codes:
+    for (known_code, accepted_ctx, certainty_ctx, expected_msg, expected_hint) in [
+        (
+            "runtime_db_outcome_unknown",
+            "unknown",
+            "indeterminate",
+            "runtime database operation outcome is unknown",
+            "reconcile whether the operation already took effect before resubmitting",
+        ),
+        (
+            "runtime_db_locked",
+            "unknown",
+            "indeterminate",
+            "runtime database is locked",
+            "inspect the original operation's transaction outcome before retrying",
+        ),
+        (
+            "agent_reconciliation_pending",
+            "not_accepted",
+            "definitely_not_committed",
+            "target agent is awaiting reconciliation of a prior mutation",
+            "retry after reconciliation completes",
+        ),
+        (
+            "runtime_db_busy",
+            "not_accepted",
+            "definitely_not_committed",
+            "runtime database is temporarily busy",
+            "retry the operation after the confirmed rollback",
+        ),
+        (
+            "runtime_db_busy",
+            "unknown",
+            "unknown",
+            "runtime database is temporarily busy",
+            "inspect current deletion status before retrying",
+        ),
+    ] {
+        let mut known_err = http_err.clone();
+        known_err.code = Some(known_code.to_owned());
+        known_err
+            .context
+            .insert("deletion_accepted".into(), accepted_ctx.to_owned());
+        known_err.context.remove("commit_state");
+        known_err
+            .context
+            .insert("persistence_certainty".into(), certainty_ctx.to_owned());
+        known_err.message = "SELECT * FROM /var/secret/msg.db Bearer sk-msg-99".into();
+        known_err.hint = Some("inspect /var/secret/hint.db with Bearer sk-hint-99".into());
+        let rendered = known_err
+            .with_sanitized_public_deletion_display()
+            .to_string();
+        assert!(rendered.contains(expected_msg), "{rendered}");
+        assert!(rendered.contains(&format!("[{known_code}]")), "{rendered}");
+        assert!(
+            rendered.contains(&format!("Hint: {expected_hint}")),
+            "{rendered}"
+        );
+        if !(accepted_ctx == "not_accepted" && certainty_ctx == "definitely_not_committed") {
+            assert!(!rendered.contains("confirmed rollback"), "{rendered}");
+        }
+        for forbidden in ["/var/secret", "Bearer", "sk-msg-99", "sk-hint-99"] {
+            assert!(!rendered.contains(forbidden), "{rendered}");
+        }
+    }
+
+    // 2. Post-acceptance `read_after_submit` reader timeout (`runtime_db_busy` with
+    //    `deletion_accepted=accepted`, `commit_state=committed`, `persistence_certainty=unknown`)
+    //    MUST NOT claim a rollback occurred or instruct the operator to retry/resubmit.
+    let mut accepted_busy_err = http_err.clone();
+    accepted_busy_err.code = Some("runtime_db_busy".into());
+    accepted_busy_err.retryable = Some(true);
+    accepted_busy_err
+        .context
+        .insert("deletion_stage".into(), "read_after_submit".into());
+    accepted_busy_err
+        .context
+        .insert("deletion_accepted".into(), "accepted".into());
+    accepted_busy_err
+        .context
+        .insert("commit_state".into(), "committed".into());
+    accepted_busy_err
+        .context
+        .insert("persistence_certainty".into(), "unknown".into());
+    let accepted_busy_display = accepted_busy_err
+        .with_sanitized_public_deletion_display()
+        .to_string();
+    assert!(
+        accepted_busy_display.contains("runtime database is temporarily busy [runtime_db_busy]"),
+        "{accepted_busy_display}"
+    );
+    assert!(
+        accepted_busy_display
+            .contains("Hint: inspect current deletion status; deletion was already accepted"),
+        "{accepted_busy_display}"
+    );
+    for misleading in ["rollback", "retry", "resubmit"] {
+        assert!(
+            !accepted_busy_display
+                .to_ascii_lowercase()
+                .contains(misleading),
+            "accepted deletion display must not contain {misleading:?}: {accepted_busy_display}"
+        );
+    }
+
+    // Poisoned / unrecognized server-controlled `code` values (both multi-word SQL/path
+    // payloads and single-token credential strings) are dropped from `code_suffix()` and
+    // normalized to `code=unknown` in `deletion_diagnostics`.
+    for poisoned_code in [
+        "SELECT * FROM /var/secret/code.db Authorization: Bearer sk-code-99",
+        "Bearer:sk-code-token-99",
+    ] {
+        let mut poisoned_err = http_err.clone();
+        poisoned_err.code = Some(poisoned_code.to_owned());
+        let poisoned_display = poisoned_err
+            .with_sanitized_public_deletion_display()
+            .to_string();
+        let poisoned_diag = poisoned_err.format_sanitized_deletion_diagnostics(
+            "agent_deletion.delete_request",
+            "unknown",
+            "unknown",
+        );
+        assert!(
+            poisoned_display.contains("public agent deletion failed"),
+            "{poisoned_display}"
+        );
+        assert!(!poisoned_display.contains('['), "{poisoned_display}");
+        assert!(poisoned_diag.contains("code=unknown"), "{poisoned_diag}");
+        for surface in [&poisoned_display, &poisoned_diag] {
+            for forbidden in [
+                "SELECT",
+                "/var/secret",
+                "Bearer",
+                "sk-code-99",
+                "sk-code-token-99",
+            ] {
+                assert!(
+                    !surface.contains(forbidden),
+                    "poisoned code leaked {forbidden:?}: {surface}"
+                );
+            }
+        }
+    }
+}

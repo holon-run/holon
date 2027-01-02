@@ -2803,7 +2803,32 @@ impl AgentDeletionRepository<'_> {
         cascade_supervised_children: bool,
         archive_root: Option<&std::path::Path>,
     ) -> Result<(AgentIdentityRecord, AgentDeletionJob, bool)> {
-        let result = self.db.transaction(|tx| {
+        self.begin_with_archive_and_hook(
+            agent_id,
+            expected_identity_revision,
+            requested_by,
+            cascade_supervised_children,
+            archive_root,
+            || Ok(()),
+        )
+    }
+
+    pub(crate) fn begin_with_archive_and_hook(
+        &self,
+        agent_id: &str,
+        expected_identity_revision: u64,
+        requested_by: &str,
+        cascade_supervised_children: bool,
+        archive_root: Option<&std::path::Path>,
+        mut in_tx_hook: impl FnMut() -> Result<()>,
+    ) -> Result<(AgentIdentityRecord, AgentDeletionJob, bool)> {
+        let context = holon_storage::write_queue::RuntimeDbWriteContext::sync(
+            "agent_deletion.job_transaction",
+            "agent_deletion_jobs",
+        )
+        .with_agent_id(agent_id);
+        let result = self.db.transaction_with_context(context, |tx| {
+            in_tx_hook()?;
             let (identity, mut job, created) = ensure_agent_deletion_tx(
                 tx,
                 &AgentDeletionRequest {

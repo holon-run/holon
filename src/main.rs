@@ -8254,7 +8254,25 @@ async fn handle_agent_delete(
     // silently falls back to the operator delete path.
     let supervised_incarnation =
         if expected_incarnation.is_none() && !cascade_supervised_children && !archive {
-            supervised_child_incarnation(&client, agent_id).await?
+            match supervised_child_incarnation(&client, agent_id).await {
+                Ok(incarnation) => incarnation,
+                Err(err) => {
+                    if let Some(http_err) = err.downcast_ref::<LocalHttpError>() {
+                        if http_err.carries_public_deletion_diagnostics() {
+                            eprintln!(
+                                "deletion_diagnostics: {}",
+                                http_err.format_sanitized_deletion_diagnostics(
+                                    "agent_deletion.route_detail_preflight",
+                                    "identity_admission",
+                                    "unknown",
+                                )
+                            );
+                            return Err(http_err.with_sanitized_public_deletion_display().into());
+                        }
+                    }
+                    return Err(err);
+                }
+            }
         } else {
             None
         };
@@ -8281,6 +8299,19 @@ async fn handle_agent_delete(
                 if http_err.has_code("agent_deleted") {
                     eprintln!("Agent \"{agent_id}\" was already deleted.");
                     return Ok(());
+                }
+                if shared_admission_incarnation.is_none()
+                    && http_err.carries_public_deletion_diagnostics()
+                {
+                    eprintln!(
+                        "deletion_diagnostics: {}",
+                        http_err.format_sanitized_deletion_diagnostics(
+                            "agent_deletion.delete_request",
+                            "unknown",
+                            "unknown",
+                        )
+                    );
+                    return Err(http_err.with_sanitized_public_deletion_display().into());
                 }
             }
             return Err(err);

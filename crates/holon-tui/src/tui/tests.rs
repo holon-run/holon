@@ -4300,6 +4300,7 @@ fn cursor_not_found_detection_uses_typed_http_error() {
     let err = crate::client::LocalHttpError {
         path: "/agents/default/events".into(),
         status_code: 404,
+        request_id: None,
         message: "cursor evt_123 was not found".into(),
         code: Some("cursor_not_found".into()),
         hint: None,
