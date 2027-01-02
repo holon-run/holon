@@ -2147,3 +2147,881 @@ async fn real_offline_provider_recovery_turn_delivers_authenticated_reply_and_is
     host.shutdown().await?;
     Ok(())
 }
+
+#[test]
+fn provider_recovery_mixed_idle_and_live_batches_bind_proof_per_batch_and_revalidate_at_enqueue(
+) -> Result<()> {
+    for defect in [
+        "invalid_idle_activation_with_valid_live_batch",
+        "invalid_idle_anchor_with_valid_live_batch",
+        "invalid_idle_first_item_with_valid_live_batch",
+        "invalid_live_activation_with_valid_idle_batch",
+        "idle_member_cannot_borrow_live_delivery_association",
+        "invalid_idle_plus_unaccepted_live_duplicate_rejected",
+    ] {
+        let (_dir, db) = runtime_db()?;
+        // Seed root anchor M0 (requests[0]) + idle follower A (requests[1]) on source_turn.
+        let mut fixture = seed_provider_recovered_turn(
+            &db,
+            &["sender-root", "sender-idle"],
+            false,
+            TurnTerminalKind::DeferredToFallback,
+        )?;
+        db.agent_identities().upsert(&AgentIdentityRecord::new(
+            "sender-live",
+            AgentKind::Named,
+            AgentVisibility::Private,
+            AgentOwnership::SelfOwned,
+            AgentProfilePreset::PublicNamed,
+            None,
+            None,
+        ))?;
+        let mut live_sender_state = AgentState::new("sender-live");
+        live_sender_state.status = AgentStatus::AwakeIdle;
+        db.agent_states().upsert_for_fixture(&live_sender_state)?;
+        for sender in ["sender-root", "sender-idle", "sender-live"] {
+            db.agent_canonical_relations()
+                .upsert_message_policy(&AgentMessagePolicyRecord {
+                    agent_id: sender.into(),
+                    revision: 1,
+                    default_effect: AgentPolicyEffect::Allow,
+                    rules: Vec::new(),
+                    created_at: Utc::now(),
+                })?;
+        }
+
+        // Also attach a valid live follower B on the SAME source_turn (mixed idle + live batches).
+        let mut live_req = request("mixed-live-b", "live follower in source turn");
+        live_req.target_agent_id = "caller-agent".into();
+        live_req.correlation_id = Some("corr-live-b".into());
+        let mut sender_b = peer_caller();
+        sender_b.caller_principal = "agent:sender-live".into();
+        sender_b.caller_agent_id = Some("sender-live".into());
+        let mut prepared_b = AgentMessageDeliveryService::prepare(live_req, sender_b)?;
+        prepared_b.message.turn_id = Some("source-live-ingress-b".into());
+        admit_commit(&db, &prepared_b)?;
+        let msg_b = db
+            .messages()
+            .by_id(Some("caller-agent"), &prepared_b.message.id)?
+            .unwrap();
+        let now = Utc::now();
+        db.queue_entries().upsert(&QueueEntryRecord {
+            message_id: msg_b.id.clone(),
+            agent_id: "caller-agent".into(),
+            priority: msg_b.priority.clone(),
+            status: QueueEntryStatus::Interjected,
+            created_at: now,
+            updated_at: now,
+        })?;
+        let mut delivery_b = db
+            .agent_message_deliveries()
+            .latest_for_message(&msg_b.id)?
+            .context("delivery B")?;
+        delivery_b.state = AgentMessageDeliveryState::Consumed;
+        db.transaction(|tx| replace_delivery_tx(tx, &delivery_b))?;
+
+        fixture.source_turn.input_message_ids.push(msg_b.id.clone());
+        fixture
+            .source_turn
+            .live_input_batches
+            .push(LiveInputBatchRecord {
+                safe_point: LiveInputSafePoint::new(fixture.source_attempt_id.clone(), 1),
+                activation_id: fixture.source_attempt_id.clone(),
+                cutoff: now,
+                max_items: 8,
+                max_bytes: 24 * 1024,
+                rendered_bytes: 4,
+                result_identities: Vec::new(),
+                ordinary_message_ids: vec![msg_b.id.clone()],
+                items: vec![IdleInputBatchItem {
+                    message_id: msg_b.id.clone(),
+                    source_ref: format!("message:{}", msg_b.id),
+                    rendered: "live-b".into(),
+                }],
+            });
+        fixture
+            .recovery_turn
+            .input_message_ids
+            .push(msg_b.id.clone());
+        overwrite_turn_raw(&db, &fixture.source_turn)?;
+        overwrite_turn_raw(&db, &fixture.recovery_turn)?;
+
+        let root_id = fixture.requests[0].id.clone();
+        let idle_a_id = fixture.requests[1].id.clone();
+        let live_b_id = msg_b.id.clone();
+
+        // Pre-select both A and B while both batches are valid so enqueue-time
+        // revalidation is exercised against a previously prepared reply.
+        let pre_selected_a = prepare_reply_in_turn(
+            &db,
+            &fixture.recovery_turn.turn_id,
+            "sender-idle",
+            Some(&idle_a_id),
+            false,
+            &format!("pre-a-{defect}"),
+        )?;
+        let pre_selected_b = prepare_reply_in_turn(
+            &db,
+            &fixture.recovery_turn.turn_id,
+            "sender-live",
+            Some(&live_b_id),
+            false,
+            &format!("pre-b-{defect}"),
+        )?;
+
+        let (
+            rejected_id,
+            rejected_target,
+            pre_rejected,
+            surviving_id,
+            surviving_target,
+            surviving_corr,
+        ) = match defect {
+            "invalid_idle_activation_with_valid_live_batch" => {
+                fixture
+                    .source_turn
+                    .idle_input_batch
+                    .as_mut()
+                    .unwrap()
+                    .activation_id = Some("foreign-activation".into());
+                overwrite_turn_raw(&db, &fixture.source_turn)?;
+                (
+                    idle_a_id.clone(),
+                    "sender-idle",
+                    pre_selected_a,
+                    live_b_id.clone(),
+                    "sender-live",
+                    "corr-live-b",
+                )
+            }
+            "invalid_idle_anchor_with_valid_live_batch" => {
+                fixture
+                    .source_turn
+                    .idle_input_batch
+                    .as_mut()
+                    .unwrap()
+                    .anchor_message_id = idle_a_id.clone();
+                overwrite_turn_raw(&db, &fixture.source_turn)?;
+                (
+                    idle_a_id.clone(),
+                    "sender-idle",
+                    pre_selected_a,
+                    live_b_id.clone(),
+                    "sender-live",
+                    "corr-live-b",
+                )
+            }
+            "invalid_idle_first_item_with_valid_live_batch" => {
+                fixture
+                    .source_turn
+                    .idle_input_batch
+                    .as_mut()
+                    .unwrap()
+                    .items
+                    .swap(0, 1);
+                overwrite_turn_raw(&db, &fixture.source_turn)?;
+                (
+                    idle_a_id.clone(),
+                    "sender-idle",
+                    pre_selected_a,
+                    live_b_id.clone(),
+                    "sender-live",
+                    "corr-live-b",
+                )
+            }
+            "invalid_live_activation_with_valid_idle_batch" => {
+                fixture.source_turn.live_input_batches[0].activation_id =
+                    "foreign-activation".into();
+                overwrite_turn_raw(&db, &fixture.source_turn)?;
+                (
+                    live_b_id.clone(),
+                    "sender-live",
+                    pre_selected_b,
+                    idle_a_id.clone(),
+                    "sender-idle",
+                    "correlation-1",
+                )
+            }
+            "idle_member_cannot_borrow_live_delivery_association" => {
+                // Stamp idle follower A with a non-turn ingress ID and a live-only
+                // delivery binding; the sibling live batch for B must not let A pass.
+                let mut msg_a = db
+                    .messages()
+                    .by_id(Some("caller-agent"), &idle_a_id)?
+                    .unwrap();
+                msg_a.turn_id = Some("idle-provisional-ingress".into());
+                db.messages().upsert_many(std::slice::from_ref(&msg_a))?;
+                let mut del_a = db
+                    .agent_message_deliveries()
+                    .latest_for_message(&idle_a_id)?
+                    .unwrap();
+                del_a.activation_id = Some(fixture.source_attempt_id.clone());
+                del_a.turn_id = Some(fixture.source_turn.turn_id.clone());
+                db.transaction(|tx| replace_delivery_tx(tx, &del_a))?;
+                (
+                    idle_a_id.clone(),
+                    "sender-idle",
+                    pre_selected_a,
+                    live_b_id.clone(),
+                    "sender-live",
+                    "corr-live-b",
+                )
+            }
+            "invalid_idle_plus_unaccepted_live_duplicate_rejected" => {
+                // A appears in both an invalid-activation idle batch and a valid-activation
+                // live batch, but A's delivery lacks `accepted_at` (illegal for live batches).
+                fixture
+                    .source_turn
+                    .idle_input_batch
+                    .as_mut()
+                    .unwrap()
+                    .activation_id = Some("foreign-activation".into());
+                fixture.source_turn.live_input_batches[0]
+                    .ordinary_message_ids
+                    .push(idle_a_id.clone());
+                fixture.source_turn.live_input_batches[0]
+                    .items
+                    .push(IdleInputBatchItem {
+                        message_id: idle_a_id.clone(),
+                        source_ref: format!("message:{idle_a_id}"),
+                        rendered: "dup-a".into(),
+                    });
+                overwrite_turn_raw(&db, &fixture.source_turn)?;
+                let mut del_a = db
+                    .agent_message_deliveries()
+                    .latest_for_message(&idle_a_id)?
+                    .unwrap();
+                del_a.accepted_at = None;
+                db.transaction(|tx| replace_delivery_tx(tx, &del_a))?;
+                (
+                    idle_a_id.clone(),
+                    "sender-idle",
+                    pre_selected_a,
+                    live_b_id.clone(),
+                    "sender-live",
+                    "corr-live-b",
+                )
+            }
+            _ => unreachable!("{defect}"),
+        };
+
+        // 1) Rejected member fails selection and is omitted from recovery_hint.
+        let select_err = prepare_reply_in_turn(
+            &db,
+            &fixture.recovery_turn.turn_id,
+            rejected_target,
+            Some(&rejected_id),
+            false,
+            &format!("after-select-{defect}"),
+        )
+        .err()
+        .with_context(|| format!("{defect}: {rejected_id} must be rejected at selection"))?;
+        let select_desc = describe_runtime_error(&select_err);
+        assert_eq!(select_desc.code, "agent_reply_context_invalid", "{defect}");
+        assert_eq!(
+            select_desc.operator_message,
+            "selected input is present in the current turn but has no eligible local agent-message reply route",
+            "{defect}"
+        );
+        let hint = select_desc.recovery_hint.as_deref().unwrap_or_default();
+        assert!(
+            !hint.contains(&rejected_id),
+            "{defect}: hint leaked rejected member {rejected_id}: {hint}"
+        );
+        assert!(
+            hint.contains(&root_id),
+            "{defect}: hint missing root: {hint}"
+        );
+        assert!(
+            hint.contains(&surviving_id),
+            "{defect}: hint missing surviving batch member {surviving_id}: {hint}"
+        );
+
+        // 2) Previously prepared reply on the invalidated batch member fails enqueue revalidation.
+        let enqueue_err = db
+            .transitions()
+            .commit_delivery_admission(&admission_command(&pre_rejected), &pre_rejected.record)
+            .err()
+            .with_context(|| format!("{defect}: {rejected_id} must fail enqueue revalidation"))?;
+        let enqueue_desc = describe_runtime_error(&enqueue_err);
+        assert_eq!(enqueue_desc.code, "agent_reply_context_invalid", "{defect}");
+        assert!(
+            !enqueue_desc
+                .recovery_hint
+                .as_deref()
+                .unwrap_or_default()
+                .contains(&rejected_id),
+            "{defect}: enqueue hint leaked rejected member: {:?}",
+            enqueue_desc.recovery_hint
+        );
+        assert!(
+            db.agent_message_deliveries()
+                .latest(&pre_rejected.record.delivery_id)?
+                .is_none(),
+            "{defect}: rejected delivery must not persist"
+        );
+        assert!(
+            db.queue_entries()
+                .latest(&pre_rejected.message.id)?
+                .is_none(),
+            "{defect}: rejected message must not enqueue"
+        );
+
+        // 3) Surviving sibling batch member in the valid batch still prepares and enqueues cleanly.
+        let surviving_prepared = prepare_reply_in_turn(
+            &db,
+            &fixture.recovery_turn.turn_id,
+            surviving_target,
+            Some(&surviving_id),
+            false,
+            &format!("surviving-{defect}"),
+        )?;
+        let surviving_route = surviving_prepared
+            .message
+            .routing_context
+            .as_ref()
+            .context("surviving routing_context")?;
+        assert_eq!(
+            surviving_route.in_reply_to_message_id.as_deref(),
+            Some(surviving_id.as_str()),
+            "{defect}"
+        );
+        assert_eq!(
+            surviving_route.correlation_id.as_deref(),
+            Some(surviving_corr),
+            "{defect}"
+        );
+        let committed = db.transitions().commit_delivery_admission(
+            &admission_command(&surviving_prepared),
+            &surviving_prepared.record,
+        )?;
+        assert_eq!(
+            committed
+                .delivery_receipt
+                .context("surviving receipt")?
+                .outcome,
+            AgentMessageDeliveryOutcome::Accepted,
+            "{defect}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn targeted_recovery_protocol_source_message_lookup_uses_two_column_expression_index() -> Result<()>
+{
+    let (_dir, db) = runtime_db()?;
+    let _fixture = seed_provider_recovered_turn(
+        &db,
+        &["target-agent"],
+        false,
+        TurnTerminalKind::DeferredToFallback,
+    )?;
+    let explain_sql = format!(
+        "EXPLAIN QUERY PLAN {}",
+        super::super::provider_recovery_routes::ATTEMPTS_BY_SOURCE_MESSAGE_SQL
+    );
+    let check_plan = |phase: &str| -> Result<()> {
+        let conn = db.connection()?;
+        let mut stmt = conn.prepare(&explain_sql)?;
+        let details = stmt
+            .query_map(params!["caller-agent", "msg-probe"], |row| {
+                row.get::<_, String>(3)
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert!(
+            details.iter().any(|detail| {
+                detail.contains("SEARCH execution_protocol_attempts USING INDEX ")
+                    && (detail.contains("idx_execution_protocol_source_message")
+                        || detail.contains("idx_execution_attempt_source_run"))
+                    && detail.contains("(agent_id=? AND <expr>=?)")
+            }),
+            "{phase}: expected 2-column indexed lookup (agent_id=? AND <expr>=?), got: {details:?}"
+        );
+        Ok(())
+    };
+    check_plan("before ANALYZE")?;
+    db.connection()?.execute_batch("ANALYZE;")?;
+    check_plan("after ANALYZE")?;
+    Ok(())
+}
+
+#[test]
+fn provider_recovery_handles_replayed_predecessors_differing_ingress_hints_and_remote_ambiguity(
+) -> Result<()> {
+    // 1) Mixed Interrupted -> Replay -> ProviderRecovery sequence with a turn-stamped
+    //    batch follower (stamped to the interrupted turn, not the failed replay turn)
+    //    and foreign-turn fence preservation.
+    {
+        let (_dir, db) = runtime_db()?;
+        seed_target(&db, AgentStatus::AwakeIdle)?;
+        for sender in ["sender-root", "sender-follower"] {
+            db.agent_identities().upsert(&AgentIdentityRecord::new(
+                sender,
+                AgentKind::Named,
+                AgentVisibility::Private,
+                AgentOwnership::SelfOwned,
+                AgentProfilePreset::PublicNamed,
+                None,
+                None,
+            ))?;
+            let mut st = AgentState::new(sender);
+            st.status = AgentStatus::AwakeIdle;
+            db.agent_states().upsert_for_fixture(&st)?;
+            db.agent_canonical_relations()
+                .upsert_message_policy(&AgentMessagePolicyRecord {
+                    agent_id: sender.into(),
+                    revision: 1,
+                    default_effect: AgentPolicyEffect::Allow,
+                    rules: Vec::new(),
+                    created_at: Utc::now(),
+                })?;
+        }
+
+        let (mut interrupted_turn, mut inputs) =
+            seed_reply_turn(&db, &["sender-root", "sender-follower"])?;
+        let now = Utc::now();
+        interrupted_turn.owner = Some(TurnOwner::AgentLifecycle {
+            agent_id: "caller-agent".into(),
+        });
+        // Follower is stamped with the original interrupted turn's ID.
+        inputs[1].turn_id = Some(interrupted_turn.turn_id.clone());
+        db.messages().upsert_many(&inputs)?;
+
+        // Also seed a third follower stamped with a genuine foreign turn to verify the fence stays intact.
+        let mut foreign_follower = reply_envelope(
+            "foreign-stamped-follower",
+            "sender-follower",
+            "caller-agent",
+        );
+        foreign_follower.turn_id = Some("actual-foreign-turn".into());
+        let foreign_follower = append_input(&db, &foreign_follower)?;
+        let mut foreign_del =
+            accepted_reply_delivery(&foreign_follower, "sender-follower", "foreign-del")?;
+        foreign_del.state = AgentMessageDeliveryState::Consumed;
+        db.transaction(|tx| insert_delivery_tx(tx, &foreign_del))?;
+        db.queue_entries().upsert(&QueueEntryRecord {
+            message_id: foreign_follower.id.clone(),
+            agent_id: "caller-agent".into(),
+            priority: foreign_follower.priority.clone(),
+            status: QueueEntryStatus::Interjected,
+            created_at: now,
+            updated_at: now,
+        })?;
+        let mut foreign_turn = TurnRecord::new("caller-agent", "actual-foreign-turn", 99);
+        foreign_turn.owner = Some(TurnOwner::AgentLifecycle {
+            agent_id: "caller-agent".into(),
+        });
+        db.turn_records().upsert(&foreign_turn)?;
+
+        let all_batch_items: Vec<IdleInputBatchItem> = [&inputs[0], &inputs[1], &foreign_follower]
+            .into_iter()
+            .map(|m| IdleInputBatchItem {
+                message_id: m.id.clone(),
+                source_ref: format!("message:{}", m.id),
+                rendered: "item".into(),
+            })
+            .collect();
+        interrupted_turn
+            .input_message_ids
+            .push(foreign_follower.id.clone());
+        interrupted_turn.idle_input_batch = Some(IdleInputBatchRecord {
+            anchor_message_id: inputs[0].id.clone(),
+            activation_id: Some("routing-activation".into()),
+            sender_agent_id: "sender-root".into(),
+            cutoff: now,
+            max_items: 8,
+            max_bytes: 24 * 1024,
+            rendered_bytes: 4,
+            items: all_batch_items,
+        });
+        interrupted_turn.terminal = Some(TurnTerminalSummary {
+            kind: TurnTerminalKind::Interrupted,
+            reason: Some("restart".into()),
+            no_brief_reason: None,
+            completed_at: now,
+            duration_ms: 5,
+        });
+        db.turn_records().upsert(&interrupted_turn)?;
+
+        db.queue_entries().upsert(&QueueEntryRecord {
+            message_id: inputs[0].id.clone(),
+            agent_id: "caller-agent".into(),
+            priority: inputs[0].priority.clone(),
+            status: QueueEntryStatus::Processed,
+            created_at: now,
+            updated_at: now,
+        })?;
+        db.queue_entries().upsert(&QueueEntryRecord {
+            message_id: inputs[1].id.clone(),
+            agent_id: "caller-agent".into(),
+            priority: inputs[1].priority.clone(),
+            status: QueueEntryStatus::Interjected,
+            created_at: now,
+            updated_at: now,
+        })?;
+        for (idx, msg) in inputs.iter().enumerate() {
+            let mut del = db
+                .agent_message_deliveries()
+                .latest_for_message(&msg.id)?
+                .unwrap();
+            del.state = AgentMessageDeliveryState::Consumed;
+            if idx == 0 {
+                del.activation_id = Some("routing-activation".into());
+                del.turn_id = Some(interrupted_turn.turn_id.clone());
+            }
+            db.transaction(|tx| replace_delivery_tx(tx, &del))?;
+        }
+
+        // Interrupt original attempt -> admit replay attempt -> settle replay attempt on provider failure.
+        let mut protocol = db
+            .transitions()
+            .load_execution_protocol_state_if_initialized("caller-agent")?
+            .unwrap();
+        protocol
+            .attempts
+            .get_mut("routing-activation")
+            .unwrap()
+            .turn_id = Some(interrupted_turn.turn_id.clone());
+        protocol = interrupt_execution(
+            &protocol,
+            &InterruptExecution {
+                attempt_id: "routing-activation".into(),
+                outcome_id: "outcome:int-0".into(),
+                reason: "restart".into(),
+                interrupted_at: now.to_rfc3339(),
+            },
+        )
+        .map_err(anyhow::Error::msg)?
+        .state;
+        db.transaction(|tx| crate::runtime_db::transitions::persist_state_tx(tx, &protocol))?;
+
+        let mut replay_attempt = protocol.attempts["routing-activation"].clone();
+        replay_attempt.attempt_id = "replay-attempt-1".into();
+        replay_attempt.state = ExecutionAttemptState::Open;
+        replay_attempt.terminal_outcome_id = None;
+        replay_attempt.terminal_at = None;
+        replay_attempt.recovery_of_attempt_id = Some("routing-activation".into());
+        protocol = admit_execution(
+            &protocol,
+            &AdmitExecution {
+                attempt: replay_attempt.clone(),
+            },
+        )
+        .map_err(anyhow::Error::msg)?
+        .state;
+        protocol = settle_execution(
+            &protocol,
+            &SettleExecution {
+                outcome: ExecutionOutcomeRecord {
+                    outcome_id: "outcome:replay-provider-fail".into(),
+                    attempt_id: replay_attempt.attempt_id.clone(),
+                    outcome: ExecutionOutcome::Conversation(ConversationOutcome::Replied),
+                    created_at: now.to_rfc3339(),
+                },
+            },
+        )
+        .map_err(anyhow::Error::msg)?
+        .state;
+        db.transaction(|tx| crate::runtime_db::transitions::persist_state_tx(tx, &protocol))?;
+
+        // Replayed turn fails with DeferredToFallback without copying idle_input_batch onto itself.
+        let mut replay_turn = TurnRecord::new("caller-agent", "replayed-provider-turn-1", 2);
+        replay_turn.owner = Some(TurnOwner::AgentLifecycle {
+            agent_id: "caller-agent".into(),
+        });
+        replay_turn.trigger = Some(TurnTriggerSummary::from_message(&inputs[0]));
+        replay_turn.input_message_ids = interrupted_turn.input_message_ids.clone();
+        replay_turn.replay = Some(TurnReplayProvenance {
+            source_message_id: inputs[0].id.clone(),
+            source_turn_id: interrupted_turn.turn_id.clone(),
+            reason: "interrupted_queue_claim_reentry".into(),
+            prior_terminal: interrupted_turn.terminal.clone(),
+        });
+        replay_turn.terminal = Some(TurnTerminalSummary {
+            kind: TurnTerminalKind::DeferredToFallback,
+            reason: Some("fallback".into()),
+            no_brief_reason: None,
+            completed_at: now,
+            duration_ms: 10,
+        });
+        db.turn_records().upsert(&replay_turn)?;
+
+        let rec_msg = build_recovery_directive_message(
+            "caller-agent",
+            "mixed-rec-msg-2",
+            &inputs[0].id,
+            &replay_turn.turn_id,
+            &inputs[0].id,
+            TurnTerminalKind::DeferredToFallback,
+            None,
+        );
+        let rec_msg = db.messages().append_with_index_changes(&rec_msg, &[])?;
+        let fences = db
+            .transitions()
+            .load_execution_authority_fences("caller-agent")?;
+        let rec_attempt = ExecutionAttempt {
+            input_projection: None,
+            attempt_id: "mixed-rec-attempt-2".into(),
+            agent_id: "caller-agent".into(),
+            source_message_id: Some(rec_msg.id.clone()),
+            source: ExecutionSource {
+                identity: ExecutionSourceIdentity::RuntimeRecovery {
+                    recovery_id: rec_msg.id.clone(),
+                },
+                generation: rec_msg.message_seq.unwrap(),
+            },
+            binding: ExecutionBinding::AgentLifecycle {
+                agent_id: "caller-agent".into(),
+            },
+            provenance: ExecutionProvenance {
+                origin: ExecutionOrigin::RuntimeRecovery,
+                trust: ExecutionTrust::RuntimeInstruction,
+                priority: ExecutionPriority::Next,
+                correlation_id: None,
+                causation_id: Some(inputs[0].id.clone()),
+            },
+            admitted_fences: AdmittedFences {
+                source_revision: rec_msg.message_seq.unwrap(),
+                work_item_source_revision: None,
+                work_item_generation: None,
+                rejoin: None,
+                agent_control_revision: fences.agent_control_revision,
+                host_registry_revision: fences.host_registry_revision,
+            },
+            state: ExecutionAttemptState::Open,
+            run_id: None,
+            turn_id: None,
+            recovery_of_attempt_id: Some(replay_attempt.attempt_id.clone()),
+            terminal_outcome_id: None,
+            admitted_at: now.to_rfc3339(),
+            terminal_at: None,
+        };
+        protocol = admit_execution(
+            &protocol,
+            &AdmitExecution {
+                attempt: rec_attempt.clone(),
+            },
+        )
+        .map_err(anyhow::Error::msg)?
+        .state;
+        db.transaction(|tx| crate::runtime_db::transitions::persist_state_tx(tx, &protocol))?;
+
+        let mut rec_turn = TurnRecord::new("caller-agent", "mixed-rec-turn-2", 3);
+        rec_turn.owner = Some(TurnOwner::AgentLifecycle {
+            agent_id: "caller-agent".into(),
+        });
+        rec_turn.trigger = Some(TurnTriggerSummary::from_message(&rec_msg));
+        rec_turn.input_message_ids = std::iter::once(rec_msg.id.clone())
+            .chain(replay_turn.input_message_ids.iter().cloned())
+            .collect();
+        db.turn_records().upsert(&rec_turn)?;
+        seed_reply_binding(&db, &rec_turn.turn_id, &rec_attempt.attempt_id, &rec_msg.id)?;
+
+        // Both anchor M0 and turn-stamped follower F from the interrupted turn remain selectable and enqueueable.
+        for (id, target, corr) in [
+            (&inputs[0].id, "sender-root", "correlation-0"),
+            (&inputs[1].id, "sender-follower", "correlation-1"),
+        ] {
+            let prepared = prepare_reply_in_turn(
+                &db,
+                &rec_turn.turn_id,
+                target,
+                Some(id),
+                false,
+                &format!("mixed-reply-{id}"),
+            )?;
+            assert_eq!(
+                prepared
+                    .message
+                    .routing_context
+                    .as_ref()
+                    .unwrap()
+                    .correlation_id
+                    .as_deref(),
+                Some(corr)
+            );
+            let receipt = db
+                .transitions()
+                .commit_delivery_admission(&admission_command(&prepared), &prepared.record)?
+                .delivery_receipt
+                .unwrap();
+            assert_eq!(receipt.outcome, AgentMessageDeliveryOutcome::Accepted);
+        }
+
+        // Foreign-stamped follower remains rejected by the foreign-turn fence.
+        let foreign_err = prepare_reply_in_turn(
+            &db,
+            &rec_turn.turn_id,
+            "sender-follower",
+            Some(&foreign_follower.id),
+            false,
+            "foreign-blocked",
+        )
+        .err()
+        .context("foreign-stamped follower must be rejected")?;
+        assert_eq!(
+            describe_runtime_error(&foreign_err).code,
+            "agent_reply_context_invalid"
+        );
+    }
+
+    // 2) Legacy preallocation/sender `turn_id` hint on durable root envelope differing from
+    //    the settled attempt's `turn_id` (None or actual turn_id), validated through canonical
+    //    Message->Turn (`conversation_input_assignments`) and Attempt->Turn evidence.
+    for settled_attempt_turn_id in [None, Some("routing-turn")] {
+        let (_dir, db) = runtime_db()?;
+        let mut fixture = seed_provider_recovered_turn(
+            &db,
+            &["target-agent"],
+            false,
+            TurnTerminalKind::DeferredToFallback,
+        )?;
+        db.agent_canonical_relations()
+            .upsert_message_policy(&AgentMessagePolicyRecord {
+                agent_id: "target-agent".into(),
+                revision: 1,
+                default_effect: AgentPolicyEffect::Allow,
+                rules: Vec::new(),
+                created_at: Utc::now(),
+            })?;
+        fixture.requests[0].turn_id = Some("legacy-preallocation-hint".into());
+        db.messages().upsert_many(&fixture.requests)?;
+        db.transaction(|tx| {
+            let payload: String = tx.query_row(
+                "SELECT payload_json FROM execution_protocol_attempts
+                 WHERE agent_id = 'caller-agent' AND attempt_id = ?1",
+                [&fixture.source_attempt_id],
+                |row| row.get(0),
+            )?;
+            let mut prior: ExecutionAttempt = serde_json::from_str(&payload)?;
+            prior.turn_id = settled_attempt_turn_id.map(str::to_owned);
+            tx.execute(
+                "UPDATE execution_protocol_attempts SET payload_json = ?1
+                 WHERE agent_id = 'caller-agent' AND attempt_id = ?2",
+                params![serde_json::to_string(&prior)?, fixture.source_attempt_id],
+            )?;
+            Ok(())
+        })?;
+
+        let root_id = fixture.requests[0].id.clone();
+        let prepared = prepare_reply_in_turn(
+            &db,
+            &fixture.recovery_turn.turn_id,
+            "target-agent",
+            Some(&root_id),
+            false,
+            "canonical-assignment-reply",
+        )?;
+        let receipt = db
+            .transitions()
+            .commit_delivery_admission(&admission_command(&prepared), &prepared.record)?
+            .delivery_receipt
+            .unwrap();
+        assert_eq!(receipt.outcome, AgentMessageDeliveryOutcome::Accepted);
+
+        // Removing the canonical Message->Turn assignment must reject even if raw hints remain.
+        db.transaction(|tx| {
+            tx.execute(
+                "DELETE FROM conversation_input_assignments WHERE message_id = ?1",
+                [&root_id],
+            )?;
+            Ok(())
+        })?;
+        let missing_assign_err = prepare_reply_in_turn(
+            &db,
+            &fixture.recovery_turn.turn_id,
+            "target-agent",
+            Some(&root_id),
+            false,
+            "missing-assignment",
+        )
+        .err()
+        .context("missing canonical assignment must fail")?;
+        assert_eq!(
+            describe_runtime_error(&missing_assign_err).code,
+            "agent_reply_context_invalid"
+        );
+    }
+
+    // 3) Inherited remote invocation alongside a local route preserves local implicit
+    //    `agent_reply_context_ambiguous` without leaking the remote ID or altering `reply_remote`.
+    {
+        let (_dir, db) = runtime_db()?;
+        let fixture = seed_provider_recovered_turn(
+            &db,
+            &["target-agent", "remote-invoke"],
+            false,
+            TurnTerminalKind::DeferredToFallback,
+        )?;
+        let local_id = fixture.requests[0].id.clone();
+        let remote_id = fixture.requests[1].id.clone();
+
+        // Implicit local reply without selector must stay ambiguous rather than silently picking local_id.
+        let ambig_err = prepare_reply_in_turn(
+            &db,
+            &fixture.recovery_turn.turn_id,
+            "target-agent",
+            None,
+            false,
+            "implicit-with-remote",
+        )
+        .err()
+        .context("implicit local reply must be ambiguous when remote invocation is present")?;
+        let ambig_desc = describe_runtime_error(&ambig_err);
+        assert_eq!(ambig_desc.code, "agent_reply_context_ambiguous");
+        assert!(ambig_desc.operator_message.contains(&local_id));
+        assert!(
+            !ambig_desc.operator_message.contains(&remote_id),
+            "ambiguous error must not leak remote invocation ID: {}",
+            ambig_desc.operator_message
+        );
+
+        // Explicit local reply succeeds; explicit remote ID fails without leaking remote_id in hint;
+        // `reply_remote` remains unchanged out of scope.
+        let explicit_ok = prepare_reply_in_turn(
+            &db,
+            &fixture.recovery_turn.turn_id,
+            "target-agent",
+            Some(&local_id),
+            false,
+            "explicit-local",
+        )?;
+        assert_eq!(
+            explicit_ok
+                .message
+                .routing_context
+                .unwrap()
+                .in_reply_to_message_id
+                .as_deref(),
+            Some(local_id.as_str())
+        );
+
+        let remote_sel_err = prepare_reply_in_turn(
+            &db,
+            &fixture.recovery_turn.turn_id,
+            "target-agent",
+            Some(&remote_id),
+            false,
+            "explicit-remote-as-local",
+        )
+        .err()
+        .context("selecting remote invocation as local reply must fail")?;
+        let remote_sel_desc = describe_runtime_error(&remote_sel_err);
+        assert_eq!(remote_sel_desc.code, "agent_reply_context_invalid");
+        assert_eq!(
+            remote_sel_desc.recovery_hint.as_deref(),
+            Some(format!("eligible local reply_context_id in this turn: {local_id}").as_str())
+        );
+        assert!(db
+            .agent_message_deliveries()
+            .reply_remote(
+                "caller-agent",
+                &fixture.recovery_turn.turn_id,
+                Some(&remote_id),
+                "out-of-scope".into(),
+            )
+            .is_err());
+    }
+    Ok(())
+}
