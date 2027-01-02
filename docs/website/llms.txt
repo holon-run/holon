@@ -28,6 +28,12 @@
 - [Always-On Local Assistant](https://holon.run/guides/run-always-on-local-assistant.md): Schedule a wake and check the result after closing the client.
 - [Start Holon Automatically](https://holon.run/guides/run-at-boot-systemd-launchd.md): Supervise `holon serve` with systemd or launchd and verify it after a reboot.
 - [Connect to a Remote Runtime](https://holon.run/guides/connect-remote-runtime.md): Choose a network path and verify access from another device.
+- [Use the Web GUI](https://holon.run/guides/use-web-gui.md): Sign in, send a request, and verify the result.
+- [Web GUI conversations](https://holon.run/guides/use-web-gui-conversation.md): Search memory, inspect a turn, and check agent activity.
+- [Web GUI files](https://holon.run/guides/use-web-gui-files.md): Browse a workspace and locate a file in Finder.
+- [Web GUI templates and skills](https://holon.run/guides/use-web-gui-skills.md): Choose a template and track a skill installation.
+- [Web GUI settings](https://holon.run/guides/use-web-gui-settings.md): Configure models, connectors, and language.
+- [Web GUI diagnostics](https://holon.run/guides/use-web-gui-diagnostics.md): Check remote access, builds, and performance.
 - [Organize Agent Roles](https://holon.run/guides/organize-agent-skills-and-roles.md): Give persistent agents separate responsibilities.
 - [Delegate Work](https://holon.run/guides/delegate-work.md): Choose a workspace, verify a child's results, and clean up.
 - [Build a Local PR Code Reviewer](https://holon.run/guides/build-code-reviewer.md): Continuous event-driven PR review with `code-reviewer`.

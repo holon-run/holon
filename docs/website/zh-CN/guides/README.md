@@ -159,7 +159,27 @@ order: 30
 ## 客户端与远程访问
 
 - [使用 Web GUI](./use-web-gui.md)
-  在浏览器里驱动 Agent、Work Item 和 Skill。
+  登录后发送第一条请求，跟踪任务并核对结果。
+  <!-- mdorigin:index kind=article -->
+
+- [Web GUI：仪表盘、会话与检查器](./use-web-gui-conversation.md)
+  查看 Agent 动态、搜索记忆并检查轮次详情。
+  <!-- mdorigin:index kind=article -->
+
+- [Web GUI：工作区文件与 Finder](./use-web-gui-files.md)
+  预览或下载工作区文件，在 macOS 上启用 Finder 集成。
+  <!-- mdorigin:index kind=article -->
+
+- [Web GUI：模板、Skill 与 Job](./use-web-gui-skills.md)
+  从模板创建 Agent，查看 Skill 安装进度。
+  <!-- mdorigin:index kind=article -->
+
+- [Web GUI：设置、语言与图标](./use-web-gui-settings.md)
+  管理模型、连接器、凭据、设备配对与显示语言。
+  <!-- mdorigin:index kind=article -->
+
+- [Web GUI：远程访问、构建与性能诊断](./use-web-gui-diagnostics.md)
+  检查远程访问、区分构建方式并查看轮次各阶段耗时。
   <!-- mdorigin:index kind=article -->
 
 - [连接到远程 Holon 运行时](./connect-remote-runtime.md)

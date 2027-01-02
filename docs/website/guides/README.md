@@ -164,7 +164,27 @@ Use [Reference](../reference/) for complete command syntax and schemas.
 ## Clients & remote access
 
 - [Use the Web GUI](./use-web-gui.md)
-  Drive agents, work items, and skills from the browser.
+  Sign in, send a request, and verify the result.
+  <!-- mdorigin:index kind=article -->
+
+- [Web GUI: Dashboard, conversations, and inspector](./use-web-gui-conversation.md)
+  Check agent activity, search memory, and inspect a turn.
+  <!-- mdorigin:index kind=article -->
+
+- [Web GUI: Workspace files and Finder](./use-web-gui-files.md)
+  Preview or download workspace files and set up Finder on macOS.
+  <!-- mdorigin:index kind=article -->
+
+- [Web GUI: Templates, skills, and jobs](./use-web-gui-skills.md)
+  Create an agent from a template and track skill installation jobs.
+  <!-- mdorigin:index kind=article -->
+
+- [Web GUI: Settings, language, and icons](./use-web-gui-settings.md)
+  Manage models, connectors, credentials, pairing, and language.
+  <!-- mdorigin:index kind=article -->
+
+- [Web GUI: Remote access, builds, and diagnostics](./use-web-gui-diagnostics.md)
+  Check remote access, compare builds, and inspect turn timings.
   <!-- mdorigin:index kind=article -->
 
 - [Connect to a remote Holon runtime](./connect-remote-runtime.md)
