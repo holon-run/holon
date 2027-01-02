@@ -7,7 +7,7 @@
 ## Getting Started
 
 - [Home & Overview](https://holon.run/README.md): Product overview, quickstart commands, and client downloads.
-- [Quickstart](https://holon.run/getting-started/README.md): Fastest path from installation to a running local agent.
+- [Quickstart](https://holon.run/getting-started/README.md): Get a first reply, then try scheduled work, a connector call, PR notifications, or delegation.
 - [Create Your First Agent](https://holon.run/getting-started/first-agent.md): Install Holon, configure a provider, start the daemon, and verify a named agent.
 - [Onboarding Guide](https://holon.run/getting-started/onboarding.md): Interactive credential, model, and search setup with `holon onboard`.
 
@@ -15,6 +15,7 @@
 
 - [Runtime Model](https://holon.run/concepts/runtime-model.md): How the daemon, clients, agents, work items, tasks, and workspaces fit together.
 - [Work Items and Tasks](https://holon.run/concepts/work-items-and-tasks.md): Durable multi-turn objectives (`WorkItem`) vs. supervised execution handles (`Task`).
+- [Multi-Agent Collaboration](https://holon.run/concepts/multi-agent-collaboration.md): When to send a message, wait for a peer reply, or supervise a child task.
 - [Connectors and Access](https://holon.run/concepts/connectors-and-access.md): How packages, instances, credentials, and agent bindings control tool calls and event subscriptions.
 - [Events, Waits, and Wakeups](https://holon.run/concepts/events-and-waits.md): How subscriptions and webhooks deliver events, when an agent wakes, and what `WaitFor` records.
 - [Workspaces and Worktrees](https://holon.run/concepts/workspaces.md): Separating `agent_home` from project workspaces and isolating parallel edits with `git worktree`.
@@ -24,6 +25,11 @@
 ## Key Guides
 
 - [Run a Long-Lived Task](https://holon.run/guides/run-long-lived-task.md): Track progress across sessions and survive daemon restarts.
+- [Always-On Local Assistant](https://holon.run/guides/run-always-on-local-assistant.md): Schedule a wake and check the result after closing the client.
+- [Start Holon Automatically](https://holon.run/guides/run-at-boot-systemd-launchd.md): Supervise `holon serve` with systemd or launchd and verify it after a reboot.
+- [Connect to a Remote Runtime](https://holon.run/guides/connect-remote-runtime.md): Choose a network path and verify access from another device.
+- [Organize Agent Roles](https://holon.run/guides/organize-agent-skills-and-roles.md): Give persistent agents separate responsibilities.
+- [Delegate Work](https://holon.run/guides/delegate-work.md): Choose a workspace, verify a child's results, and clean up.
 - [Build a Local PR Code Reviewer](https://holon.run/guides/build-code-reviewer.md): Continuous event-driven PR review with `code-reviewer`.
 - [Connect External Events](https://holon.run/guides/connect-external-events.md): Receive HTTP webhooks in the built-in Inbox and verify delivery.
 - [Connect MCP Event Sources and Tools](https://holon.run/guides/connect-mcp-event-sources.md): Grant connector-wide access, subscribe to selected events, and call tools through the host.

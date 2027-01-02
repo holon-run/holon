@@ -62,11 +62,11 @@ Use [Reference](../reference/) for complete command syntax and schemas.
 ## Multi-agent collaboration
 
 - [Delegate Complex Tasks to Subagents Safely and Verify Deliverables](./delegate-work.md)
-  Instruct your primary agent in plain language to delegate deep audits, isolated test runs, or refactors to scoped subagents with strict read-only or worktree boundaries, then verify deliverables and clean up instances safely.
+  Choose between messaging a peer and supervising a subagent. Check the result and save the work before cleanup.
   <!-- mdorigin:index kind=article -->
 
 - [Organize agent skills across dedicated roles](./organize-agent-skills-and-roles.md)
-  Avoid tool clutter and instruction conflicts by giving each long-lived agent its own focused skills, boundaries, and workspace permissions.
+  Avoid skill clutter and instruction conflicts by giving each long-lived agent its own focused skills, role boundaries, and workspace roots.
   <!-- mdorigin:index kind=article -->
 
 ## Connectors & integrations

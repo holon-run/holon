@@ -57,11 +57,11 @@ order: 30
 ## 多 Agent 协作
 
 - [将复杂任务安全委派给子 Agent 并验收交付](./delegate-work.md)
-  在自然语言对话中让主 Agent 将耗时审计、独立测试或试验性重构委派给隔离的子 Agent，配置严格的只读或独立 Worktree 分支边界，并在验收产物后安全清理实例。
+  判断何时联系对等 Agent，何时启动子 Agent。核验并保存成果后，再清理临时实例。
   <!-- mdorigin:index kind=article -->
 
 - [为不同角色规划与隔离 Agent Skills](./organize-agent-skills-and-roles.md)
-  避免工具泛滥与指令互斥：通过自然语言为不同长期 Agent 分配专属技能、工作边界与权限，保持上下文干净。
+  避免技能杂乱与指令冲突：为不同长期 Agent 分配聚焦的技能集、角色边界与独立工作区根，保持上下文清晰。
   <!-- mdorigin:index kind=article -->
 
 ## 连接器与集成

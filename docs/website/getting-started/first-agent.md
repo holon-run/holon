@@ -272,6 +272,8 @@ stop it merely to close a client: other agents may still be working.
 
 ## Next steps
 
+Try the handoff below, or [choose another workflow](./README.md#after-your-first-agent-responds) and check its result.
+
 ### Try a handoff between two agents
 
 Give your first agent these two sample messages:

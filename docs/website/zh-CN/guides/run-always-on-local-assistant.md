@@ -6,9 +6,9 @@ order: 65
 
 # 在自己的电脑上运行常驻 AI 助手
 
-你已经在本机跑着本地模型——Ollama、vLLM 或其他 OpenAI 兼容端点——并在终端或聊天窗口里与它对话。本指南讲的是下一步：从「能与本地模型对话」到「自己电脑上的常驻助手」，中间还缺什么，以及如何在不放弃本地模型的前提下，用 Holon 补上这一段。
+用已有的 Ollama、vLLM 或其他兼容 OpenAI 的模型端点做一次定时检查。关闭聊天窗口，让主机和 Holon 继续运行。重新连接后，在同一个 WorkItem 中核对结果。
 
-缺的不是模型，而是模型周围的一切：一个让任务活得比聊天窗口更久的地方、一种让 Agent 按计划唤醒而不是只等你按下回车的机制、以及离开桌面后从另一台设备核对结果的途径。下面依次覆盖前提条件、与本地对话的具体差异、手机客户端能做什么不能做什么，以及一套你可以自己执行的验收。
+主机重启后需要恢复服务？先[配置自动启动](./run-at-boot-systemd-launchd.md)。想用手机看结果？请[连接远程运行时](./connect-remote-runtime.md)。只有同事也需要各自的账号时，才需要[配置团队登录](./share-with-your-team.md)。
 
 ## 开始之前
 
@@ -104,7 +104,9 @@ holon config set runtime.disable_provider_fallback true
 
 ## 另见
 
-- [重启后自动回来](./run-at-boot-systemd-launchd.md) — 用 systemd 或 launchd 在开机时启动运行时，并在故障后自动重启。
+- [重启后自动回来](./run-at-boot-systemd-launchd.md) — 用 systemd 或 launchd 在开机或登录时启动运行时，并在故障后自动重启。
+- [连接到远程 Holon 运行时](./connect-remote-runtime.md) — Tailscale Serve、隧道、CLI 连接配置与手机配对等客户端网络连通方案。
+- [与团队共用 AI 助手](./share-with-your-team.md) — 多人共用同一运行时时的共享服务器与 OIDC 团队登录。
 - [运行无须值守的长周期任务与恢复](./run-long-lived-task.md) — 完整的无人值守工作流与中断恢复。
 - [在离线与自托管环境运行私有 Agent](./run-offline-private-agent.md) — 将模型、网络与工具锁定为纯本地。
 - [安排周期性 Agent 工作与定时器](./schedule-agent-work.md) — 定时唤醒与日历调度。

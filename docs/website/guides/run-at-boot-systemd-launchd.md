@@ -6,15 +6,9 @@ order: 66
 
 # Keep your always-on agent coming back after a reboot with systemd or launchd
 
-This guide makes Holon start by itself when the machine boots and restart after
-a crash. It covers systemd on Linux and launchd on macOS, and it assumes you
-already completed [Run an always-on AI assistant on your own
-computer](./run-always-on-local-assistant.md): a working runtime, a configured
-model route, and a host that stays powered on.
+Start with a [working local assistant](./run-always-on-local-assistant.md). On Linux, enable lingering so systemd can start `holon serve` at boot without a login. On macOS, the launchd LaunchAgent starts when you log in to the desktop. Both setups restart the server after a crash.
 
-If you reach the runtime from a phone, keep the same listen address, port, and
-`HOLON_HOME` directory in the service definition. Existing paired clients then
-reconnect after a reboot without pairing again.
+For [remote clients](./connect-remote-runtime.md), keep the same listen address, port, `HOLON_HOME`, and token file. [Team login](./share-with-your-team.md) is a separate step for shared servers.
 
 ## Decide what the service manager should run
 
@@ -285,5 +279,7 @@ Work through three layers in order.
   the acceptance test for a host that stays on.
 - [Connect to a remote runtime](./connect-remote-runtime.md) covers control
   tokens, access modes, Tailscale Serve, and phone pairing.
+- [Share AI assistants with your team](./share-with-your-team.md) covers
+  shared servers and OIDC team login for multi-user deployments.
 - [Troubleshooting](./troubleshooting.md) covers socket errors, log
   inspection, and common runtime recovery steps.
