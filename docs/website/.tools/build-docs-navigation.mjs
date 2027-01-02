@@ -171,6 +171,11 @@ const GUIDE_SUBGROUPS = [
     zh: "客户端与远程访问",
     slugs: [
       "use-web-gui",
+      "use-web-gui-conversation",
+      "use-web-gui-files",
+      "use-web-gui-skills",
+      "use-web-gui-settings",
+      "use-web-gui-diagnostics",
       "connect-remote-runtime",
       "connect-ios-client",
       "connect-android-client",
