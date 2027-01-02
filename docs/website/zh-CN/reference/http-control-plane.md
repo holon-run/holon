@@ -1502,11 +1502,11 @@ HTTP 绑定凭据 profile，且不会启动子进程。撤销（`allow_launch: f
 
 **`GET /api/control/connector-packages/:source/:id/:version/oauth/authorization-code`** — 检查 OAuth 授权码（PKCE）支持
 
-针对已安装的 `auth: oauth` 包（不含 MCP stdio 包）的只读能力探测。返回 `{ supported, provider_supported, callback_configured, callback_base_url_is_loopback, redirect_uri?, unavailable_code?, unavailable_reason?, issuer?, scopes_supported? }`。仅当授权服务器支持 Authorization Code + PKCE（`S256`）及公开动态客户端注册，且宿主机配置了非 loopback 的 HTTPS `callback_base_url` 时，`supported` 才为 `true`。不会注册客户端、不会写入会话或凭据，也不会信任浏览器 `Host`/`Origin` 请求头。
+**Beta**（自 `v0.66.0-beta.20270101` 起）：针对已安装的 `auth: oauth` 包（不含 MCP stdio 包）的只读能力探测。返回 `{ supported, provider_supported, callback_configured, callback_base_url_is_loopback, redirect_uri?, unavailable_code?, unavailable_reason?, issuer?, scopes_supported? }`。仅当授权服务器支持 Authorization Code + PKCE（`S256`）及公开动态客户端注册，且宿主机配置了非 loopback 的 HTTPS `callback_base_url` 时，`supported` 才为 `true`。不会注册客户端、不会写入会话或凭据，也不会信任浏览器 `Host`/`Origin` 请求头。
 
 **`POST /api/control/connector-packages/:source/:id/:version/oauth/authorization-code/start`** — 发起 OAuth 授权码（PKCE）登录
 
-使用仅由宿主机受控非 loopback HTTPS `callback_base_url` 与固定路径 `/oauth/callback` 组成的固定 `redirect_uri`，在共享 `$HOLON_HOME/oauth_sessions` 目录中创建 15 分钟有效的一次性 PKCE（`S256`）会话。请求体：
+**Beta**（自 `v0.66.0-beta.20270101` 起）：使用仅由宿主机受控非 loopback HTTPS `callback_base_url` 与固定路径 `/oauth/callback` 组成的固定 `redirect_uri`，在共享 `$HOLON_HOME/oauth_sessions` 目录中创建 15 分钟有效的一次性 PKCE（`S256`）会话。请求体：
 
 ```json
 {
@@ -1519,7 +1519,7 @@ HTTP 绑定凭据 profile，且不会启动子进程。撤销（`allow_launch: f
 
 **`POST /api/control/connector-packages/:source/:id/:version/oauth/authorization-code/complete`** — 完成 OAuth 授权码（PKCE）登录
 
-使用从浏览器粘贴的完整回调 URL（或原始授权码）完成待处理的一次性 PKCE 会话。请求体：
+**Beta**（自 `v0.66.0-beta.20270101` 起）：使用从浏览器粘贴的完整回调 URL（或原始授权码）完成待处理的一次性 PKCE 会话。请求体：
 
 ```json
 {

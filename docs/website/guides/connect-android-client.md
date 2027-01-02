@@ -114,7 +114,7 @@ already submitted to the runtime is unaffected.
   Unavailable or unconfigured model options are filtered automatically so only callable candidates appear in the picker.
   - For ACP-backed agents, the picker displays ACP model and thinking-level choices, shows the current effective model and any pending next-turn model when they differ, surfaces model or thinking-level errors, and supports refreshing live choices (when available) or resetting either setting to default. Changes save to the agent without switching a running task and take effect on the next turn.
 - **System Share Sheet Integration:** Share text, links, or documents from other Android apps directly into an agent's input composer.
-- **Agent @ Completion:** Type a standalone `@` in the input composer to open
+- **Agent @ Completion** (**Beta**, since `v0.66.0-beta.20270102`): Type a standalone `@` in the input composer to open
   a completion menu listing up to 8 agents loaded in the app, filtered by
   agent ID or display name (case-insensitive substring match). The menu does
   not open for embedded forms such as `me@web`, `@@web`, or `@` in a URL,

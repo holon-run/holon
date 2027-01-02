@@ -168,7 +168,7 @@ printf '{"account":"acct_9","limit":10}\n' | \
   holon connector call ledger listEntries --agent main --args-stdin
 ```
 
-默认情况下，`holon connector call` 会等待连接器的 `request_timeout_ms`；可传入 `--timeout <DURATION>`（例如 `500ms`、`30s` 或 `2m`）来限制单次调用的客户端等待时间。请求发送前的失败会报告 `control_request_not_sent`。请求发送后若发生客户端超时、EOF 或连接错误，会在断开连接时取消在途请求，命令会报告 `connector_call_result_unknown`；请先核对上游状态再重试。
+**Beta**（自 `v0.66.0-beta.20270101` 起）：`holon connector call` 默认等待连接器的 `request_timeout_ms`，不再因连续 10 秒未收到数据而超时。可传入 `--timeout <DURATION>`（例如 `500ms`、`30s` 或 `2m`）来限制单次调用的客户端等待时间。请求发送前的失败会报告 `control_request_not_sent`。请求发送后若发生客户端超时、EOF 或连接错误，会在断开连接时取消在途请求，命令会报告 `connector_call_result_unknown`；请先核对上游状态再重试。
 
 调用未绑定的连接器或工具会直接返回 `403 mcp_grant_denied`，不会发送上游请求。GraphQL 失败时会返回脱敏后的 `502 mcp_transport_error`，不会暴露上游错误详情。
 

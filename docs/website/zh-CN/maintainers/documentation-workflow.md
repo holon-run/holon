@@ -159,6 +159,12 @@ npm --prefix .tools run sync:generated
 
 OpenAPI、HTTP 路由、CLI、运行时状态枚举和模型工具 schema 快照由主 CI 单独检查。发布契约变更前运行 `make snapshots-check`。如果变更是有意为之，运行 `make snapshots-refresh`，审阅生成的 diff，然后重新运行 `make snapshots-check`。
 
+## 版本同步检查
+
+对照推荐稳定版和首次提供该功能的测试版。若某一步仅适用于测试版，在中英文对应步骤旁标注版本。标记和版本号写在同一行：**Beta**（自 `vX.Y.Z-beta.YYYYMMDD` 起）。相邻的稳定版选项无需标注。
+
+更新推荐版本时，同步修改中英文首页和 Android APK 下载链接，移除已进入稳定版的功能标记。站点构建会检查这些链接，逐页比对 `concepts/`、`guides/`、`reference/` 的中英文 Beta 版本号，并提示目标版本不高于推荐稳定版的标记。具体操作仍需对照发布标签核实。
+
 ## 发布说明
 
 `siteUrl` 配置为 `https://holon.run`，因此发布会为生产域名暴露规范的 sitemap 和 feed URL。

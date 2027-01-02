@@ -1851,13 +1851,14 @@ and manages pooled MCP tool sessions on a running daemon.
   string. `--args-json` must be a JSON object; any `--arg` key overrides the
   same key in `--args-json`. `--args-stdin` reads one JSON object from stdin
   and is mutually exclusive with `--arg` and `--args-json`.
-  By default the call waits for the connector's `request_timeout_ms`; pass
-  `--timeout <DURATION>` (for example `500ms`, `30s`, or `2m`) to cap the
-  client wait for this call only. Failures before the request is sent report
-  `control_request_not_sent`. If a client timeout, EOF, or connection error
-  occurs after the request is sent, the in-flight request is cancelled on
-  disconnect and the command reports `connector_call_result_unknown`; check
-  upstream state before retrying.
+  **Beta** (since `v0.66.0-beta.20270101`): `holon connector call` now waits for the
+  connector’s `request_timeout_ms` instead of timing out after 10 seconds
+  without a response. Pass `--timeout <DURATION>` (for
+  example `500ms`, `30s`, or `2m`) to cap the client wait for this call only.
+  Failures before the request is sent report `control_request_not_sent`. If a
+  client timeout, EOF, or connection error occurs after the request is sent,
+  the in-flight request is cancelled on disconnect and the command reports
+  `connector_call_result_unknown`; check upstream state before retrying.
 - `sessions <CONNECTOR_ID> [--agent ID]` lists active pooled MCP tool sessions
   for that connector (optionally filtered by `--agent`). Each item includes
   `session_key`, `connector_id`, `scope`, `transport`, `idle`, `in_flight`,

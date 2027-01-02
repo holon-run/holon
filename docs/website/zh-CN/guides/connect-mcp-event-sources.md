@@ -32,7 +32,7 @@ Holon 不在 runtime 二进制中捆绑连接器插件；官方 MCP stdio 包发
 - `agentinbox-feishu-mcp`（飞书 / Lark MCP）
 - `agentinbox-wecom-mcp`（WeCom 智能机器人 MCP）
 - `agentinbox-gitea-mcp`（Gitea MCP）
-- `membase-mcp`（Membase 托管 MCP，Streamable HTTP + OAuth）
+- `membase-mcp`（**Beta**，自 `v0.66.0-beta.20270101` 起；Membase 托管 MCP，Streamable HTTP + OAuth）
 
 同一目录同时支撑 CLI（`holon config connector catalog`）、Web GUI（**官方目录**）与 HTTP API（`GET /api/control/connector-packages/catalog`）。每个 MCP stdio 包声明字面量 `command` 与 `args`（例如 `npx -y @holon-run/agentinbox-plugin-github@0.3.0`）、映射到子进程 `env` 名称的类型化 `config` 字段、映射到 `env` 名称的 `credentials` 槽位，以及必需的 `permissions`。
 
@@ -67,7 +67,7 @@ holon config connector bind --agent main --connector github --tool <TOOL_NAME>
 - 一个可通过 `streamable_http`（`http://` 或 `https://` 端点）或 `stdio`（本地可执行程序）访问的 MCP 服务器。
   - 事件订阅要求服务器声明 `io.modelcontextprotocol/events` 扩展。
   - 按需工具调用要求服务器提供标准 MCP 工具接口（`tools/list` 和 `tools/call`）。
-- 如果服务器需要认证，请在注册实例前准备好 `$HOLON_HOME/credentials.json` 中的凭据 profile。配置 `oauth` 包时，Web GUI 也能通过 Device Code 或 Authorization Code + PKCE 创建 OAuth 凭据配置（见下文在 Web GUI 中使用 Remote MCP OAuth）：
+- 如果服务器需要认证，请在注册实例前准备好 `$HOLON_HOME/credentials.json` 中的凭据 profile。配置 `oauth` 包时，Web GUI 也能通过 Device Code 或 Authorization Code + PKCE（**Beta**，自 `v0.66.0-beta.20270101` 起）创建 OAuth 凭据配置（见下文在 Web GUI 中使用 Remote MCP OAuth）：
   - **Bearer token（最简单）：** 从标准输入读取 token，按 `Ctrl+D` 结束：
 
     ```bash
@@ -104,7 +104,7 @@ holon config connector bind --agent main --connector github --tool <TOOL_NAME>
     OAuth 凭据配置：
     - **Device Code：** 服务器声明 `device_authorization_endpoint`（或经过核验的
       官方包声明了匹配的 `auth.deviceCode` 回退）时自动使用。
-    - **Authorization Code + PKCE（无头回调粘贴流程）：** Device Code 不可用，且
+    - **Authorization Code + PKCE（无头回调粘贴流程）**（**Beta**，自 `v0.66.0-beta.20270101` 起）：Device Code 不可用，且
       授权服务器支持 Authorization Code + PKCE（`S256`）与公共动态客户端注册
       （例如 `membase-mcp`）时使用。对于远程 Web GUI 会话，Holon 宿主仅根据
       部署者配置的非 loopback HTTPS `HOLON_CALLBACK_BASE_URL` 加上
@@ -381,7 +381,7 @@ printf '{"repo":"example/project","include_history":true}\n' | \
   holon connector call team-events lookup_item --agent main --args-stdin
 ```
 
-默认情况下，`holon connector call` 会等待连接器的 `request_timeout_ms`；可传入 `--timeout <DURATION>`（例如 `500ms`、`30s` 或 `2m`）来限制单次调用的客户端等待时间。请求发送前的失败会报告 `control_request_not_sent`。请求发送后若发生客户端超时、EOF 或连接错误，会在断开连接时取消在途请求，命令会报告 `connector_call_result_unknown`；请先核对上游状态再重试。
+**Beta**（自 `v0.66.0-beta.20270101` 起）：`holon connector call` 默认等待连接器的 `request_timeout_ms`，不再因连续 10 秒未收到数据而超时。可传入 `--timeout <DURATION>`（例如 `500ms`、`30s` 或 `2m`）来限制单次调用的客户端等待时间。请求发送前的失败会报告 `control_request_not_sent`。请求发送后若发生客户端超时、EOF 或连接错误，会在断开连接时取消在途请求，命令会报告 `connector_call_result_unknown`；请先核对上游状态再重试。
 
 当工具返回 MCP `image` 内容块时，Holon 会把每张图片解码写入 `$AGENT_HOME/tmp/mcp-<uuid>.<ext>`（`png`、`jpg`、`webp` 或 `gif`，其他 MIME 类型回退为 `.bin`），并在输出中用 `{ "type": "image", "mime_type": "...", "byte_len": ..., "saved_path": "..." }` 替换该内容块。文本块保持不变。
 

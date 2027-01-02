@@ -815,7 +815,7 @@ Holon 把**监听地址**和**通告地址**分开：
 `HOLON_CALLBACK_BASE_URL` 环境变量覆盖。这样即便 `advertise_url` 指向远程地址，同主机
 webhook 回调仍可正常工作。
 
-Web GUI 的 OAuth 授权码 + PKCE 登录也使用 `<callback_base_url>/oauth/callback` 作为固定回调地址。该回调必须能被浏览器访问并识别，因此请把 `HOLON_CALLBACK_BASE_URL` 设置为部署者配置的非 loopback HTTPS URL，并向 OAuth 提供方预注册 `<HOLON_CALLBACK_BASE_URL>/oauth/callback`。当 `callback_base_url` 仅为 loopback 或不是 HTTPS 时，Web GUI 会报告原因，并引导你配置 HTTPS 回调基础 URL，或在 Holon 宿主机上运行 `holon config credentials oauth login`。
+**Beta**（自 `v0.66.0-beta.20270101` 起）：Web GUI 的 OAuth 授权码 + PKCE 登录也使用 `<callback_base_url>/oauth/callback` 作为固定回调地址。该回调必须能被浏览器访问并识别，因此请把 `HOLON_CALLBACK_BASE_URL` 设置为部署者配置的非 loopback HTTPS URL，并向 OAuth 提供方预注册 `<HOLON_CALLBACK_BASE_URL>/oauth/callback`。当 `callback_base_url` 仅为 loopback 或不是 HTTPS 时，Web GUI 会报告原因，并引导你配置 HTTPS 回调基础 URL，或在 Holon 宿主机上运行 `holon config credentials oauth login`。
 
 ## Inbox 载荷上限
 
