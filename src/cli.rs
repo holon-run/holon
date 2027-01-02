@@ -759,7 +759,7 @@ Connection profiles:
     holon --profile lab agent send --from <SENDER> <TARGET> \"Check status\"
     holon --profile lab agent invoke --from <CALLER> --agent <TARGET> \"Run checks\"
     holon --profile lab agent enqueue --agent <TARGET> \"Continue\"
-  Single-agent remote commands require an explicit target (`--agent` / `<AGENT_ID>` / `--from`) and never map local defaults or `self`. Local-only modes (`serve`, `daemon start|logs`, `events tail --offline`, `debug runtime-db`, `memory-index rebuild`) are rejected before side effects.")]
+  Single-agent remote commands require an explicit target (`--agent` / `<AGENT_ID>` / `--from`) and never map local defaults or `self`. Local-only modes (`serve`, `daemon start|logs`, `events tail --offline`, `debug prompt --offline`, `debug runtime-db`, `memory-index rebuild`) are rejected before side effects.")]
 pub struct Cli {
     /// Request machine-readable JSON output for the selected command
     #[arg(long, global = true)]
@@ -2493,6 +2493,11 @@ pub enum DebugCommands {
         text: String,
         #[arg(long)]
         agent: Option<String>,
+        #[arg(
+            long,
+            help = "Preview prompt in-process against local disk state without connecting to the daemon"
+        )]
+        offline: bool,
         #[arg(
             long = "authority-class",
             alias = "trust",

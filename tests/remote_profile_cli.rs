@@ -650,6 +650,16 @@ async fn two_node_reads_writes_and_caller_matrix_never_cross_nodes() -> Result<(
         vec![
             "--profile",
             "remote",
+            "debug",
+            "prompt",
+            "--agent",
+            B,
+            "--offline",
+            "hello",
+        ],
+        vec![
+            "--profile",
+            "remote",
             "workspace",
             "attach",
             "--agent",
@@ -667,6 +677,63 @@ async fn two_node_reads_writes_and_caller_matrix_never_cross_nodes() -> Result<(
     assert_eq!(local.requests(), 0);
     assert_eq!(remote.requests(), 0);
 
+    // 4b. Online remote `debug prompt --agent <ID> <TEXT>` stays supported and
+    // is served by the remote daemon's control endpoint.
+    remote.reset_requests();
+    let debug_prompt = home
+        .command(
+            Some(A),
+            "runtime_instruction",
+            &[
+                "--profile",
+                "remote",
+                "debug",
+                "prompt",
+                "--manifest",
+                "--agent",
+                B,
+                "hello",
+            ],
+        )
+        .output()
+        .await?;
+    assert!(
+        debug_prompt.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&debug_prompt.stdout),
+        String::from_utf8_lossy(&debug_prompt.stderr)
+    );
+    let debug_manifest: Value = serde_json::from_slice(&debug_prompt.stdout)
+        .expect("remote debug prompt --manifest prints pure JSON on stdout");
+    assert!(debug_manifest.is_object());
+    assert!(remote.requests() >= 1);
+    assert_eq!(local.requests(), 0);
+    remote.reset_requests();
+
+    // 4c. Local default `debug prompt` routes through the local daemon, never
+    // in-process, and `--offline` is rejected on remote profiles only.
+    local.reset_requests();
+    let local_prompt = home
+        .command(
+            None,
+            "operator_instruction",
+            &["debug", "prompt", "--manifest", "--agent", B, "hello"],
+        )
+        .output()
+        .await?;
+    assert!(
+        local_prompt.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&local_prompt.stdout),
+        String::from_utf8_lossy(&local_prompt.stderr)
+    );
+    let local_manifest: Value = serde_json::from_slice(&local_prompt.stdout)
+        .expect("local debug prompt --manifest prints pure JSON on stdout");
+    assert!(local_manifest.is_object());
+    assert!(local.requests() >= 1, "local default must call the daemon");
+    assert_eq!(remote.requests(), 0, "local default never crosses nodes");
+    local.reset_requests();
+
     // 5. Unknown target returns remote error without falling back to local.
     let unknown = home
         .command(
@@ -678,6 +745,96 @@ async fn two_node_reads_writes_and_caller_matrix_never_cross_nodes() -> Result<(
         .await?;
     assert!(!unknown.status.success());
     assert_eq!(local.requests(), 0);
+
+    Ok(())
+}
+
+/// #6138: default local `debug prompt` calls the control API on the running
+/// daemon and fails fast (hinting `--offline`) when no daemon listens; only the
+/// explicit `--offline` mode opens local disk state in-process.
+#[tokio::test]
+async fn local_debug_prompt_routes_through_daemon_and_offline_is_explicit() -> Result<()> {
+    let local = NodeFixture::spawn(LOCAL_TOKEN).await?;
+    let mut home = CliHome::new(&local.base, LOCAL_TOKEN)?;
+
+    // Default mode hits the local daemon over HTTP.
+    local.reset_requests();
+    let online = home
+        .command(
+            None,
+            "operator_instruction",
+            &["debug", "prompt", "--agent", B, "hello"],
+        )
+        .output()
+        .await?;
+    assert!(
+        online.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&online.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&online.stdout).is_empty());
+    assert!(local.requests() >= 1);
+    assert!(
+        !home.path().join("state").join("runtime.sqlite").exists(),
+        "default mode must not open runtime.sqlite in-process"
+    );
+
+    // No daemon listening: fail fast with an `--offline` hint, no fallback.
+    home.local_addr = "127.0.0.1:1".to_string();
+    let stopped = home
+        .command(
+            None,
+            "operator_instruction",
+            &["debug", "prompt", "--agent", B, "hello"],
+        )
+        .output()
+        .await?;
+    assert!(!stopped.status.success());
+    assert!(stopped.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&stopped.stderr);
+    assert!(stderr.contains("--offline"), "stderr={stderr}");
+    assert!(
+        !home.path().join("state").join("runtime.sqlite").exists(),
+        "unreachable daemon must not trigger an in-process runtime fallback"
+    );
+
+    // Explicit `--offline` previews in-process and keeps stdout pure JSON. The
+    // in-process runtime reads this home's own disk state (not the daemon's),
+    // so seed agent B there first; it still resolves the configured model
+    // chain, so it needs a placeholder provider key like the daemon fixtures.
+    let mut offline_config = TestConfigBuilder::new()
+        .with_data_dir(home.path().to_path_buf())
+        .build_retained();
+    offline_config.default_agent_id = B.to_string();
+    let offline_host =
+        RuntimeHost::new_with_provider(offline_config, Arc::new(StubProvider::new("ok")))?;
+    offline_host.create_named_agent(B, None).await?;
+    drop(offline_host);
+    let mut offline_cmd = home.command(
+        None,
+        "operator_instruction",
+        &[
+            "debug",
+            "prompt",
+            "--offline",
+            "--manifest",
+            "--agent",
+            B,
+            "hello",
+        ],
+    );
+    offline_cmd.env("OPENAI_API_KEY", "offline-debug-prompt-test-key");
+    let offline = offline_cmd.output().await?;
+    assert!(
+        offline.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&offline.stdout),
+        String::from_utf8_lossy(&offline.stderr)
+    );
+    let manifest: Value = serde_json::from_slice(&offline.stdout)
+        .expect("--offline --manifest prints pure ProjectionManifest JSON on stdout");
+    assert!(manifest.is_object());
+    assert!(home.path().join("state").join("runtime.sqlite").exists());
 
     Ok(())
 }

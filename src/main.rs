@@ -2747,55 +2747,77 @@ async fn dump_prompt(
     remote_client: Option<LocalClient>,
     text: String,
     agent: Option<String>,
+    offline: bool,
     authority_class: AuthorityClass,
     manifest: bool,
     budget: Option<usize>,
 ) -> Result<()> {
-    if let Some(client) = remote_client {
-        let caller = control_caller()?;
-        let client = client.with_caller_agent_id(caller)?;
-        let agent = resolve_agent_id(&client, agent).await?;
-        let response = client
-            .debug_prompt_with_options(
-                &agent,
-                &holon::client::wire::DebugPromptRequest {
-                    text,
-                    authority_class: Some(authority_class),
-                    manifest: Some(manifest),
-                    budget,
-                },
-            )
-            .await?;
-        if manifest {
-            let manifest_json = response
-                .get("manifest")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| anyhow!("remote debug-prompt response omitted manifest"))?;
-            print!("{manifest_json}");
+    if offline {
+        anyhow::ensure!(
+            remote_client.is_none(),
+            "`debug prompt --offline` is local-only and cannot be used with a remote `--profile`"
+        );
+        let host = RuntimeHost::new(config.clone())?;
+        let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
+        let prompt = if let Some(budget) = budget {
+            host.preview_agent_prompt_with_budget(&agent, text, authority_class, budget)
+                .await?
         } else {
-            let dump = response
-                .get("dump")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| anyhow!("remote debug-prompt response omitted dump"))?;
-            println!("{dump}");
+            host.preview_agent_prompt(&agent, text, authority_class)
+                .await?
+        };
+        if manifest {
+            print!("{}", prompt.projection_manifest().canonical_json()?);
+        } else {
+            println!("{}", prompt.render_dump());
         }
         return Ok(());
     }
-    let host = RuntimeHost::new(config.clone())?;
-    let agent = agent.unwrap_or_else(|| config.default_agent_id.clone());
-    let prompt = if let Some(budget) = budget {
-        host.preview_agent_prompt_with_budget(&agent, text, authority_class, budget)
-            .await?
-    } else {
-        host.preview_agent_prompt(&agent, text, authority_class)
-            .await?
-    };
+    let caller = control_caller()?;
+    let client = client_or_local(&config, remote_client.as_ref(), caller)?;
+    let is_remote = client.is_remote();
+    let agent = resolve_agent_id(&client, agent)
+        .await
+        .map_err(|err| local_debug_prompt_daemon_hint(is_remote, err))?;
+    let response = client
+        .debug_prompt_with_options(
+            &agent,
+            &holon::client::wire::DebugPromptRequest {
+                text,
+                authority_class: Some(authority_class),
+                manifest: Some(manifest),
+                budget,
+            },
+        )
+        .await
+        .map_err(|err| local_debug_prompt_daemon_hint(is_remote, err))?;
     if manifest {
-        print!("{}", prompt.projection_manifest().canonical_json()?);
+        let manifest_json = response
+            .get("manifest")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow!("debug-prompt response omitted manifest"))?;
+        print!("{manifest_json}");
     } else {
-        println!("{}", prompt.render_dump());
+        let dump = response
+            .get("dump")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow!("debug-prompt response omitted dump"))?;
+        println!("{dump}");
     }
     Ok(())
+}
+
+/// Default `debug prompt` never falls back to an in-process runtime: when the
+/// local daemon is unreachable the caller must start it or opt into `--offline`.
+fn local_debug_prompt_daemon_hint(is_remote: bool, err: anyhow::Error) -> anyhow::Error {
+    if is_remote {
+        return err;
+    }
+    err.context(
+        "local `debug prompt` queries the running local daemon and never falls back to an \
+         in-process runtime; start the local daemon (`holon daemon start`) or pass `--offline` \
+         to preview in-process against local disk state",
+    )
 }
 
 #[cfg(test)]
@@ -3011,6 +3033,7 @@ async fn handle_debug_command(
         DebugCommands::Prompt {
             text,
             agent,
+            offline,
             authority_class,
             manifest,
             budget,
@@ -3020,6 +3043,7 @@ async fn handle_debug_command(
                 remote_client,
                 text,
                 agent,
+                offline,
                 authority_class,
                 manifest,
                 budget,
