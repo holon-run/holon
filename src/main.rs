@@ -2810,7 +2810,7 @@ async fn dump_prompt(
 /// Default `debug prompt` never falls back to an in-process runtime: when the
 /// local daemon is unreachable the caller must start it or opt into `--offline`.
 fn local_debug_prompt_daemon_hint(is_remote: bool, err: anyhow::Error) -> anyhow::Error {
-    if is_remote {
+    if is_remote || !is_local_daemon_connection_failure(&err) {
         return err;
     }
     err.context(
@@ -2818,6 +2818,29 @@ fn local_debug_prompt_daemon_hint(is_remote: bool, err: anyhow::Error) -> anyhow
          in-process runtime; start the local daemon (`holon daemon start`) or pass `--offline` \
          to preview in-process against local disk state",
     )
+}
+
+/// Only a transport-level failure to reach the daemon (HTTP connect error or a
+/// refused/missing local socket) means "daemon not running"; business errors
+/// such as an unknown agent keep their original message.
+fn is_local_daemon_connection_failure(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_connect)
+        {
+            return true;
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            ) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

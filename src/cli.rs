@@ -2491,7 +2491,10 @@ pub enum MemoryCommands {
 pub enum DebugCommands {
     Prompt {
         text: String,
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Target agent. When omitted: online mode uses the declared caller agent (HOLON_CALLER_AGENT_ID), --offline uses the configured default agent; pass the same --agent to compare both modes"
+        )]
         agent: Option<String>,
         #[arg(
             long,

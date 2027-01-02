@@ -779,6 +779,20 @@ async fn local_debug_prompt_routes_through_daemon_and_offline_is_explicit() -> R
         "default mode must not open runtime.sqlite in-process"
     );
 
+    // A business error from a reachable daemon (unknown agent) keeps its own
+    // message; the `--offline` hint is reserved for connection failures.
+    let unknown = home
+        .command(
+            None,
+            "operator_instruction",
+            &["debug", "prompt", "--agent", "missing-agent", "hello"],
+        )
+        .output()
+        .await?;
+    assert!(!unknown.status.success());
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(!stderr.contains("--offline"), "stderr={stderr}");
+
     // No daemon listening: fail fast with an `--offline` hint, no fallback.
     home.local_addr = "127.0.0.1:1".to_string();
     let stopped = home
