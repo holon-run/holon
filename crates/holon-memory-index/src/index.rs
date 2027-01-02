@@ -57,7 +57,7 @@ const SECONDS_PER_DAY: f64 = 86_400.0;
 
 const MEMORY_INDEX_DOCUMENT_SCHEMA_VERSION: i64 = 3;
 
-const MEMORY_INDEX_DOCUMENT_PROJECTION_VERSION: i64 = 1;
+const MEMORY_INDEX_DOCUMENT_PROJECTION_VERSION: i64 = 2;
 
 pub const MEMORY_INDEX_BACKFILL_CURSOR: &str = "full";
 
@@ -506,7 +506,6 @@ fn upsert_document_if_needed_for_rebuild_scan_tx(
     }
 }
 
-#[cfg(test)]
 fn upsert_document_if_needed_tx(connection: &Connection, document: &MemoryDocument) -> Result<()> {
     let hash = projection_hash(document)?;
     let document_key = document_key(document);
@@ -536,6 +535,11 @@ fn upsert_document_if_needed_tx(connection: &Connection, document: &MemoryDocume
         !state_matches || !document_projection_is_complete_tx(connection, &document_key, &hash)?;
     if needs_projection_refresh {
         upsert_document_tx(connection, document)?;
+        upsert_source_state_tx(
+            connection,
+            document,
+            source_id_from_ref(&document.source_ref),
+        )?;
     }
     Ok(())
 }
@@ -2320,6 +2324,43 @@ impl IndexStore {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// Call only after a complete, successful scan (including an empty directory).
+    pub fn repair_markdown_sources(
+        &self,
+        agent_id: &str,
+        documents: &[MemoryDocument],
+    ) -> Result<()> {
+        let mut current = HashSet::new();
+        for document in documents {
+            anyhow::ensure!(
+                document.agent_id == agent_id
+                    && document.source_kind == "agent_memory_markdown"
+                    && current.insert(document_key(document)),
+                "invalid Markdown source set"
+            );
+        }
+        self.run_write_transaction("memory_index.repair_markdown_sources", |tx| {
+            let mut query = tx.prepare(
+                "SELECT document_key FROM memory_documents
+                 WHERE agent_id = ?1 AND source_kind = 'agent_memory_markdown'
+                 UNION SELECT document_key FROM memory_index_source_state
+                 WHERE agent_id = ?1 AND source_kind = 'agent_memory_markdown'",
+            )?;
+            let existing = query
+                .query_map([agent_id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for key in existing {
+                if !current.contains(&key) {
+                    delete_document_tx(tx, &key)?;
+                }
+            }
+            for document in documents {
+                upsert_document_if_needed_tx(tx, document)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn upsert_document(&self, document: &MemoryDocument) -> Result<()> {

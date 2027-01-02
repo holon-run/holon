@@ -28,6 +28,52 @@ fn runtime_ref_accepts_supported_namespaces() {
 }
 
 #[test]
+fn curated_memory_refs_round_trip_only_canonical_selectors() {
+    for suffix in [
+        "release-channels",
+        "a_3:preamble",
+        "0:body:part_1",
+        "self:sec_0123456789abcdef",
+        "operator:sec_0123456789abcdef_fedcba9876543210:part_27",
+    ] {
+        let value = format!("agent_memory:{suffix}");
+        assert_eq!(RuntimeRef::parse(&value).unwrap().source_ref(), value);
+    }
+    assert!(RuntimeRef::parse(&format!("agent_memory:{}", "x".repeat(64))).is_ok());
+    for suffix in [
+        "",
+        ".hidden",
+        "_self",
+        "-operator",
+        "general.md",
+        "a/b",
+        "../self",
+        "Self",
+        "2026-01",
+        "2026-02-19-log",
+        "中文",
+        "t:",
+        "t:unknown",
+        "t:part_1",
+        "t:sec_0123456789ABCDEF",
+        "t:sec_123",
+        "t:sec_0123456789abcdef_2",
+        "t:sec_0123456789abcdef_fedcba9876543210_2",
+        "t:body:part_01",
+        "t:body:part_0",
+        "t:preamble:part_+1",
+        "t:body:part_2:",
+        "t:body:part_18446744073709551616",
+        &"x".repeat(65),
+    ] {
+        assert!(
+            RuntimeRef::parse(&format!("agent_memory:{suffix}")).is_err(),
+            "{suffix}"
+        );
+    }
+}
+
+#[test]
 fn canonical_namespaced_record_ids_preserve_the_exact_source_identity() {
     for (source_ref, expected) in [
         (

@@ -326,8 +326,8 @@
         }
       ],
       "tool_count": 18,
-      "tool_description_chars": 12270,
-      "tool_description_estimated_tokens": 3134,
+      "tool_description_chars": 12506,
+      "tool_description_estimated_tokens": 3196,
       "tool_names": [
         "WaitFor",
         "CreateWorkItem",
@@ -1054,8 +1054,8 @@
         }
       ],
       "tool_count": 18,
-      "tool_description_chars": 13198,
-      "tool_description_estimated_tokens": 3386,
+      "tool_description_chars": 13434,
+      "tool_description_estimated_tokens": 3448,
       "tool_names": [
         "AdvisoryDecision",
         "WaitFor",

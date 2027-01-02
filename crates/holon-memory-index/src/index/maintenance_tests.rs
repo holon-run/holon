@@ -3,8 +3,7 @@ use std::cell::{Cell, RefCell};
 use super::*;
 use crate::maintenance::{
     consume_initial_dirty_marker, IndexOutbox, IndexOutboxChange, MaintenanceSources,
-    MemoryMarkdownSource, OutboxConsumption, RebuildPage, RebuildSourceRecord, RebuildSources,
-    RebuildStart,
+    OutboxConsumption, RebuildPage, RebuildSourceRecord, RebuildSources, RebuildStart,
 };
 use crate::test_support::{maintenance_test_documents, maintenance_test_job};
 use tempfile::tempdir;
@@ -138,8 +137,8 @@ impl MaintenanceSources for TestSources<'_> {
         }
     }
 
-    fn markdown_sources(&self) -> Vec<MemoryMarkdownSource> {
-        Vec::new()
+    fn markdown_documents(&self) -> Result<Vec<MemoryDocument>> {
+        Ok(Vec::new())
     }
 }
 

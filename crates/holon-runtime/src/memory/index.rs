@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::{
-    agent_template::{agent_memory_operator_path, agent_memory_self_path},
+    memory::markdown,
     memory::refs::{RuntimeRef, ToolExecutionRefSelector, ToolOutputSelector},
     object_resolver::RuntimeObjectResolver,
     runtime_db::{EvidenceKind, RuntimeDb, RuntimeIndexOperation, RuntimeIndexOutboxRow},
@@ -25,7 +25,10 @@ use crate::{
 };
 
 #[cfg(all(test, holon_lib_test_shard = "c"))]
-use crate::types::WorkspaceEntry;
+use crate::{
+    agent_template::{agent_memory_operator_path, agent_memory_self_path},
+    types::WorkspaceEntry,
+};
 
 use holon_memory_index::projection::{
     self, episode_document, memory_get_result, message_document, message_document_body_with_limit,
@@ -34,8 +37,8 @@ use holon_memory_index::projection::{
 use holon_memory_index::{
     all_backfill_source_kinds, document_key_for, is_non_memory_source_kind,
     maintenance::{
-        self, IndexOutbox, IndexOutboxChange, MaintenanceSources, MemoryMarkdownSource,
-        OutboxConsumption, RebuildPage, RebuildSourceRecord, RebuildSources, RebuildStart,
+        self, IndexOutbox, IndexOutboxChange, MaintenanceSources, OutboxConsumption, RebuildPage,
+        RebuildSourceRecord, RebuildSources, RebuildStart,
     },
     status::{aggregate_index_status, IndexOutboxStatus},
     IndexStore, MemoryDocument, PendingSource, PreparedPendingSource, RebuildJob, WriterMetrics,
@@ -94,19 +97,22 @@ pub fn request_memory_index_rebuild(
 }
 
 pub fn repair_memory_index_for_paths(storage: &AppStorage, changed_paths: &[String]) -> Result<()> {
-    let known = known_memory_markdown_sources(storage);
+    let directory = storage.data_dir().join("memory");
     if !changed_paths.iter().any(|path| {
         let path = Path::new(path);
-        known.iter().any(|known| {
-            path == known.path || known.path.ends_with(path) || path.ends_with(&known.path)
-        })
+        path == directory
+            || path == Path::new("memory")
+            || path
+                .parent()
+                .is_some_and(|parent| parent == directory || parent == Path::new("memory"))
     }) {
         return Ok(());
     }
     let index = MemoryIndex::open(storage)?;
-    let result = index
-        .store
-        .repair_markdown_sources(&storage_agent_id(storage), &known);
+    let result = index.store.repair_markdown_sources(
+        &storage_agent_id(storage),
+        &agent_memory_documents(storage)?,
+    );
     index
         .store
         .finish_write("memory_index.repair_changed_paths", result)
@@ -420,6 +426,9 @@ fn get_memory_with_limit(
         }
         return Ok(Some(memory));
     }
+    if source_ref.starts_with("agent_memory:") {
+        anyhow::bail!("invalid curated memory reference; re-run MemorySearch");
+    }
 
     let index = match ensure_memory_index_current(storage, active_workspace_id) {
         Ok(index) => index,
@@ -585,21 +594,6 @@ fn log_legacy_index_deprecation(storage: &AppStorage) {
             "legacy memory index v1 is ignored by memory index v2; run explicit rebuild/backfill if historical search results are needed"
         );
     }
-}
-
-fn known_memory_markdown_sources(storage: &AppStorage) -> Vec<MemoryMarkdownSource> {
-    vec![
-        MemoryMarkdownSource {
-            name: "self",
-            title: "Agent self memory",
-            path: agent_memory_self_path(storage.data_dir()),
-        },
-        MemoryMarkdownSource {
-            name: "operator",
-            title: "Operator collaboration memory",
-            path: agent_memory_operator_path(storage.data_dir()),
-        },
-    ]
 }
 
 #[cfg(all(test, holon_lib_test_shard = "c"))]
@@ -828,12 +822,9 @@ fn document_for_pending_source(
     source: &PendingSource,
 ) -> Result<Option<MemoryDocument>> {
     match source.source_kind.as_str() {
-        "agent_memory_markdown" => known_memory_markdown_sources(storage)
+        "agent_memory_markdown" => Ok(agent_memory_documents(storage)?
             .into_iter()
-            .find(|known| known.source_ref() == source.source_ref)
-            .map(|known| known.read_document(&storage_agent_id(storage)))
-            .transpose()
-            .map(|value| value.flatten()),
+            .find(|doc| doc.source_ref == source.source_ref)),
         "message" => message_document_by_id(storage, &source.source_id, false),
         "brief" => brief_document_by_id(storage, &source.source_id),
         "context_episode" => context_episode_document_by_id(storage, &source.source_id),
@@ -849,12 +840,13 @@ fn document_for_runtime_ref(
     any_agent_message: bool,
 ) -> Result<Option<MemoryDocument>> {
     match runtime_ref {
-        RuntimeRef::AgentMemory { name } => known_memory_markdown_sources(storage)
-            .into_iter()
-            .find(|known| known.name == name)
-            .map(|known| known.read_document(&storage_agent_id(storage)))
-            .transpose()
-            .map(|value| value.flatten()),
+        RuntimeRef::AgentMemory { topic, selector } => markdown::get(
+            storage.data_dir(),
+            &storage_agent_id(storage),
+            topic,
+            selector.as_ref(),
+        )
+        .map(Some),
         RuntimeRef::WorkspaceProfile { .. } => Ok(None),
         RuntimeRef::Brief { id } => brief_document_by_id(storage, id),
         RuntimeRef::Message { id } => message_document_by_id(storage, id, any_agent_message),
@@ -879,14 +871,7 @@ fn document_for_runtime_ref(
 }
 
 fn agent_memory_documents(storage: &AppStorage) -> Result<Vec<MemoryDocument>> {
-    let agent_id = storage_agent_id(storage);
-    let mut documents = Vec::new();
-    for source in known_memory_markdown_sources(storage) {
-        if let Some(document) = source.read_document(&agent_id)? {
-            documents.push(document);
-        }
-    }
-    Ok(documents)
+    markdown::documents(storage.data_dir(), &storage_agent_id(storage))
 }
 
 fn semantic_brief_is_retrievable(brief: &BriefRecord) -> bool {
@@ -1088,8 +1073,8 @@ impl MaintenanceSources for RuntimeIndexSources<'_> {
         prepare_pending_source(self.storage, source)
     }
 
-    fn markdown_sources(&self) -> Vec<MemoryMarkdownSource> {
-        known_memory_markdown_sources(self.storage)
+    fn markdown_documents(&self) -> Result<Vec<MemoryDocument>> {
+        agent_memory_documents(self.storage)
     }
 }
 
@@ -1275,3 +1260,6 @@ mod tool_retirement_tests;
 #[cfg(holon_lib_test_shard = "c")]
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, holon_lib_test_shard = "c"))]
+mod markdown_tests;

@@ -212,9 +212,28 @@ preferences, collaboration patterns, autonomy expectations, communication
 style, and cross-workspace rules that should influence future work but are not
 mandatory enough to live in `AGENTS.md`.
 
-Phase 1 should not split Markdown memory by date or allow arbitrary
-agent-created topic files by default. If these files become too large, Holon
-can later introduce `memory/topics/*.md` as a controlled expansion.
+Curated topics are flat `memory/<topic>.md` files (for example `general.md` or
+`release-channels.md`). Stems match `[a-z0-9][a-z0-9_-]{0,63}` in full and
+must not begin with a `YYYY-MM` date. Discovery and live reads accept only
+direct regular files, never symlinks on the directory or files. Empty files and
+unchanged initial templates do not enter search. Additional topics are not
+automatically included in the system prompt.
+
+The derived index scans up to 256 directory entries. It reserves the first
+slots for self and operator, then selects by ASCII filename order within the
+scan, up to 32 files. It splits on top-level `## ` headings outside backtick
+and tilde fences, preserving a nonempty preamble (excluding a leading title)
+or a headingless body. Parts contain at most 4,000 Unicode characters, preferring
+boundaries outside fences, then lines, then scalar boundaries for long lines.
+There is no duplicate whole-file search row. At 128 parts or 256,000 indexed
+characters per agent, indexing stops before the next over-budget part.
+These are index limits, not write limits: `quota_truncated` and `quota_reason`
+on result metadata indicate partial coverage, not transient `stale_reasons`.
+
+Projection version 2 replaces the old whole-file rows in the derived index,
+without a runtime database migration. Incremental repair reconciles the complete
+agent Markdown set in one transaction, including confirmed deletions. A failed
+scan is not an empty set. Resumable rebuild uses the same document projection.
 
 Only compact, high-priority slices should be loaded by default. The rest should
 be searchable and retrievable on demand.
@@ -331,8 +350,7 @@ The phase-1 implementation uses a rebuildable SQLite FTS5 index under
 `agent_home/.holon/indexes/memory.sqlite3`. The index stores Holon-owned memory
 records and curated projections only:
 
-- `agent_home/memory/self.md`;
-- `agent_home/memory/operator.md`;
+- curated `agent_home/memory/<topic>.md` files, including self and operator;
 - briefs;
 - context episodes;
 - work items.
@@ -468,8 +486,7 @@ not become Holon's only memory source.
 Recommended posture:
 
 - `agent_home/AGENTS.md` is loaded guidance, not a general memory dump.
-- `agent_home/memory/self.md` and `agent_home/memory/operator.md` are the
-  phase-1 Markdown memory files. They should be searched and selectively
+- `agent_home/memory/<topic>.md` files should be searched and selectively
   loaded rather than injected wholesale.
 - workspace-generated memory may be materialized as Markdown, but should be
   treated as a projection over evidence.
@@ -505,7 +522,7 @@ The model intentionally leaves advanced features for later:
 - Should workspace-generated memory be stored only in runtime state, only as
   Markdown, or both?
 - When should Holon promote `memory/self.md` or `memory/operator.md` content
-  into future `memory/topics/*.md` files?
+  into separate topic files?
 - What is the minimum `MemorySearch` result shape needed for agents to cite
   retrieved memory safely?
 - Should an explicit `Remember` tool be added in the first implementation, or
