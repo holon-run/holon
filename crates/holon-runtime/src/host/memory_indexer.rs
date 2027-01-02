@@ -78,6 +78,7 @@ impl RuntimeHost {
         // notify driven by other agents' writes.
         let mut agent_retry_not_before: HashMap<String, (tokio::time::Instant, u32)> =
             HashMap::new();
+        let mut next_markdown_scan = tokio::time::Instant::now();
         loop {
             if self.inner.daemon_indexer_token.is_cancelled() {
                 break;
@@ -174,10 +175,18 @@ impl RuntimeHost {
                     continue;
                 }
             };
+            // External file writes produce neither an outbox row nor a notification.
+            // Reconcile on the fallback cadence, not on every unrelated runtime write.
+            let now = tokio::time::Instant::now();
+            let scan_markdown = now >= next_markdown_scan;
+            if scan_markdown {
+                next_markdown_scan = now + Self::DAEMON_INDEXER_FALLBACK_POLL;
+            }
             let agent_ids = runtime_agent_ids
                 .into_iter()
                 .chain(pending_source_agent_ids.iter().cloned())
                 .chain(self_heal_agent_ids.iter().cloned())
+                .chain(backfill_candidates.into_iter().filter(|_| scan_markdown))
                 .collect::<std::collections::BTreeSet<_>>();
 
             let mut did_work = false;

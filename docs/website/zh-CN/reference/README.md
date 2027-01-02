@@ -42,7 +42,31 @@ order: 40
 <!-- INDEX:START -->
 
 - [CLI 参考](./cli.md)
-  Holon 命令行界面——基于 holon --help 验证（v0.61.0）。
+  按任务查找 CLI 命令、参数和示例。命令树基于 v0.61.0。
+  <!-- mdorigin:index kind=article -->
+
+- [CLI：Agent](./cli-agents.md)
+  创建、发现、运行、观测、消息通信与管理 Holon Agent 的 CLI 命令和关键参数。
+  <!-- mdorigin:index kind=article -->
+
+- [CLI：任务、队列与定时器](./cli-tasks.md)
+  管理 Agent 队列、后台任务、WorkItem、定时器与多轮运行的 CLI 命令。
+  <!-- mdorigin:index kind=article -->
+
+- [CLI：工作区与 Worktree](./cli-workspace.md)
+  查看和切换 Agent 工作区以及管理受管 Worktree 的 CLI 命令。
+  <!-- mdorigin:index kind=article -->
+
+- [CLI：连接器、事件与收件箱](./cli-connectors.md)
+  管理连接器配置与包、运行时事件、Agent 收件箱与连接器工具调用的 CLI 命令。
+  <!-- mdorigin:index kind=article -->
+
+- [CLI：运行时、Daemon 与配置文件](./cli-runtime.md)
+  管理连接配置文件、远程 CLI、daemon、HTTP 服务、终端 UI 与调试工具的 CLI 命令和关键参数。
+  <!-- mdorigin:index kind=article -->
+
+- [CLI：模型、配置与记忆](./cli-models.md)
+  管理模型选择、提供商、凭据、运行时配置、初始化、记忆检索与离线内置手册的 CLI 命令。
   <!-- mdorigin:index kind=article -->
 
 - [CLI 契约清单](./cli-contract-inventory.md)

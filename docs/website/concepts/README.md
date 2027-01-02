@@ -11,7 +11,7 @@ behaviors you can rely on. Start with the runtime model, then read the pages
 that support your work.
 
 The first group covers agents and their setup: guidance, templates, skills,
-and workspaces. The next follows continuing work through objectives, tasks,
+connectors, and workspaces. The next follows continuing work through objectives, tasks,
 events, collaboration, memory, and context. The remaining pages explain model
 selection, Local Apps, delivered results, and trust and access boundaries.
 
@@ -38,6 +38,10 @@ belong in [Runtime specs](../spec/).
   How reusable workflows relate to tool capabilities, skill management, and loaded agent guidance.
   <!-- mdorigin:index kind=article -->
 
+- [Connectors and access](./connectors-and-access.md)
+  How connector packages, instances, and credentials work, and why granting access does not subscribe an agent to events.
+  <!-- mdorigin:index kind=article -->
+
 - [Workspaces and working directories](./workspaces.md)
   Agent Home, project workspaces, execution roots, and worktrees, with the limits of workspace isolation.
   <!-- mdorigin:index kind=article -->
@@ -47,7 +51,7 @@ belong in [Runtime specs](../spec/).
   <!-- mdorigin:index kind=article -->
 
 - [Events, waits, and wakeups](./events-and-waits.md)
-  How messages, task results, timers, and external events let an agent pause and resume authorized work.
+  How messages, task results, timers, Inbox events, and waits let an agent pause and resume authorized work.
   <!-- mdorigin:index kind=article -->
 
 - [Multi-agent collaboration](./multi-agent-collaboration.md)

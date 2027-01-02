@@ -137,6 +137,24 @@ General rules:
 | `work_item:` | `work_item:work_123` | WorkItem state store | Returns current/latest WorkItem state and stable plan/result refs where available. |
 | `episode:` | `episode:ep_123` | context episode store | Returns archived episode record content and source refs. |
 
+`agent_memory:<topic>` directly reads a live curated file subject to the
+inline character cap. See [curated memory](agent-and-workspace-memory.md)
+for topic restrictions and index budgets. Search returns **opaque** locators
+with `:body`, `:preamble` or `:sec_<heading-hash>` appended. Repeated headings
+also append `_<body-hash>`. Hashes are the first 16 lowercase hex digits of
+SHA-256 over UTF-8: trim heading text and collapse whitespace runs to one ASCII
+space; trim the complete section body (without the heading) before splitting
+for the body hash. Only split blocks append `:part_<k>`, where `k` is a
+positive decimal integer without leading zeros.
+
+Search and live reads expose `topic`, optional `heading`, and one-based
+inclusive `start_line` and `end_line`. Split parts also carry `part_index`,
+`part_count` and, unless last, `next_part_ref`. A locator is not a historical
+snapshot: MemoryGet re-parses the live file and rejects missing or ambiguous
+locators, including identical duplicates. Re-search, deduplicate headings or
+request the whole file explicitly. It never falls back to another section or
+an index snapshot. The locator grants no additional cross-agent authority.
+
 The initial `tool_execution:` selectors are:
 
 ```text

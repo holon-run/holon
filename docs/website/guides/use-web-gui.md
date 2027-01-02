@@ -469,8 +469,9 @@ Connector Catalog — showing the installed-package count), and **Advanced**
       `device_authorization_endpoint` (or a verified official package declares
       a matching `auth.deviceCode` fallback). Open the verification URL and
       enter the user code to authorize.
-    - **Authorization Code + PKCE** is offered when Device Code is unavailable
-      and the authorization server supports Authorization Code + PKCE (`S256`)
+    - **Authorization Code + PKCE** (**Beta**, since `v0.66.0-beta.20270101`)
+      is offered when Device Code is unavailable and the authorization server
+      supports Authorization Code + PKCE (`S256`)
       with public dynamic client registration. The dialog shows the fixed
       redirect URI derived from the host's non-loopback HTTPS
       `HOLON_CALLBACK_BASE_URL` plus `/oauth/callback`. Open the authorization

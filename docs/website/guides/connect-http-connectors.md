@@ -1,19 +1,24 @@
 ---
 title: "Connect HTTP APIs as agent tools"
-summary: "Register an OpenAPI, GraphQL, or JSON-RPC service as a connector, bind its operations to an agent, and call them without exposing credentials."
+summary: "Register an OpenAPI, GraphQL, or JSON-RPC service as a connector and let an agent call it without exposing credentials."
 order: 109
 ---
 
 # Connect HTTP APIs as agent tools
 
-This guide shows how an operator registers an OpenAPI, GraphQL, or JSON-RPC
-service in Holon, syncs its schema, binds operations to an agent, and calls
-them through the runtime host.
+Register an OpenAPI, GraphQL, or JSON-RPC service, sync its schema, and grant
+an agent access to the connector. The host calls the API on the agent's behalf.
 
-You can also create OpenAPI, GraphQL, and JSON-RPC connectors and manage their
-bindings in the Web GUI under **Settings → Models & Capabilities → Connectors**
-(see [Web GUI Settings](use-web-gui.md#settings)). The CLI steps below remain
-useful for headless or scripted environments.
+HTTP connectors expose tools only. To receive events, use an
+[MCP subscription](connect-mcp-event-sources.md) or an
+[Inbox webhook](connect-external-events.md).
+
+You can also install verified HTTP packages from the
+[official connector catalog](/connectors/) or create manual OpenAPI, GraphQL,
+and JSON-RPC connectors and manage their bindings in the Web GUI under
+**Settings → Models & Capabilities → Connectors** (see
+[Web GUI Settings](use-web-gui.md#settings)). The CLI steps below remain useful
+for headless or scripted environments.
 
 ## When to use this
 
@@ -25,20 +30,15 @@ document:
   a separate MCP server wrapper.
 - Credentials stay in `$HOLON_HOME/credentials.json` on the host instead of
   agent shell environments.
-- Per-agent bindings in `$HOLON_HOME/config.json` control which operations each
-  agent can call.
-
-HTTP connectors provide on-demand tools only. For inbound event subscriptions
-into an agent inbox, use an MCP connector
-([Connect MCP event sources and tools](/guides/connect-mcp-event-sources.md)).
+- Bindings in `$HOLON_HOME/config.json` control which connectors an agent can use.
 
 ## Official connector catalog
 
 For supported services, you can install a declarative connector package instead
-of typing a manual `--openapi` URL. The official catalog is published at
-`https://holon.run/connectors/` with a searchable directory page, a detail page
-for each service, and a versioned index at `/connectors/index.json` that
-records each file's size and SHA-256 digest.
+of typing a manual `--openapi` URL. Browse the
+[official connector catalog](/connectors/) for a searchable directory page, a
+detail page for each service, and a versioned index at `/connectors/index.json`
+that records each file's size and SHA-256 digest.
 
 Each HTTP connector package contains immutable declarative data
 (`connector.yaml`, `README.md`, an optional icon, and for OpenAPI 3 or JSON-RPC
@@ -46,7 +46,7 @@ a single self-contained `openapi.yaml` or `openrpc.json` schema document), with
 no executable code or credentials. The single `schema: 1` catalog supports
 OpenAPI 3, GraphQL, JSON-RPC, MCP stdio, and Remote MCP (`streamable_http`)
 packages (see
-[Official MCP connector packages](/guides/connect-mcp-event-sources.md#official-mcp-connector-packages)).
+[Official MCP connector packages](connect-mcp-event-sources.md#official-mcp-connector-packages)).
 Released versions are never overwritten; fixes ship as a new version. See
 `connectors/README.md` in the repository for the manifest format and validation
 rules.
@@ -70,13 +70,13 @@ rules.
   Switching versions or rotating a referenced credential evicts pooled sessions
   and local discovery caches.
 
-Install a package, register an instance from it, and bind operations:
+Install a package, register an instance from it, and grant access:
 
 ```bash
 holon config connector catalog
 holon config connector install billing --version 1.0.0
 holon config connector add billing-api --package billing@1.0.0 --credential billing-prod
-holon config connector bind --agent main --connector billing-api --tool listInvoices
+holon config connector bind --agent main --connector billing-api
 ```
 
 - Installing a package grants no permissions: registering the instance,
@@ -153,7 +153,7 @@ For all package commands and confirmation flags, see
 Manage all connectors locally as the operator with `holon config connector`
 (`holon config mcp` is an alias). Instances and bindings are stored in
 `$HOLON_HOME/config.json` under `connectors.instances` and
-`connectors.bindings`.
+`connectors.access`.
 
 ### OpenAPI
 
@@ -230,24 +230,18 @@ cached locally and reused.
 
 ## 3. Bind operations to an agent
 
-Registering a connector does not expose it to any agent. Bind operations to an
-agent with `holon config connector bind`:
+Binding `billing` gives `main` access to **all operations** on that instance.
+Check the API account's permissions before granting access. For read-only
+access, use a separate instance with a read-only credential.
 
 ```bash
-holon config connector bind --agent main --connector billing \
-  --tool get:/echo \
-  --tool post:/items/{item}
+holon config connector bind --agent main --connector billing
 ```
 
-- Repeat `--tool` to expose specific operations. Pass `--tool '*'` (quoted in
-  your shell) to expose all tools; omitting `--tool` also exposes all tools.
-- Repeated `bind` calls merge by `(agent, connector)`.
-- HTTP connectors have no events and reject `--event` and `--delivery` (event
-  subscriptions apply only to MCP connectors).
-
-Remove a binding with `holon config connector unbind --agent main --connector
-billing`. Pass `--tool` to remove selected tools. `unbind` refuses to remove
-access that a broader binding still covers; narrow that binding first.
+The deprecated `--tool` flag does not restrict access. To revoke access, run
+`holon config connector unbind --agent main --connector billing` without
+`--tool`. If a wildcard grant still covers `main`, `unbind` fails. Review
+which other agents depend on that grant before changing it.
 
 ## 4. Call operations
 
@@ -283,15 +277,17 @@ printf '{"account":"acct_9","limit":10}\n' | \
   holon connector call ledger listEntries --agent main --args-stdin
 ```
 
-By default `holon connector call` waits for the connector's
-`request_timeout_ms`; pass `--timeout <DURATION>` (for example `500ms`, `30s`,
-or `2m`) to cap the client wait for one call. Failures before the request is
-sent report `control_request_not_sent`. If a client timeout, EOF, or
-connection error occurs after the request is sent, the in-flight request is
-cancelled on disconnect and the command reports
-`connector_call_result_unknown`; check upstream state before retrying.
+**Beta** (since `v0.66.0-beta.20270101`): `holon connector call` now waits for the
+connector’s `request_timeout_ms` instead of timing out after 10 seconds
+without a response. Pass
+`--timeout <DURATION>` (for example `500ms`, `30s`, or `2m`) to cap the client
+wait for one call. Failures before the request is sent report
+`control_request_not_sent`. If a client timeout, EOF, or connection error
+occurs after the request is sent, the in-flight request is cancelled on
+disconnect and the command reports `connector_call_result_unknown`; check
+upstream state before retrying.
 
-Calling an unbound connector or tool returns `403 mcp_grant_denied` without
+Calling an unbound connector returns `403 mcp_grant_denied` without
 sending an upstream request. GraphQL failures return a sanitized
 `502 mcp_transport_error` without exposing upstream error details.
 
@@ -305,7 +301,7 @@ holon config connector show billing
 ```
 
 `list` returns `{instances: [...]}`. `show <ID>` returns `{instance, bindings}`,
-where each binding includes `agent_id`, `tools`, and `events`.
+where each binding includes `agent_id`, `source`, and `access_scope`.
 
 Toggle or delete a connector:
 
@@ -344,6 +340,10 @@ holon config connector remove billing
 
 ## See also
 
-- [Connect MCP event sources and tools](/guides/connect-mcp-event-sources.md)
+- [Connectors and access](../concepts/connectors-and-access.md)
+- [Events, waits, and wakeups](../concepts/events-and-waits.md)
+- [Official connector catalog](/connectors/)
+- [Connect MCP event sources and tools](connect-mcp-event-sources.md)
+- [Connect external events: Webhooks from GitHub to incident alerts](connect-external-events.md)
 - [Configuration reference: Connectors](/reference/configuration.md#mcp-plugin-host)
 - [CLI reference: Connector tools](/reference/cli.md#connector-tools)

@@ -1,6 +1,6 @@
 // Verify the actual deployment artifact, including mdorigin's code-config bundling.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import worker from "./dist/cloudflare/worker.mjs";
 import { documentationLayout } from "../.theme/docs-layout.mjs";
 
@@ -24,6 +24,32 @@ async function fetchPage(route, accept = "text/html") {
   }), env, { waitUntil: (promise) => promise.catch((error) => { throw error; }) });
   assert.equal(response.status, 200, route);
   return response.text();
+}
+
+function checkGuideIndex(pages, sidebar, html, markdown) {
+  const root = pages[0].href;
+  const expected = [];
+  let previous;
+  for (const { subgroup, href } of pages.slice(1)) {
+    assert.ok(subgroup, href);
+    if (subgroup !== previous) expected.push(subgroup);
+    expected.push(href);
+    previous = subgroup;
+  }
+  const section = sidebar.split('<section class="docs-nav__group"')
+    .find(part => part.includes(`href="${root}"`));
+  const catalog = html.match(/<section class="catalog-page"[^>]*>([\s\S]*?)<\/section>/g);
+  assert.equal(catalog?.length, 1, root);
+  const index = markdown.match(/<!-- INDEX:START -->([\s\S]*?)<!-- INDEX:END -->/)?.[1];
+  assert.ok(index, root);
+  for (const fragment of [section, catalog[0]]) {
+    const items = [...fragment.matchAll(/<h2>([^<]+)<\/h2>|class="docs-nav__subhead"[^>]*>([^<]+)<|href="([^"]+)"/g)]
+      .map(([, heading, label, href]) => href ?? (heading ?? label).replaceAll("&amp;", "&"));
+    assert.deepEqual(fragment === section ? items.slice(2) : items, expected, root);
+  }
+  const items = [...index.matchAll(/^## (.+)$|^- \[.*\]\(\.\/([^/]+)\.md\)$/gm)]
+    .map(([, heading, slug]) => heading ?? root + slug);
+  assert.deepEqual(items, expected, `Markdown guide order: ${root}`);
 }
 
 let pages = 0;
@@ -65,6 +91,7 @@ for (const [locale, groups] of Object.entries(navigation)) {
         assert.ok(html.includes(`id="${id}"`), `TOC target exists: ${entry.href}#${id}`);
       }
       const markdown = await fetchPage(entry.href, "text/markdown");
+      if (entry.href.endsWith("/guides/")) checkGuideIndex(group.pages, sidebar, html, markdown);
       assert.ok(!markdown.includes('class="docs-layout'), "Markdown negotiation remains unchanged");
       pages++;
     }
@@ -77,8 +104,17 @@ for (const route of ["/", "/zh-CN/", "/blog/", "/zh-CN/blog/", "/templates/", "/
 }
 const blogIndex = await fetchPage("/blog/");
 // Keep client downloads ahead of setup and feature details on both homepages.
+let stable;
 for (const route of ["/", "/zh-CN/"]) {
   const html = await fetchPage(route);
+  const recommended = html.match(/class="home-start__boundary"[^>]*>[^<]*<a href="https:\/\/github\.com\/holon-run\/holon\/releases\/tag\/(v\d+\.\d+\.\d+)">\1<\/a>/);
+  assert.ok(recommended, `Expected a stable release link with matching text: ${route}`);
+  stable ??= recommended[1];
+  assert.equal(recommended[1], stable, `Recommended release differs: ${route}`);
+  for (const [, href] of html.matchAll(/href="([^"]+\.apk)"/g)) {
+    assert.equal(href, `https://github.com/holon-run/holon/releases/download/${stable}/holon-android-${stable}.apk`,
+      `Android download must match the recommended release: ${route}`);
+  }
   const clients = html.indexOf('id="clients"');
   assert.ok(clients >= 0 && clients < html.indexOf('id="install"'), `Client downloads near the top: ${route}`);
   assert.ok(clients < html.indexOf("</section>", html.indexOf('class="home-hero"')), `Downloads inside hero: ${route}`);
@@ -91,6 +127,28 @@ for (const route of ["/", "/zh-CN/"]) {
   assert.ok(!downloads.includes("groups.google.com"), `No testing-group detour: ${route}`);
   assert.ok(!html.includes("groups.google.com/g/holon-pioneers/c/Cgs_KEAjdN0"), route);
 }
+// Compare only feature notices, not historical release references or blog posts.
+async function betaNotices(locale) {
+  const notices = [];
+  for (const section of ["concepts", "guides", "reference"]) {
+    const dir = new URL(`../${locale}${section}/`, import.meta.url);
+    for (const file of await readdir(dir, { recursive: true })) {
+      if (!file.endsWith(".md")) continue;
+      const text = await readFile(new URL(file, dir), "utf8");
+      for (const line of text.split("\n")) {
+        if (!line.includes("**Beta**")) continue;
+        const tag = line.match(/`(v\d+\.\d+\.\d+)-beta\.\d{8}(?:\.\d+)?`/);
+        assert.ok(tag, `Include the first beta tag on the notice line: ${locale}${section}/${file}`);
+        assert.ok(tag[1].localeCompare(stable, "en", { numeric: true }) > 0,
+          `Review obsolete Beta notice in ${locale}${section}/${file}: ${tag[0]} vs ${stable}`);
+        notices.push(`${section}/${file}: ${tag[0]}`);
+      }
+    }
+  }
+  return notices.sort();
+}
+assert.deepEqual(await betaNotices("zh-CN/"), await betaNotices(""), "Beta notices differ across locales");
+
 for (const route of ["/guides/connect-ios-client", "/zh-CN/guides/connect-ios-client"]) {
   const html = await fetchPage(route);
   assert.ok(html.includes("apps.apple.com/us/app/holon-agent-remote/id6819978897"), route);

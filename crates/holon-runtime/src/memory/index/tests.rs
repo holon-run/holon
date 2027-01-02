@@ -239,7 +239,7 @@ fn memory_search_indexes_agent_memory_and_repairs_external_edits() {
     refresh_memory_index_bounded(&storage, None, 10).unwrap();
     let results = search_memory(&storage, "混合搜索", 10, None, false).unwrap();
     assert!(results.iter().any(|result| {
-        result.source_ref == "agent_memory:self" && result.snippet.contains("混合")
+        result.source_ref == "agent_memory:self:body" && result.snippet.contains("混合")
     }));
 }
 
@@ -277,7 +277,7 @@ fn shared_memory_index_is_scoped_by_agent_for_search_and_get() {
     let alpha_results = search_memory(&alpha, "shared-index-sentinel", 10, None, true).unwrap();
     assert!(alpha_results
         .iter()
-        .any(|result| result.source_ref == "agent_memory:self"
+        .any(|result| result.source_ref == "agent_memory:self:body"
             && result.agent_id == "alpha"
             && result.snippet.contains("alpha private recall")));
     assert!(alpha_results
@@ -287,7 +287,7 @@ fn shared_memory_index_is_scoped_by_agent_for_search_and_get() {
     let beta_results = search_memory(&beta, "shared-index-sentinel", 10, None, true).unwrap();
     assert!(beta_results
         .iter()
-        .any(|result| result.source_ref == "agent_memory:self"
+        .any(|result| result.source_ref == "agent_memory:self:body"
             && result.agent_id == "beta"
             && result.snippet.contains("beta private recall")));
     assert!(beta_results.iter().all(|result| result.agent_id == "beta"));
@@ -332,7 +332,7 @@ fn shared_memory_index_dirty_and_readiness_are_scoped_by_agent() {
         .unwrap()
         .iter()
         .any(|result| result.agent_id == "beta"
-            && result.source_ref == "agent_memory:self"
+            && result.source_ref == "agent_memory:self:body"
             && result.snippet.contains("beta [initial] slice")));
 
     beta.append_brief(&brief_with_workspace(
@@ -354,7 +354,7 @@ fn shared_memory_index_dirty_and_readiness_are_scoped_by_agent() {
         .unwrap()
         .iter()
         .any(|result| result.agent_id == "alpha"
-            && result.source_ref == "agent_memory:self"
+            && result.source_ref == "agent_memory:self:body"
             && result.snippet.contains("alpha [rebuild]")));
     refresh_memory_index_bounded(&beta, Some("ws-beta"), 10).unwrap();
     assert!(search_memory(&beta, "fresh", 10, Some("ws-beta"), true)
@@ -1117,9 +1117,10 @@ fn consume_runtime_outbox_stops_at_failed_row_and_retains_backlog() {
     .unwrap();
 
     // The middle row must fail projection: `agent_memory:self` points at
-    // a directory, so reading the source document returns a real error.
-    let self_memory_dir = agent_memory_self_path(storage.data_dir());
-    std::fs::create_dir_all(&self_memory_dir).unwrap();
+    // invalid UTF-8, so reading the source document returns a real error.
+    let invalid_memory = agent_memory_self_path(storage.data_dir());
+    std::fs::create_dir_all(invalid_memory.parent().unwrap()).unwrap();
+    std::fs::write(&invalid_memory, [0xff]).unwrap();
 
     let noop = |id: String| RuntimeIndexChange {
         agent_id: "default".into(),
@@ -1179,7 +1180,7 @@ fn consume_runtime_outbox_stops_at_failed_row_and_retains_backlog() {
 
     // Clear the failure and retry: replay resumes at the failed row, the
     // applied prefix is not re-processed, and the backlog fully drains.
-    std::fs::remove_dir(&self_memory_dir).unwrap();
+    std::fs::remove_file(&invalid_memory).unwrap();
     index.refresh_sources(&storage, None, 10).unwrap();
     let status = index.index_status(&storage, "default").unwrap();
     assert_eq!(status.cursor, 3);
@@ -1332,7 +1333,7 @@ fn deleting_known_memory_markdown_removes_index_row() {
     assert!(search_memory(&storage, "deletable", 10, None, false)
         .unwrap()
         .iter()
-        .any(|result| result.source_ref == "agent_memory:self"));
+        .any(|result| result.source_ref == "agent_memory:self:body"));
 
     fs::remove_file(&path).unwrap();
     repair_memory_index_for_paths(&storage, &[path.display().to_string()]).unwrap();
@@ -1340,7 +1341,7 @@ fn deleting_known_memory_markdown_removes_index_row() {
     assert!(!search_memory(&storage, "deletable", 10, None, false)
         .unwrap()
         .iter()
-        .any(|result| result.source_ref == "agent_memory:self"));
+        .any(|result| result.source_ref == "agent_memory:self:body"));
     assert!(get_memory(&storage, "agent_memory:self", None, None)
         .unwrap()
         .is_none());
@@ -1638,7 +1639,7 @@ fn controlled_changed_paths_repair_known_memory_markdown_only() {
     let results = search_memory(&storage, "Chinese", 10, None, false).unwrap();
     assert!(results
         .iter()
-        .any(|result| result.source_ref == "agent_memory:operator"));
+        .any(|result| result.source_ref == "agent_memory:operator:body"));
 }
 
 #[test]
@@ -2143,7 +2144,7 @@ fn rebuild_intent_marks_index_stale_and_is_consumed_by_bounded_refresh() {
     assert!(stale
         .results
         .iter()
-        .any(|result| result.source_ref == "agent_memory:self"));
+        .any(|result| result.source_ref == "agent_memory:self:body"));
 
     let status = refresh_memory_index_bounded(&storage, None, 10).unwrap();
     assert_eq!(status.freshness, "fresh");
@@ -2156,7 +2157,7 @@ fn rebuild_intent_marks_index_stale_and_is_consumed_by_bounded_refresh() {
         search_memory(&storage, "refreshed-only-token", 10, None, false)
             .unwrap()
             .iter()
-            .any(|result| result.source_ref == "agent_memory:self")
+            .any(|result| result.source_ref == "agent_memory:self:body")
     );
     assert!(!MemoryIndex::open(&storage)
         .unwrap()
@@ -2179,8 +2180,17 @@ fn failed_rebuild_preserves_intent_for_retry() {
     rebuild_memory_index(&storage, None).unwrap();
 
     let self_path = agent_memory_self_path(dir.path());
-    fs::remove_file(&self_path).unwrap();
-    fs::create_dir(&self_path).unwrap();
+    // Unreadable topics no longer abort the rebuild; force a store failure.
+    fs::write(&self_path, "content to project").unwrap();
+    MemoryIndex::open(&storage)
+        .unwrap()
+        .store
+        .test_connection()
+        .execute_batch(
+            "CREATE TRIGGER fail_projection BEFORE INSERT ON memory_documents
+             BEGIN SELECT RAISE(ABORT, 'test rebuild failure'); END;",
+        )
+        .unwrap();
     request_memory_index_rebuild(&storage, None, "test_rebuild_failure").unwrap();
 
     refresh_memory_index_bounded(&storage, None, 10).unwrap_err();
@@ -2283,7 +2293,7 @@ fn sliced_rebuild_persists_progress_and_prunes_old_documents() {
     assert!(
         obsolete_results
             .iter()
-            .all(|result| result.source_ref != "agent_memory:self"),
+            .all(|result| result.source_ref != "agent_memory:self:body"),
         "unexpected obsolete self-memory result: {obsolete_results:?}"
     );
     assert!(
@@ -2538,7 +2548,7 @@ fn daemon_self_heal_flow_backfills_and_clears_dirty_marker() {
         search_memory(&storage, "self-heal backfill sentinel", 10, None, false)
             .unwrap()
             .iter()
-            .any(|result| result.source_ref == "agent_memory:self")
+            .any(|result| result.source_ref == "agent_memory:self:body")
     );
 }
 

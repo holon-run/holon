@@ -41,6 +41,37 @@ fn test_host() -> (tempfile::TempDir, RuntimeHost) {
 }
 
 #[tokio::test]
+async fn curated_memory_get_missing_refs_are_not_server_errors() {
+    let (_home, host) = control_token_test_host();
+    host.ensure_default_agent_identity().unwrap();
+    let app = router(AppState::for_tcp(host));
+    for source_ref in [
+        "agent_memory:Self",
+        "agent_memory:missing",
+        "agent_memory:self:body:part_999",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/memory/get")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"source_ref": source_ref}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{source_ref}");
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("MemorySearch"));
+    }
+}
+
+#[tokio::test]
 async fn status_default_reports_missing_default_agent() {
     let (_home, host) = test_host();
     let app = router(AppState::for_tcp(host));

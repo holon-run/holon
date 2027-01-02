@@ -40,24 +40,30 @@ Holon 提供三种与运行时交互的方式：
 
 ## 收到第一个 Agent 的回复后
 
-- **[组建自己的 AI 团队](/zh-CN/guides/organize-agent-skills-and-roles)**：让一个 Agent 整理反馈，另一个负责文档。无需配置团队登录。
-- **[和同事共用一个 Agent](/zh-CN/guides/share-with-your-team)**：部署到共享服务器，配置团队登录，让同事也能给这个 Agent 交办任务。
+| 想试什么？ | 从哪里开始？ | 怎么验证？ |
+| --- | --- | --- |
+| 定时检查 | [让助手常驻](../guides/run-always-on-local-assistant.md)，再[设置定时器](../guides/schedule-agent-work.md)。 | 只关闭客户端，让运行时继续运行。到点后重新连接，在任务记录里查看检查结果。 |
+| 调用外部服务 | 从[目录](/zh-CN/connectors/)选择连接器，给 Agent [授权](../concepts/connectors-and-access.md)，再调用一个只读的 [MCP](../guides/connect-mcp-event-sources.md) 或 [HTTP](../guides/connect-http-connectors.md) 工具。 | 对照上游服务核实返回的数据。 |
+| 跟踪 GitHub PR | [用 `holon inbox follow-pr` 订阅](../guides/connect-mcp-event-sources.md)，再[让评审 Agent 等待事件](../guides/build-code-reviewer.md)。 | 有新评论后，对照 PR 和最新提交的 SHA 核实 Agent 唤醒后的报告。 |
+| 把评审交给另一个 Agent | [从模板创建 Agent](../guides/create-agent.md)，[分配职责](../guides/organize-agent-skills-and-roles.md)，再[委托检查](../guides/delegate-work.md)。 | 要求对方给出文件名和行号，在同一版本中复核问题。 |
+
+一个人可以运行多个 Agent。如果同事也需要用各自的账号登录同一台服务器，请参阅[和同事共用一个 Agent](../guides/share-with-your-team.md)。
 
 ## 探索其他工作方式
 
-- **[运行长生命周期任务](/zh-CN/guides/run-long-lived-task)** — 跟踪进度、等待外部事件并验证完成状态
-- **[委派工作给另一个 Agent](/zh-CN/guides/delegate-work)** — 把有界任务交给子 Agent
-- **[通过 HTTP 自动化 Holon](/zh-CN/guides/automate-over-http)** — 用代码驱动 Holon
-- **[概念](/zh-CN/concepts/)** — Agent、复用角色、工作区与持续工作的心智模型
-- **[CLI 参考](/zh-CN/reference/cli.md)** — 完整命令行接口
-- **[排查 Holon 任务问题](/zh-CN/guides/troubleshooting)** — 诊断常见的安装与运行问题
+- **[运行长生命周期任务](../guides/run-long-lived-task.md)** — 跟踪进度、等待外部事件并验证完成状态
+- **[委派工作给另一个 Agent](../guides/delegate-work.md)** — 把有界任务交给子 Agent
+- **[通过 HTTP 自动化 Holon](../guides/automate-over-http.md)** — 用代码驱动 Holon
+- **[概念](../concepts/)** — Agent、复用角色、工作区与持续工作的心智模型
+- **[CLI 参考](../reference/cli.md)** — 完整命令行接口
+- **[排查 Holon 任务问题](../guides/troubleshooting.md)** — 诊断常见的安装与运行问题
 
 ## 贡献还是内核开发？
 
 如果你打算修改 Holon 本身或为其做贡献：
 
-- **[本地运行 Holon](/zh-CN/maintainers/local-runtime)** — 保守的本地开发工作流程
-- **[文档工作流](/zh-CN/maintainers/documentation-workflow)** — 如何构建和预览本站
+- **[本地运行 Holon](../maintainers/local-runtime.md)** — 保守的本地开发工作流程
+- **[文档工作流](../maintainers/documentation-workflow.md)** — 如何构建和预览本站
 - 仓库 `docs/` 目录 — RFC、实现决策和架构笔记
 
 ## 环境要求
@@ -73,7 +79,7 @@ Holon 提供三种与运行时交互的方式：
 
 ## 寻找内核贡献者规格？
 
-如果你正在参与 Holon 运行时内核开发或需要查看内部状态机契约，请参阅面向维护者的[运行时规格](/zh-CN/spec/)与仓库开发指南。
+如果你正在参与 Holon 运行时内核开发或需要查看内部状态机契约，请参阅面向维护者的[运行时规格](../spec/)与仓库开发指南。
 
 <!-- INDEX:START -->
 

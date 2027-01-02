@@ -194,6 +194,19 @@ publishing a contract change. When a change is intentional, run
 `make snapshots-refresh`, review the generated diff, and then rerun
 `make snapshots-check`.
 
+## Check feature availability
+
+Compare the behavior in the recommended stable release with the first beta
+that shipped it. If only beta users can follow a step, mark that step in both
+languages. Keep the label and tag on one line: **Beta** (since `vX.Y.Z-beta.YYYYMMDD`).
+Leave nearby stable options unmarked.
+
+When updating the recommended release, update both homepages and Android APK
+links together. Remove notices for features now in stable. The site build
+checks the links and compares beta tags per page across languages in
+`concepts/`, `guides/`, and `reference/`. It flags tags at or below the
+recommended version. Review the steps themselves against the release tags.
+
 ## Publishing note
 
 `siteUrl` is configured as `https://holon.run` so publishing exposes canonical

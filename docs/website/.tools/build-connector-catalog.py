@@ -493,6 +493,8 @@ def render_directory(
         )
     guide_links = (
         f'<p class="connector-guide-links">'
+        f'<a href="{base}/concepts/connectors-and-access">{"连接器与访问控制 →" if zh else "Connectors and access →"}</a>'
+        f'<span>·</span>'
         f'<a href="{base}/guides/connect-mcp-event-sources">{"如何接入 MCP 事件源与工具 →" if zh else "Connect MCP event sources & tools →"}</a>'
         f'<span>·</span>'
         f'<a href="{base}/guides/connect-http-connectors">{"如何接入 HTTP API 连接器 →" if zh else "Connect HTTP APIs as agent tools →"}</a>'

@@ -257,6 +257,41 @@ fn source_ref_validation_contract() {
 }
 
 #[tokio::test]
+async fn curated_memory_errors_preserve_validation_and_recovery() {
+    let dir = tempdir().unwrap();
+    let workspace = tempdir().unwrap();
+    let runtime = RuntimeHandle::new(
+        "default",
+        dir.path().to_path_buf(),
+        workspace.path().to_path_buf(),
+        "http://127.0.0.1:7878".into(),
+        Arc::new(StubProvider::new("done")),
+        "default".into(),
+        ContextConfig::default(),
+    )
+    .unwrap();
+    for (source_ref, kind) in [
+        ("agent_memory:Self", "invalid_tool_input"),
+        ("agent_memory:missing", "memory_source_not_found"),
+        ("agent_memory:self:body:part_123", "memory_source_not_found"),
+    ] {
+        let error = tool_error(
+            execute(
+                &runtime,
+                "default",
+                &AuthorityClass::OperatorInstruction,
+                &json!({"source_ref": source_ref}),
+            )
+            .await
+            .err()
+            .unwrap(),
+        );
+        assert_eq!(error.kind, kind);
+        assert!(error.recovery_hint.unwrap().contains("MemorySearch"));
+    }
+}
+
+#[tokio::test]
 async fn memory_get_dispatches_stored_source_refs() {
     let dir = tempdir().unwrap();
     let workspace = tempdir().unwrap();

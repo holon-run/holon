@@ -688,8 +688,9 @@ fn core_shared_sections_preserve_work_authority_and_agent_home_invariants() {
                 "binding instructions even when not hard-enforced",
                 "never as operator-equivalent authority",
                 "/apps/{agent_id}/{app_id}/",
-                "same-origin, runtime authentication, and CSP",
+                "non-operator provenance",
                 "does not grant extra authority",
+                "holon docs apps",
                 "Never echo credentials or secrets",
                 "refusals as explicit boundaries to report",
             ],
@@ -836,12 +837,14 @@ fn system_prompt_explains_durable_work_tracking_and_scheduling_boundaries() {
         "WaitFor resolves ownership from the execution-bound WorkItem first",
         "then an explicit owned open work_item_id",
         "any WorkItem of that agent may hold the wait without migrating",
+        "ownerless tasks wait at agent-lifecycle scope",
         "edits to a plan artifact's body do not change scheduling state",
         "UpdateWorkItem.plan_status does affect WorkItem readiness",
         "Queued runnable WorkItems",
         "yielded or parked WorkItems",
         "continuation frame",
         "do not mark them blocked",
+        "blocked or waiting_for_operator WorkItems",
         "PickWorkItem from runnable A to B records an A -> B continuation",
         "completing B may restore A and end the turn",
         "Completing the execution-bound WorkItem ends the turn",
@@ -892,7 +895,7 @@ fn agent_contract_preserves_identity_and_creation_lineage_boundaries() {
         for rule in [
             "canonical capability policy",
             "canonical lifecycle attachment and active supervision",
-            "Creation provenance and lineage do not create reporting obligations",
+            "Creation provenance and lineage do not create reporting obligations or messaging authority",
             "Reply to the operator for operator work",
             "to the actual delegator for delegated work",
             "using the current task or message routing context",
@@ -1480,4 +1483,106 @@ fn shell_enabled_system_sections_omit_hidden_management_tools_while_no_shell_kee
     assert!(no_shell_invocation.content.contains("`TaskStatus`"));
     assert!(no_shell_invocation.content.contains("`TaskInput`"));
     assert!(no_shell_invocation.content.contains("`TaskStop`"));
+}
+
+#[test]
+fn shared_system_sections_deduplicate_cross_layer_contracts_and_trim_app_details() {
+    use holon_domain::tool_names as tn;
+
+    let spec = |name: &str| ToolSpec {
+        name: name.into(),
+        description: String::new(),
+        input_schema: serde_json::json!({}),
+        freeform_grammar: None,
+    };
+    let tools: Vec<ToolSpec> = [
+        tn::EXEC_COMMAND,
+        tn::EXEC_COMMAND_BATCH,
+        tn::APPLY_PATCH,
+        tn::WAIT_FOR,
+        tn::INVOKE_AGENT,
+        tn::SEND_AGENT_MESSAGE,
+        tn::CREATE_WORK_ITEM,
+        tn::PICK_WORK_ITEM,
+        tn::UPDATE_WORK_ITEM,
+        tn::COMPLETE_WORK_ITEM,
+    ]
+    .into_iter()
+    .map(spec)
+    .collect();
+
+    let sections = build_system_sections(
+        &sample_identity(),
+        &sample_message(),
+        Path::new("/repo"),
+        &LoadedAgentsMd::default(),
+        &LoadedAgentMemory::default(),
+        &SkillsRuntimeView::default(),
+        &tools,
+        ToolPromptContext::default(),
+    );
+    let rendered = crate::render_sections(&sections);
+
+    // Holon App trust rule stays concise in authority_and_trust with a `holon docs apps` pointer
+    // and is not repeated in holon_cli_contract.
+    let authority = sections
+        .iter()
+        .find(|s| s.name == "authority_and_trust")
+        .expect("authority_and_trust section");
+    assert!(authority.content.contains("/apps/{agent_id}/{app_id}/"));
+    assert!(authority.content.contains("non-operator provenance"));
+    assert!(authority.content.contains("holon docs apps"));
+    for trimmed in [
+        "holon.js",
+        "web-GUI stores",
+        "same-origin, runtime authentication, and CSP",
+    ] {
+        assert!(
+            !authority.content.contains(trimmed),
+            "authority_and_trust must not carry niche App implementation detail `{trimmed}`"
+        );
+    }
+    let cli = sections
+        .iter()
+        .find(|s| s.name == "holon_cli_contract")
+        .expect("holon_cli_contract section");
+    assert!(
+        !cli.content.contains("/apps/{agent_id}/{app_id}/"),
+        "holon_cli_contract must not duplicate /apps/{{agent_id}}/{{app_id}}/ provenance rule"
+    );
+
+    // Five-step WaitFor ownership chain lives once in runtime_scheduling_contract, not tool_wait_for.
+    assert_eq!(
+        rendered.matches("execution-bound WorkItem first").count(),
+        1,
+        "five-step WaitFor ownership chain must appear once across system_sections"
+    );
+    let tool_wait_for = sections
+        .iter()
+        .find(|s| s.name == "tool_wait_for")
+        .expect("tool_wait_for section");
+    assert!(tool_wait_for
+        .content
+        .contains("runtime_scheduling_contract"));
+
+    // Delegated reply-routing contract lives once in agent_contract, not verbatim in tool_agent_invocation.
+    assert_eq!(
+        rendered
+            .matches("Reply to the operator for operator work")
+            .count(),
+        1,
+        "reply-routing contract must appear once across system_sections"
+    );
+    let invocation = sections
+        .iter()
+        .find(|s| s.name == "tool_agent_invocation")
+        .expect("tool_agent_invocation section");
+    assert!(invocation.content.contains("agent_contract"));
+
+    // WorkItem scheduling state taxonomy lives once in runtime_scheduling_contract.
+    assert_eq!(
+        rendered.matches("continuation frame").count(),
+        1,
+        "WorkItem continuation-frame scheduling definition must appear once across system_sections"
+    );
 }

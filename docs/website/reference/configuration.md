@@ -953,11 +953,11 @@ different network interface than the default localhost address.
 webhook callbacks working even when `advertise_url` is set to a remote
 address.
 
-Web GUI OAuth Authorization Code + PKCE login also uses
-`<callback_base_url>/oauth/callback` as a fixed redirect URI. Because that
-redirect must be reachable and identifiable from a browser, set
-`HOLON_CALLBACK_BASE_URL` to a deployer-configured non-loopback HTTPS URL and
-pre-register `<HOLON_CALLBACK_BASE_URL>/oauth/callback` with the OAuth
+**Beta** (since `v0.66.0-beta.20270101`): Web GUI OAuth Authorization Code +
+PKCE login also uses `<callback_base_url>/oauth/callback` as a fixed redirect
+URI. Because that redirect must be reachable and identifiable from a browser,
+set `HOLON_CALLBACK_BASE_URL` to a deployer-configured non-loopback HTTPS URL
+and pre-register `<HOLON_CALLBACK_BASE_URL>/oauth/callback` with the OAuth
 provider. When `callback_base_url` is loopback-only or not HTTPS, the Web GUI
 reports the reason and directs you to configure an HTTPS callback base URL or
 run `holon config credentials oauth login` on the Holon host.

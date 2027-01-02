@@ -1,14 +1,16 @@
 ---
 title: "将 HTTP API 接入为 Agent 工具"
-summary: "将 OpenAPI、GraphQL 或 JSON-RPC 服务注册为连接器，将其操作绑定到 Agent，并在不暴露凭据的前提下调用。"
+summary: "将 OpenAPI、GraphQL 或 JSON-RPC 服务注册为连接器，授权 Agent 使用该连接器，并在不暴露凭据的前提下调用。"
 order: 109
 ---
 
 # 将 HTTP API 接入为 Agent 工具
 
-本指南说明操作者如何在 Holon 中注册 OpenAPI、GraphQL 或 JSON-RPC 服务，同步其 schema，将操作绑定到 Agent，并通过 runtime 宿主调用这些操作。
+注册 OpenAPI、GraphQL 或 JSON-RPC 服务，同步 schema，再授权 Agent 使用这个连接器。宿主会代 Agent 调用 API。
 
-也可在 Web GUI 的**设置 → 模型与能力 → 连接器**中创建 OpenAPI、GraphQL 与 JSON-RPC 连接器并管理其绑定（见 [Web GUI 设置](use-web-gui.md#设置)）。下文的 CLI 步骤仍适用于无头或脚本化环境。
+HTTP 连接器只提供工具。要接收事件，请使用 [MCP 订阅](connect-mcp-event-sources.md)或[内置 Inbox Webhook](connect-external-events.md)。
+
+也可在 Web GUI 的**设置 → 模型与能力 → 连接器**中从[官方连接器目录](/zh-CN/connectors/)安装经核验的 HTTP 包，或手动创建 OpenAPI、GraphQL 与 JSON-RPC 连接器并管理其绑定（见 [Web GUI 设置](use-web-gui.md#设置)）。下文的 CLI 步骤仍适用于无头或脚本化环境。
 
 ## 适用场景
 
@@ -16,27 +18,25 @@ order: 109
 
 - Holon 直接在 runtime 宿主上将 schema 操作转换为可调用工具，无需单独封装 MCP 服务器。
 - 凭据保存在宿主上的 `$HOLON_HOME/credentials.json` 中，而不会出现在 Agent 的 shell 环境中。
-- `$HOLON_HOME/config.json` 中按 Agent 划分的绑定控制每个 Agent 可调用哪些操作。
-
-HTTP 连接器仅提供按需工具。如需向 Agent inbox 接入入站事件订阅，请使用 MCP 连接器（[接入 MCP 事件源与工具](/zh-CN/guides/connect-mcp-event-sources.md)）。
+- `$HOLON_HOME/config.json` 中的绑定决定 Agent 可以使用哪些连接器。
 
 ## 官方连接器目录
 
-对于受支持的服务，可以安装声明式连接器包，而不必手动填写 `--openapi` URL。官方目录发布在 `https://holon.run/connectors/`，包含可搜索的目录页、每个服务的详情页，以及位于 `/connectors/index.json` 的版本化索引（记录每个文件的大小与 SHA-256 摘要）。
+对于受支持的服务，可以安装声明式连接器包，而不必手动填写 `--openapi` URL。浏览[官方连接器目录](/zh-CN/connectors/)可查看可搜索的目录页、每个服务的详情页，以及位于 `/connectors/index.json` 的版本化索引（记录每个文件的大小与 SHA-256 摘要）。
 
-每个 HTTP 连接器包只包含不可变的声明式数据（`connector.yaml`、`README.md`、可选图标，以及 OpenAPI 3 或 JSON-RPC 对应的单份自包含 `openapi.yaml` / `openrpc.json` 文档），不含可执行代码或凭据。单一 `schema: 1` 目录同时支持 OpenAPI 3、GraphQL、JSON-RPC、MCP stdio 与远程 MCP（`streamable_http`）包（见[官方 MCP 连接器包](/zh-CN/guides/connect-mcp-event-sources.md#官方-mcp-连接器包)）。已发布版本不会被覆盖，修复会以新版本发布。manifest 格式与校验规则见仓库中的 `connectors/README.md`。
+每个 HTTP 连接器包只包含不可变的声明式数据（`connector.yaml`、`README.md`、可选图标，以及 OpenAPI 3 或 JSON-RPC 对应的单份自包含 `openapi.yaml` / `openrpc.json` 文档），不含可执行代码或凭据。单一 `schema: 1` 目录同时支持 OpenAPI 3、GraphQL、JSON-RPC、MCP stdio 与远程 MCP（`streamable_http`）包（见[官方 MCP 连接器包](connect-mcp-event-sources.md#官方-mcp-连接器包)）。已发布版本不会被覆盖，修复会以新版本发布。manifest 格式与校验规则见仓库中的 `connectors/README.md`。
 
 - **GraphQL 包**（`protocol: graphql`，能力 `http`、`graphql`）通过锁定 `baseUrl` 的运行时 introspection 发现 `query/<field>` 与 `mutation/<field>` 工具（复用结构化变量限制），支持 `none` 或 `bearer` 认证。配置 `bearer` 认证时，运行时 introspection 可能会向锁定端点发送绑定的 bearer 凭据（CLI 与 Web GUI 会明确提示）。
 - **JSON-RPC 包**（`protocol: jsonrpc`，能力 `http`、`jsonrpc`）在版本目录内打包自包含的 `openrpc.json` 文档并纳入 `package-lock.json` 的 SHA-256 摘要锁定，支持 `none` 或 `bearer` 认证。工具发现与调用仅使用已校验的本地文件，不在线抓取或回退。
 - **静态与动态切版确认：** OpenAPI 3 与 JSON-RPC 切版会静态比对操作/方法差异，并对现有绑定新覆盖的项逐一要求 `--allow-operation` 确认；GraphQL 与远程 MCP 切版会标明 `tools_unknown: true`（绝不把未知动态工具集当作无变化），且在存在活跃绑定时要求通过 `--confirm-binding <AGENT_ID>` 显式确认每个受影响的绑定。切版或凭据变化会驱逐旧会话与本地发现缓存。
 
-安装包、基于包注册实例并绑定操作：
+安装包、基于包注册实例并授权：
 
 ```bash
 holon config connector catalog
 holon config connector install billing --version 1.0.0
 holon config connector add billing-api --package billing@1.0.0 --credential billing-prod
-holon config connector bind --agent main --connector billing-api --tool listInvoices
+holon config connector bind --agent main --connector billing-api
 ```
 
 - 安装包不会授予任何权限：注册实例、配置凭据 profile、绑定 Agent 是三个独立步骤。
@@ -70,7 +70,7 @@ holon config connector bind --agent main --connector billing-api --tool listInvo
 
 ## 1. 注册连接器
 
-以操作者身份在本地使用 `holon config connector` 管理所有连接器（`holon config mcp` 是其别名）。连接器实例与绑定保存在 `$HOLON_HOME/config.json` 的 `connectors.instances` 和 `connectors.bindings` 下。
+以操作者身份在本地使用 `holon config connector` 管理所有连接器（`holon config mcp` 是其别名）。连接器实例与绑定保存在 `$HOLON_HOME/config.json` 的 `connectors.instances` 和 `connectors.access` 下。
 
 ### OpenAPI
 
@@ -126,19 +126,13 @@ holon config connector sync
 
 ## 3. 将操作绑定到 Agent
 
-仅注册连接器不会将其暴露给任何 Agent。使用 `holon config connector bind` 将操作绑定到 Agent：
+绑定 `billing` 后，`main` 可以调用该实例的**全部操作**。授权前请先检查上游账号的权限。如只允许读取，请为只读凭据单独创建一个实例。
 
 ```bash
-holon config connector bind --agent main --connector billing \
-  --tool get:/echo \
-  --tool post:/items/{item}
+holon config connector bind --agent main --connector billing
 ```
 
-- 重复使用 `--tool` 可暴露指定操作。传入 `--tool '*'`（在 shell 中加引号）可暴露全部工具；省略 `--tool` 同样会暴露全部工具。
-- 重复执行 `bind` 会按 `(agent, connector)` 合并。
-- HTTP 连接器没有事件，会拒绝 `--event` 和 `--delivery`（事件订阅仅适用于 MCP 连接器）。
-
-使用 `holon config connector unbind --agent main --connector billing` 移除绑定。传入 `--tool` 可移除指定的工具。如果更宽泛的绑定仍覆盖对应访问权限，`unbind` 会拒绝移除；请先收窄该绑定。
+已弃用的 `--tool` 参数不能限制访问范围。要撤销授权，请运行 `holon config connector unbind --agent main --connector billing`，不要传 `--tool`。如果通配授权仍覆盖 `main`，`unbind` 会失败。修改通配授权前，请先确认还有哪些 Agent 依赖它。
 
 ## 4. 调用操作
 
@@ -168,9 +162,9 @@ printf '{"account":"acct_9","limit":10}\n' | \
   holon connector call ledger listEntries --agent main --args-stdin
 ```
 
-默认情况下，`holon connector call` 会等待连接器的 `request_timeout_ms`；可传入 `--timeout <DURATION>`（例如 `500ms`、`30s` 或 `2m`）来限制单次调用的客户端等待时间。请求发送前的失败会报告 `control_request_not_sent`。请求发送后若发生客户端超时、EOF 或连接错误，会在断开连接时取消在途请求，命令会报告 `connector_call_result_unknown`；请先核对上游状态再重试。
+**Beta**（自 `v0.66.0-beta.20270101` 起）：`holon connector call` 默认等待连接器的 `request_timeout_ms`，不再因连续 10 秒未收到数据而超时。可传入 `--timeout <DURATION>`（例如 `500ms`、`30s` 或 `2m`）来限制单次调用的客户端等待时间。请求发送前的失败会报告 `control_request_not_sent`。请求发送后若发生客户端超时、EOF 或连接错误，会在断开连接时取消在途请求，命令会报告 `connector_call_result_unknown`；请先核对上游状态再重试。
 
-调用未绑定的连接器或工具会直接返回 `403 mcp_grant_denied`，不会发送上游请求。GraphQL 失败时会返回脱敏后的 `502 mcp_transport_error`，不会暴露上游错误详情。
+调用未绑定的连接器会直接返回 `403 mcp_grant_denied`，不会发送上游请求。GraphQL 失败时会返回脱敏后的 `502 mcp_transport_error`，不会暴露上游错误详情。
 
 ## 5. 管理与移除
 
@@ -181,7 +175,7 @@ holon config connector list
 holon config connector show billing
 ```
 
-`list` 返回 `{instances: [...]}`。`show <ID>` 返回 `{instance, bindings}`，其中每条绑定包含 `agent_id`、`tools` 和 `events`。
+`list` 返回 `{instances: [...]}`。`show <ID>` 返回 `{instance, bindings}`，其中每条绑定包含 `agent_id`、`source` 和 `access_scope`。
 
 启停或删除连接器：
 
@@ -203,6 +197,10 @@ holon config connector remove billing
 
 ## 另请参阅
 
-- [接入 MCP 事件源与工具](/zh-CN/guides/connect-mcp-event-sources.md)
+- [连接器与访问控制](../concepts/connectors-and-access.md)
+- [事件、等待与唤醒](../concepts/events-and-waits.md)
+- [官方连接器目录](/zh-CN/connectors/)
+- [接入 MCP 事件源与工具](connect-mcp-event-sources.md)
+- [为 Agent 配置外部事件 Webhook：从 GitHub 到即时通讯通知响应](connect-external-events.md)
 - [配置参考：连接器](/zh-CN/reference/configuration.md#connectors)
 - [CLI 参考：连接器工具](/zh-CN/reference/cli.md#connector-tools)

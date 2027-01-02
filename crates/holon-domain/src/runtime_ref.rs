@@ -3,7 +3,8 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeRef {
     AgentMemory {
-        name: String,
+        topic: String,
+        selector: Option<AgentMemorySelector>,
     },
     WorkspaceProfile {
         workspace_id: String,
@@ -31,6 +32,78 @@ pub enum RuntimeRef {
         batch_item_index: Option<usize>,
         selector: ToolExecutionRefSelector,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentMemorySelector {
+    pub block: String,
+    pub part: Option<usize>,
+}
+
+pub fn valid_memory_topic(topic: &str) -> bool {
+    let bytes = topic.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+        && !(bytes.len() >= 7
+            && bytes[4] == b'-'
+            && bytes[..4]
+                .iter()
+                .chain(&bytes[5..7])
+                .all(u8::is_ascii_digit))
+}
+
+fn parse_agent_memory_ref(suffix: &str) -> Result<RuntimeRef, RuntimeRefParseError> {
+    let invalid = RuntimeRefParseError {
+        validation_error:
+            "expected a canonical agent_memory topic and optional section/part selector, not a path",
+    };
+    let mut fields = suffix.split(':');
+    let topic = fields
+        .next()
+        .filter(|s| valid_memory_topic(s))
+        .ok_or_else(|| invalid.clone())?;
+    let selector = if let Some(block) = fields.next() {
+        let valid_hash = |s: &str| {
+            s.len() == 16
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        };
+        let section = block
+            .strip_prefix("sec_")
+            .is_some_and(|id| match id.split_once('_') {
+                Some((heading, body)) => valid_hash(heading) && valid_hash(body),
+                None => valid_hash(id),
+            });
+        if !section && !matches!(block, "body" | "preamble") {
+            return Err(invalid);
+        }
+        let part = fields
+            .next()
+            .map(|field| {
+                field
+                    .strip_prefix("part_")
+                    .filter(|s| !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| invalid.clone())
+            })
+            .transpose()?;
+        if fields.next().is_some() {
+            return Err(invalid);
+        }
+        Some(AgentMemorySelector {
+            block: block.into(),
+            part,
+        })
+    } else {
+        None
+    };
+    Ok(RuntimeRef::AgentMemory {
+        topic: topic.into(),
+        selector,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +157,9 @@ impl RuntimeRef {
         if prefix == "tool_execution" {
             return parse_tool_execution_ref(suffix);
         }
+        if prefix == "agent_memory" {
+            return parse_agent_memory_ref(suffix);
+        }
         if suffix.is_empty() {
             return Err(RuntimeRefParseError {
                 validation_error: "missing source_ref identifier",
@@ -102,9 +178,6 @@ impl RuntimeRef {
             });
         }
         match prefix {
-            "agent_memory" => Ok(Self::AgentMemory {
-                name: suffix.to_string(),
-            }),
             "workspace_profile" => Ok(Self::WorkspaceProfile {
                 workspace_id: suffix.to_string(),
             }),
@@ -134,7 +207,17 @@ impl RuntimeRef {
 
     pub fn source_ref(&self) -> String {
         match self {
-            Self::AgentMemory { name } => format!("agent_memory:{name}"),
+            Self::AgentMemory { topic, selector } => {
+                let mut value = format!("agent_memory:{topic}");
+                if let Some(selector) = selector {
+                    value.push(':');
+                    value.push_str(&selector.block);
+                    if let Some(part) = selector.part {
+                        value.push_str(&format!(":part_{part}"));
+                    }
+                }
+                value
+            }
             Self::WorkspaceProfile { workspace_id } => {
                 format!("workspace_profile:{workspace_id}")
             }

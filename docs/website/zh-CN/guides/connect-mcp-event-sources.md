@@ -1,14 +1,16 @@
 ---
 title: "接入 MCP 事件源与工具"
-summary: "注册 MCP 连接器，为 Agent 绑定受限访问权限，将事件以流式或轮询方式写入 inbox，并在不暴露凭据的前提下调用已绑定工具。"
+summary: "注册 MCP 连接器，向 Agent 授权，通过内置 Inbox 订阅事件，并在不暴露凭据的前提下调用工具。"
 order: 108
 ---
 
 # 接入 MCP 事件源与工具
 
-本指南说明操作者如何将 MCP 服务器注册为 Holon 中的连接器实例，为指定 Agent 绑定受限访问权限，将入站事件订阅到该 Agent 的 inbox，并通过 runtime 宿主调用已绑定的工具。
+使用 MCP 连接器可以调用工具，也可以把事件送到 Holon 内置 Inbox。先[授权 Agent 使用连接器](../concepts/connectors-and-access.md)。如果服务器提供事件，再订阅需要的事件。
 
-也可在 Web GUI 的**设置 → 模型与能力 → 连接器**中从**官方目录**安装官方 MCP 包、创建手动连接器、审批启动、同步目录并管理绑定（见 [Web GUI 设置](use-web-gui.md#设置)）。下文的 CLI 步骤仍适用于无头或脚本化环境，以及 OAuth 凭证配置。
+对于不支持 MCP 的服务，你可以[接入 HTTP API](connect-http-connectors.md)、[接收 Webhook](connect-external-events.md)，或[开发 AgentInbox 插件](develop-agentinbox-plugin.md)。
+
+也可在 Web GUI 的**设置 → 模型与能力 → 连接器**中从[官方连接器目录](/zh-CN/connectors/)安装官方 MCP 包、创建手动连接器、审批启动、同步目录并管理绑定（见 [Web GUI 设置](use-web-gui.md#设置)）。下文的 CLI 步骤仍适用于无头或脚本化环境，以及 OAuth 凭证配置。
 
 ## 适用场景
 
@@ -18,11 +20,11 @@ order: 108
 - 按需工具调用由 runtime 宿主代为转发，Agent 可以拉取外部上下文或发送回复，但它的 shell 环境中不会出现原始 API token 或 OAuth 凭据。
 - 访问权限采用两层模型：`$HOLON_HOME/config.json` 中的规范配置 `connectors.access` 按 `(agent, connector)` 授予连接器级（connector-wide）访问权限，允许 Agent 使用该连接器实例声明的全部工具与事件；事件订阅（`holon inbox sub`、`holon inbox follow` 与 `holon inbox follow-pr`）则单独管理，决定哪些事件实际投递到 Agent 的 inbox。仅有访问权限**不会**自动开始事件投递。事件 `allowed_arguments` 只是提示性元数据，不参与准入判断。
 
-Holon 不在 runtime 二进制中捆绑连接器插件；官方 MCP stdio 包发布在连接器目录 `https://holon.run/connectors/` 中。事件名称、投递模式和工具名称均由你接入的 MCP 服务器定义。只有 MCP 传输（`stdio` 和 `streamable_http`）支持 inbox 事件订阅；OpenAPI、GraphQL 和 JSON-RPC 连接器仅提供工具，请参阅[将 HTTP API 接入为 Agent 工具](/zh-CN/guides/connect-http-connectors.md)。
+Holon 运行时不内置连接器插件。事件名称、投递模式和工具名称由接入的 MCP 服务器定义。
 
 ## 官方 MCP 连接器包
 
-官方目录 `https://holon.run/connectors/` 发布六个 MCP stdio 包（GitHub、Telegram、Feishu 版本为 `0.3.0`，Email 版本为 `0.2.0`，WeCom 与 Gitea 版本为 `0.1.0`）、托管的远程 MCP 包 `membase-mcp`（版本 `0.1.1`），以及 OpenAPI 包（例如 `billing`）：
+可用版本见[官方连接器目录](/zh-CN/connectors/)。以下是一些示例：
 
 - `agentinbox-github-mcp`（GitHub MCP）
 - `agentinbox-email-mcp`（Email MCP）
@@ -30,7 +32,7 @@ Holon 不在 runtime 二进制中捆绑连接器插件；官方 MCP stdio 包发
 - `agentinbox-feishu-mcp`（飞书 / Lark MCP）
 - `agentinbox-wecom-mcp`（WeCom 智能机器人 MCP）
 - `agentinbox-gitea-mcp`（Gitea MCP）
-- `membase-mcp`（Membase 托管 MCP，Streamable HTTP + OAuth）
+- `membase-mcp`（**Beta**，自 `v0.66.0-beta.20270101` 起；Membase 托管 MCP，Streamable HTTP + OAuth）
 
 同一目录同时支撑 CLI（`holon config connector catalog`）、Web GUI（**官方目录**）与 HTTP API（`GET /api/control/connector-packages/catalog`）。每个 MCP stdio 包声明字面量 `command` 与 `args`（例如 `npx -y @holon-run/agentinbox-plugin-github@0.3.0`）、映射到子进程 `env` 名称的类型化 `config` 字段、映射到 `env` 名称的 `credentials` 槽位，以及必需的 `permissions`。
 
@@ -46,7 +48,7 @@ holon config connector add github \
 holon config connector show github
 holon config connector approve-launch github
 holon config connector sync github
-holon config connector bind --agent main --connector github --tool <TOOL_NAME>
+holon config connector bind --agent main --connector github
 ```
 
 - **只安装不启动：** `holon config connector install <id> [--version <ver>]` 校验并把固定版本保存到 `$HOLON_HOME/connector-packages/official/<id>/<version>/`。不会运行任何程序，也不授予任何访问权限。
@@ -65,7 +67,7 @@ holon config connector bind --agent main --connector github --tool <TOOL_NAME>
 - 一个可通过 `streamable_http`（`http://` 或 `https://` 端点）或 `stdio`（本地可执行程序）访问的 MCP 服务器。
   - 事件订阅要求服务器声明 `io.modelcontextprotocol/events` 扩展。
   - 按需工具调用要求服务器提供标准 MCP 工具接口（`tools/list` 和 `tools/call`）。
-- 如果服务器需要认证，请在注册实例前准备好 `$HOLON_HOME/credentials.json` 中的凭据 profile。配置 `oauth` 包时，Web GUI 也能通过 Device Code 或 Authorization Code + PKCE 创建 OAuth 凭据配置（见下文在 Web GUI 中使用 Remote MCP OAuth）：
+- 如果服务器需要认证，请在注册实例前准备好 `$HOLON_HOME/credentials.json` 中的凭据 profile。配置 `oauth` 包时，Web GUI 也能通过 Device Code 或 Authorization Code + PKCE（**Beta**，自 `v0.66.0-beta.20270101` 起）创建 OAuth 凭据配置（见下文在 Web GUI 中使用 Remote MCP OAuth）：
   - **Bearer token（最简单）：** 从标准输入读取 token，按 `Ctrl+D` 结束：
 
     ```bash
@@ -102,7 +104,7 @@ holon config connector bind --agent main --connector github --tool <TOOL_NAME>
     OAuth 凭据配置：
     - **Device Code：** 服务器声明 `device_authorization_endpoint`（或经过核验的
       官方包声明了匹配的 `auth.deviceCode` 回退）时自动使用。
-    - **Authorization Code + PKCE（无头回调粘贴流程）：** Device Code 不可用，且
+    - **Authorization Code + PKCE（无头回调粘贴流程）**（**Beta**，自 `v0.66.0-beta.20270101` 起）：Device Code 不可用，且
       授权服务器支持 Authorization Code + PKCE（`S256`）与公共动态客户端注册
       （例如 `membase-mcp`）时使用。对于远程 Web GUI 会话，Holon 宿主仅根据
       部署者配置的非 loopback HTTPS `HOLON_CALLBACK_BASE_URL` 加上
@@ -153,7 +155,7 @@ holon config connector list
 holon config connector show team-events
 ```
 
-`holon config connector list` 返回 `{instances: [...]}`，其中每条实例摘要包含 `connector_id`、`enabled`、`description`、`transport`、`credential_profile`、`env_keys` 和各项超时，不会输出凭据内容、参数或环境变量值。`holon config connector show <ID>` 返回 `{instance, bindings}`，将该实例摘要与其绑定行（`agent_id`、`tools` 以及 `events[{event_name, allowed_argument_keys, allowed_delivery}]`）一并返回。
+`holon config connector list` 返回 `{instances: [...]}`，其中每条实例摘要包含 `connector_id`、`enabled`、`description`、`transport`、`credential_profile`、`env_keys` 和各项超时，不会输出凭据内容、参数或环境变量值。`holon config connector show <ID>` 返回 `{instance, bindings}`，列出实例摘要以及各项授权的来源和范围。
 
 两种传输方式的主要区别：
 
@@ -379,7 +381,7 @@ printf '{"repo":"example/project","include_history":true}\n' | \
   holon connector call team-events lookup_item --agent main --args-stdin
 ```
 
-默认情况下，`holon connector call` 会等待连接器的 `request_timeout_ms`；可传入 `--timeout <DURATION>`（例如 `500ms`、`30s` 或 `2m`）来限制单次调用的客户端等待时间。请求发送前的失败会报告 `control_request_not_sent`。请求发送后若发生客户端超时、EOF 或连接错误，会在断开连接时取消在途请求，命令会报告 `connector_call_result_unknown`；请先核对上游状态再重试。
+**Beta**（自 `v0.66.0-beta.20270101` 起）：`holon connector call` 默认等待连接器的 `request_timeout_ms`，不再因连续 10 秒未收到数据而超时。可传入 `--timeout <DURATION>`（例如 `500ms`、`30s` 或 `2m`）来限制单次调用的客户端等待时间。请求发送前的失败会报告 `control_request_not_sent`。请求发送后若发生客户端超时、EOF 或连接错误，会在断开连接时取消在途请求，命令会报告 `connector_call_result_unknown`；请先核对上游状态再重试。
 
 当工具返回 MCP `image` 内容块时，Holon 会把每张图片解码写入 `$AGENT_HOME/tmp/mcp-<uuid>.<ext>`（`png`、`jpg`、`webp` 或 `gif`，其他 MIME 类型回退为 `.bin`），并在输出中用 `{ "type": "image", "mime_type": "...", "byte_len": ..., "saved_path": "..." }` 替换该内容块。文本块保持不变。
 
@@ -395,18 +397,11 @@ printf '{"repo":"example/project","include_history":true}\n' | \
 
   移除操作会递增 binding 的 `generation`、取消已就绪的等待声明、将 binding 标记为 `revoked`，并停止后台 worker（回收对应的 `stdio` 子进程），确保迟到事件不会再次写入。删除 Agent 时，系统会自动取消该 Agent 名下所有活跃的 MCP 订阅 worker。
 
-- **移除 Agent 的部分或全部绑定（`config connector unbind`）：** 从精确的 `(agent, connector)` 绑定中移除指定工具或事件；不带 `--tool`/`--event` 调用时会删除整个绑定：
+- **撤销连接器访问权限（`config connector unbind`）：** 撤销该 Agent 对该实例全部工具与事件的访问权限。`unbind` 不接受 `--tool` 或 `--event`。如果通配授权仍覆盖该 Agent，命令也会拒绝撤销直接授权。
 
   ```bash
-  # 移除指定工具或事件：
-  holon config connector unbind --agent main --connector team-events --tool lookup_item --event example.events
-  # 清空所有工具但保留事件：
-  holon config connector unbind --agent main --connector team-events --tool '*'
-  # 删除整个精确绑定：
   holon config connector unbind --agent main --connector team-events
   ```
-
-  如果更宽的绑定仍覆盖正在移除的条目（例如 `'*'` 工具绑定或 `'*'` Agent 绑定），`unbind` 会失败且不写入；请先清空或收窄更宽的绑定。受影响的订阅会停止，恢复访问后需要重新添加。
 
 - **停用连接器实例（`config connector disable`）：** 阻止所有订阅与工具调用，同时保留定义和绑定，之后可以重新启用（`holon config connector enable` 会先校验定义）：
 
@@ -422,7 +417,7 @@ printf '{"repo":"example/project","include_history":true}\n' | \
 
 ## 安全边界
 
-- **由操作者掌管的注册表与凭据：** 连接器实例（`connectors.instances`）、绑定（`connectors.bindings`）以及凭据 profile（`$HOLON_HOME/credentials.json`）存放在 `$HOLON_HOME` 下。只有受信管理请求可以注册或修改共享定义，包括可执行路径、HTTP URL 或凭据 profile 名称。Agent 绑定使用通用控制平面准入。
+- **由操作者掌管的注册表与凭据：** 连接器实例（`connectors.instances`）、绑定（`connectors.access`）以及凭据 profile（`$HOLON_HOME/credentials.json`）存放在 `$HOLON_HOME` 下。只有受信管理请求可以注册或修改共享定义，包括可执行路径、HTTP URL 或凭据 profile 名称。Agent 绑定使用通用控制平面准入。
 - **目标隔离：** 显式目标决定订阅与工具绑定。缺少绑定时不能借用调用方权限，返回 `403 mcp_grant_denied` 或 `404 source_unavailable`。
 - **宿主侧凭据实体化：** 凭据模板展开与 OAuth token 刷新都在 runtime 宿主进程内部完成，刷新后的 OAuth 状态会原子写回 `$HOLON_HOME/credentials.json`。Agent 的 shell 环境始终接触不到原始密钥。
 - **按绑定裁剪的提示词目录与 schema 缓存：** 注入 Agent 提示词的连接器目录会按该 Agent 已启用的绑定裁剪；`$HOLON_HOME/connectors/<connector-id>/` 下的物化文件只包含公开的工具与事件 schema，不会包含凭据或密钥。
@@ -430,7 +425,11 @@ printf '{"repo":"example/project","include_history":true}\n' | \
 
 ## 另请参阅
 
-- [将 HTTP API 接入为 Agent 工具](/zh-CN/guides/connect-http-connectors.md)
+- [连接器与访问控制](../concepts/connectors-and-access.md)
+- [事件、等待与唤醒](../concepts/events-and-waits.md)
+- [官方连接器目录](/zh-CN/connectors/)
+- [将 HTTP API 接入为 Agent 工具](connect-http-connectors.md)
+- [为 Agent 配置外部事件 Webhook：从 GitHub 到即时通讯通知响应](connect-external-events.md)
 - [连接器配置](/zh-CN/reference/configuration.md#mcp-plugin-host)
 - [CLI 参考：Agent 收件箱与 MCP 工具](../reference/cli.md#agent-收件箱)
 - [事件与定时器：MCP 事件订阅](../reference/events-and-timers.md#mcp-事件订阅)

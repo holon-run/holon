@@ -118,6 +118,23 @@ function renderGuidesHubHeader(zh) {
     <p class="docs-featured-guides__all">${escape(allHeading)}</p>`;
 }
 
+// mdorigin extracts article cards but drops headings inside a managed index.
+function renderGuideCatalog(pages, entries, label) {
+  const cards = new Map(entries.map(entry => [entry.href.split("/").at(-1), entry]));
+  const groups = new Map();
+  for (const { href, subgroup } of pages.slice(1)) {
+    const card = cards.get(href.split("/").at(-1));
+    if (!card) throw new Error(`Missing guide card: ${href}`);
+    if (!groups.has(subgroup)) groups.set(subgroup, []);
+    groups.get(subgroup).push(`<a class="catalog-item" href="${escape(href)}"><strong class="catalog-item__title">${escape(card.title)}</strong>${
+      card.detail ? `<span class="catalog-item__detail">${escape(card.detail)}</span>` : ""
+    }</a>`);
+  }
+  return `<section class="catalog-page" aria-label="${escape(label)}">${[...groups].map(([title, items]) =>
+    `<h2>${escape(title)}</h2><div class="catalog-list">${items.join("")}</div>`
+  ).join("")}</section>`;
+}
+
 export function documentationLayout(navigation) {
   return {
     name: "holon-documentation-layout",
@@ -248,16 +265,23 @@ export function documentationLayout(navigation) {
       const featuredHub = source === "guides/README.md" && page.alternateMarkdownPath
         ? renderGuidesHubHeader(zh)
         : "";
+      const guides = source === "guides/README.md" && page.listingEntries?.length
+        ? groups.find(group => group.pages[0].href.endsWith("/guides/"))
+        : null;
+      const catalog = guides
+        ? renderGuideCatalog(guides.pages, page.listingEntries, guides.label)
+        : CATALOG_SLOT;
 
       return next({
         ...page,
+        ...(guides ? { listingEntries: [] } : {}),
         bodyHtml: `<div class="docs-layout${toc ? "" : " docs-layout--no-toc"}">
           <a class="docs-skip" href="#docs-content">${labels.skip}</a>
           <details class="docs-sidebar" open>
             <summary>${labels.menu}</summary><nav aria-label="${labels.docs}">${sidebar}</nav>
           </details>
           ${toc}
-          <div class="docs-content" id="docs-content" tabindex="-1">${topbar}${page.bodyHtml}${featuredHub}${CATALOG_SLOT}${pager}</div>
+          <div class="docs-content" id="docs-content" tabindex="-1">${topbar}${page.bodyHtml}${featuredHub}${catalog}${pager}</div>
         </div><script src="/assets/docs-layout.js" defer></script>`,
       });
     },

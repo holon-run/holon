@@ -3,8 +3,7 @@ use std::cell::{Cell, RefCell};
 use super::*;
 use crate::maintenance::{
     consume_initial_dirty_marker, IndexOutbox, IndexOutboxChange, MaintenanceSources,
-    MemoryMarkdownSource, OutboxConsumption, RebuildPage, RebuildSourceRecord, RebuildSources,
-    RebuildStart,
+    OutboxConsumption, RebuildPage, RebuildSourceRecord, RebuildSources, RebuildStart,
 };
 use crate::test_support::{maintenance_test_documents, maintenance_test_job};
 use tempfile::tempdir;
@@ -97,6 +96,9 @@ impl RebuildSources for TestSources<'_> {
         consume_initial_dirty_marker(self.indexes_dir, job)
     }
 
+    fn markdown_documents(&self) -> Result<crate::maintenance::MarkdownProjection> {
+        Ok(Default::default())
+    }
     fn read_page(&self, page: RebuildPage<'_>) -> Result<Vec<RebuildSourceRecord>> {
         let document = self.document.as_ref().expect("expected no source scans");
         if page.source_kind != document.source_kind || !page.cursor.is_empty() {
@@ -137,10 +139,6 @@ impl MaintenanceSources for TestSources<'_> {
             _ => Ok(PreparedPendingSource::Delete),
         }
     }
-
-    fn markdown_sources(&self) -> Vec<MemoryMarkdownSource> {
-        Vec::new()
-    }
 }
 
 fn advance_existing_rebuild(
@@ -155,6 +153,36 @@ fn advance_existing_rebuild(
         &mut OutboxConsumption::default(),
     )?;
     Ok(index.rebuild_job(AGENT_ID)?.is_some())
+}
+
+#[test]
+fn unchanged_markdown_restored_during_rebuild_survives_pruning() -> Result<()> {
+    let dir = tempdir()?;
+    let index = IndexStore::open_in(dir.path(), WriterMetrics::default())?;
+    let mut doc = crate::projection::agent_memory_markdown_document(
+        AGENT_ID.into(),
+        "self",
+        "self",
+        &dir.path().join("self.md"),
+        "restored".into(),
+        Utc::now(),
+    );
+    doc.source_ref.push_str(":body");
+    let docs = &crate::maintenance::MarkdownProjection {
+        documents: vec![doc.clone()],
+        ..Default::default()
+    };
+    index.repair_markdown_sources(AGENT_ID, docs)?;
+    let job = maintenance_test_job(&index, AGENT_ID, MEMORY_INDEX_REBUILD_PHASE_PRUNE)?;
+    index.repair_markdown_sources(AGENT_ID, docs)?;
+    let seen: bool = index.connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_index_rebuild_seen
+         WHERE agent_id=?1 AND generation=?2 AND document_key=?3)",
+        params![AGENT_ID, job.generation, document_key(&doc)],
+        |row| row.get(0),
+    )?;
+    assert!(seen);
+    Ok(())
 }
 
 #[test]

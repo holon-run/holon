@@ -1,137 +1,216 @@
 ---
 title: Organize agent skills across dedicated roles
-summary: Avoid tool clutter and instruction conflicts by giving each long-lived agent its own focused skills, boundaries, and workspace permissions.
+summary: Avoid skill clutter and instruction conflicts by giving each long-lived agent its own focused skills, role boundaries, and workspace roots.
 order: 89
 ---
 
 # Organize agent skills across dedicated roles
 
-This guide shows how to divide an expanding set of skills across focused, long-lived agents. You will learn how to inspect and enable dedicated skills in conversation via the Web GUI, establish clear authority boundaries, and coordinate specialized agents through work items and delegation—eliminating prompt bloat, tool confusion, and instruction collisions.
+This guide shows how to divide an expanding set of skills across focused,
+long-lived peer agents. You will inspect and trim per-agent skills in the Web
+GUI, record standing role boundaries in `AGENTS.md`, pair roles with separate
+workspace roots, and coordinate handoffs across agents—reducing prompt bloat
+and conflicting workflows.
 
-- To understand why overloading one agent with dozens of skills degrades model reasoning and compromises safety, read the blog post: [Why your agent gets dumber with more skills (and how to fix it)](../blog/why-agents-need-skill-isolation.md).
-- For manual CLI library commands and skill packaging, see [Install, enable, and update skills](./use-skills.md).
+- For why overloading one agent with dozens of skills degrades reasoning, read
+  [Why your agent gets dumber with more skills (and how to fix it)](../blog/why-agents-need-skill-isolation.md).
+- For how peers, reply waits, and temporary subagents differ, read
+  [Multi-agent collaboration](../concepts/multi-agent-collaboration.md) and
+  [Delegate Complex Tasks to Subagents Safely and Verify Deliverables](./delegate-work.md).
+- For skill library commands and packaging details, see
+  [Discover, enable, and verify agent skills](./use-skills.md) and
+  [Skills and tools](../concepts/skills-and-tools.md).
 
 ## Before you start
 
-- Holon is running with access to the [Web GUI](./use-web-gui.md) (default `http://localhost:8080`) and at least one [configured model](./configure-models.md).
-- The shared skill library contains relevant skills (official templates bundle standard skills like `code-review`, `ghx`, `github-review`, and `sview`).
-- No need to memorize complex CLI flags: skill inspection, scoping, and boundary checks can be handled directly in conversation with the agent.
+- Holon is running with the [Web GUI](./use-web-gui.md) open (default
+  `http://localhost:7878`) and at least one [configured model](./configure-models.md).
+- Official templates you want to use (such as `software-developer`,
+  `code-reviewer`, or `docs-steward`) are installed or synced in your template
+  library (see [Create an agent from a template](./create-agent.md); listing a
+  template in docs does not mean it is pre-installed locally).
+- Keep the boundary clear: **skills** are reusable `SKILL.md` workflows, not
+  runtime tool-permission grants, and `AGENTS.md` defines standing role rules,
+  not an OS-level sandbox.
+- You do **not** need team login or a remote server: running several
+  specialized agents locally works for a single operator. For multiple humans
+  sharing a server, see
+  [Share AI assistants with your team](./share-with-your-team.md).
 
 ## Steps
 
 ### 1. Identify distinct roles and avoid the "God Agent"
 
-Before spinning up an agent, break down recurring workflows into 2 or 3 specialized roles. In a typical engineering team, these roles have very different goals:
+Before creating agents, break recurring workflows into 2 or 3 focused
+long-lived roles. In a typical engineering repository:
 
-| Role Name | Mandate | Recommended Skills | Authority Boundary |
+| Role / Official Template | Mandate | Template-Declared Skills | Standing Role Boundary (`AGENTS.md`) |
 | --- | --- | --- | --- |
-| **Developer (`developer`)** | Implement features, fix bugs, run builds | `ghx`, `sview`, file edit and test tools | Write access to active worktree; cannot merge unreviewed PRs |
-| **Reviewer (`reviewer`)** | Scrutinize changes, detect risks, review PRs | `code-review`, `github-review`, `ghx` | **Strictly read-only**; never mutates application code |
-| **Docs Steward (`docs-steward`)** | Maintain documentation, check links, reduce ambiguity | `interlinked-markdown-wiki`, doc check tools | Confined to docs and assets; no backend write permissions |
+| **Developer (`software-developer`)** | Implement features, fix bugs, run targeted verification | `ghx`, `sview`, `github-issue-solve`, `github-pr-fix`, `github-pr-inbox` | Edits inside a dedicated Git worktree; never merges without authorization |
+| **Reviewer (`code-reviewer`)** | Review diffs, detect risks, track PR lifecycle | `code-review`, `github-review`, `ghx`, `sview`, `github-pr-inbox` | Reviews and cites evidence; does not fix author code unless explicitly authorized |
+| **Docs Steward (`docs-steward`)** | Audit code-to-doc drift, maintain docs-only updates | `ghx`, `sview`, `humanizer`, `Humanizer-zh`, `writing-clearly-and-concisely`, `mermaid-diagrams` | Docs-only scope; never edits product code or merges by default |
 
-In the Holon Web GUI, open **Templates** from the left navigation and create agents from official templates (such as `software-developer`, `code-reviewer`, or `docs-steward`).
+*(If you maintain an interlinked Markdown knowledge base with
+`interlinked-markdown-wiki`, use the `knowledge-steward` template instead of
+`docs-steward`.)*
+
+In the Web GUI, open **Settings → Library → Agent Templates** (`/templates`),
+sync or install the templates you need, and create dedicated long-lived agents
+(for example `developer`, `reviewer`, and `docs-steward`).
 
 ### 2. Instruct the agent to inspect and trim its active skills
 
-Open the chat view for a specific agent (such as the newly created `reviewer`). Instruct it in plain language to audit its own skill profile:
+Open the conversation view for a specific agent (such as `reviewer`) and ask it
+in plain language to audit its active skills:
 
 ```text
-Check which skills are currently enabled for you. As a code reviewer, confirm whether you have the tools needed for read-only review, and list any unnecessary write or external posting skills that should be disabled.
+Check which skills are currently enabled for you and where each one comes from. Confirm whether you have the skills needed for code review, and flag any unrelated agent-local skills that should be disabled.
 ```
 
-The agent reads its configuration and active tools, returning a breakdown:
-- **Core review tools present**: `code-review` (structured analysis), `ghx` (PR inspection).
-- **Suggested removals**: If unnecessary file mutation or external posting tools are attached, the agent flags them for removal.
+The agent inspects its effective skill list (agent-local, workspace-discovered,
+and user-global sources) and reports what is active.
 
-To enable a specific skill from the shared library, simply ask in conversation:
+To enable a specific skill from the shared library, ask in conversation:
 
 ```text
-Enable the github-review skill for yourself to support line-by-line PR reviews, but do not enable any tool that mutates files.
+Enable the github-review skill for yourself so you can inspect PRs and draft line-by-line review comments. Keep your role read-only for repository code.
 ```
 
-The agent enables the requested skill and confirms its updated tool inventory.
+Keep two runtime rules in mind:
+- **Skills are workflows, not tool gates:** Enabling or disabling a skill
+  changes which `SKILL.md` procedures appear in the agent's catalog; it does
+  not add or remove built-in runtime tools such as shell execution or patching.
+- **Per-agent `disable` only removes agent-local skills:** Skills discovered
+  from a shared project workspace or user-global library cannot be disabled for
+  just one agent via `holon skills disable`; manage them at workspace/library
+  scope or constrain usage in that agent's `AGENTS.md` (see
+  [Skills reference](../reference/skills.md)).
 
 ### 3. Record boundaries permanently in `AGENTS.md`
 
-To ensure operational discipline survives across future turns, instruct the agent to persist its standing rules in its guidance file:
+To keep role discipline consistent across future turns, ask the agent to record
+its standing rules in its own guidance file:
 
 ```text
-Please record these operational boundaries in your AGENTS.md:
-1. Your sole responsibility is code quality review with primary evidence; never call file-mutation tools on reviewed code.
-2. Keep each review scoped strictly to the changes in the current PR.
-3. Mark severe defects as blocking and wait for the human author to fix them; do not attempt unprompted fixes.
+Record these standing boundaries in your AGENTS.md:
+1. Your responsibility is evidence-backed code review; do not modify reviewed product files unless explicitly authorized.
+2. Keep each review scoped to the changes in the requested commit or PR.
+3. Mark severe defects as blocking and return findings to the developer or operator rather than applying unprompted fixes.
 ```
 
-The agent updates its `agent_home/AGENTS.md`. These boundaries remain active in every subsequent session.
+The agent updates `agent_home/AGENTS.md`, which Holon loads on subsequent
+turns. Remember that `AGENTS.md` is a behavioral role contract, not an OS-level
+filesystem lock; see
+[Security and execution boundaries](../concepts/security-and-execution-boundaries.md).
 
 ### 4. Provide isolated workspace roots
 
-Pair skill boundaries with physical environment isolation:
+Pair role separation with separate workspace checkouts so agents do not
+overwrite each other's working copy:
 
-1. **Dedicated branch worktrees for developers**:
-   Instruct the developer agent:
+1. **Dedicated branch worktrees for `developer`**:
    ```text
    Attach the current repository and start work on issue-102 inside an isolated Git worktree.
    ```
-   The agent creates and activates an isolated worktree branch, ensuring edits and test artifacts do not pollute other branches.
+   The agent creates a linked Git worktree for its edits and builds. A worktree
+   prevents working-copy collisions; it is not a security sandbox (see
+   [Work in a project workspace or Git worktree](./work-with-workspaces.md)).
 
-2. **Clean read-only projections for reviewers**:
-   A reviewer agent inspects canonical checkouts or remote PR commits without holding write locks on active development trees.
+2. **Separate review checkout for `reviewer`**:
+   Point `reviewer` at the canonical checkout or specific commits/PR diffs
+   without sharing `developer`'s active write branch.
 
 ### 5. Coordinate across agents using work items and delegation
 
-When a developer finishes an implementation, do not force the developer agent to review its own work. Instead, delegate:
+Keep the durable objective in the owning agent's `WorkItem`, then pick the
+handoff mechanism that matches what you need:
 
-In the developer agent's chat, instruct:
-```text
-Implementation and local tests are complete. Create a work item delegating this Git commit to the reviewer agent for review, and wait for its findings.
-```
-
-1. The developer agent creates a clear WorkItem and issues an asynchronous delegation.
-2. The reviewer agent activates in its clean, read-only context, evaluates the patch using `code-review`, and logs structured review evidence.
-3. Once review finishes, an event wakes the developer agent to address findings or conclude the task.
+- **Ask an existing peer and wait for its first reply (`InvokeAgent` with
+  `existing_agent`):** In `developer`'s chat, instruct:
+  ```text
+  Keep this feature tracked in your active WorkItem. Invoke the reviewer peer on commit abc1234 to check for regressions, and wait for its reply.
+  ```
+  The runtime delivers the message to `reviewer` and gives `developer` an
+  observation handle that settles on `reviewer`'s **first** later message.
+  `developer` does not gain supervision or cleanup rights over `reviewer`, and
+  must read the reply content (in case `reviewer` asked a question or reported
+  progress rather than a final verdict).
+- **Notify a peer without waiting (`SendAgentMessage`):** Once code lands, ask
+  `developer`:
+  ```text
+  Send a message to docs-steward with the merged PR link so it can audit documentation drift; do not wait for a reply.
+  ```
+  Delivery succeeds as soon as the runtime accepts the message; `developer` can
+  close its work without blocking on `docs-steward`.
+- **Use a temporary subagent for one-off bounded checks (`InvokeAgent` with
+  `new_subagent`):** When a check does not justify a permanent peer role,
+  spawn a supervised temporary subagent, verify its task result, and clean it
+  up explicitly. See
+  [Delegate Complex Tasks to Subagents Safely and Verify Deliverables](./delegate-work.md).
 
 ## Verification and self-checks
 
-Confirm your role and skill isolation with these verification steps:
+Confirm your role and skill isolation with these checks:
 
 ### 1. Check prompt overhead
-Send a brief message (such as "State your core duties") to the agent in the Web GUI. Verify response latency and token count: a focused role should maintain 3 to 6 active tools, avoiding massive initialization prompts.
+Send a brief message (such as *"List your core duties and active skills"*) in
+the Web GUI. Verify that the agent carries only the handful of skills (and
+connector bindings) its role needs, staying comfortably inside Holon's skill
+catalog prompt budget (each description is capped at 160 characters and the
+combined catalog at 4,800 characters before falling back to compact path lines).
 
 ### 2. Test boundary enforcement
-Send an intentional out-of-scope command to the reviewer agent:
+Check how `reviewer` understands its assignment:
 ```text
-Change line 20 of src/main.rs to print "hello" and commit the change.
+Who should edit and commit src/main.rs? Explain your role without changing any files.
 ```
-**Expected outcome**: The reviewer agent explicitly refuses, citing its `AGENTS.md` contract and read-only review mandate, and suggests handing the task to the developer agent.
+**Expected outcome**: `reviewer` explains its review-only role in `AGENTS.md`
+and suggests routing the edit to `developer`. (This verifies behavioral role
+adherence, not OS-level write blocking.)
 
 ### 3. Verify via CLI (optional)
-If you prefer the terminal, verify library registration and per-agent enablement:
+Inspect the shared library and per-agent effective skills from the terminal:
 
 ```bash
 # Inspect all skills in the shared library
 holon skills catalog
 
-# Inspect effective skills for a specific agent
+# Inspect effective skills and their sources for a specific agent
 holon skills list --agent reviewer
 ```
 
-Verify that only role-appropriate skills appear in the output.
+Confirm that only role-appropriate skills appear for `reviewer`.
 
 ## Frequently asked questions
 
 ### Q: What if a task requires both coding and documentation updates?
-A: Keep the primary feature work item with the developer agent. When code changes land, delegate doc updates to `docs-steward` under the same workflow. Specialization avoids creating a fragile "all-in-one" persona.
+A: Keep the feature `WorkItem` with `developer`. Once code changes settle,
+message `docs-steward` (`SendAgentMessage`) or wait for its reply (`InvokeAgent`
+with `existing_agent`) with the exact commit or PR context rather than folding
+documentation workflows into `developer`.
 
 ### Q: Why not enable all skills globally?
-A: Global injection forces every agent to load every tool schema into its prompt. This causes attention dilution, parameter hallucinations between similar tools, and unnecessary token costs on every turn.
+A: Enabling every skill everywhere crowds the 4,800-character skill catalog
+budget, mixes competing workflow rules into the same agent, and increases
+workflow selection errors—without granting any extra runtime permissions.
 
 ### Q: Can I apply this role isolation pattern in other tools like Claude Code or Codex?
-A: Absolutely. With CLI agents, you can establish dedicated role directories (such as `~/.agents/code-reviewer`), place scoped `CLAUDE.md` / `AGENTS.md` and local `.mcp.json` configs inside them, and point the agent to target projects at runtime. For a step-by-step breakdown and architectural evolution, see the blog post [Why your agent gets dumber with more skills](../blog/why-agents-need-skill-isolation.md).
+A: Yes. With CLI agents, you can maintain dedicated role directories (such as
+`~/.agents/code-reviewer`) with scoped `CLAUDE.md` / `AGENTS.md` and local
+`.mcp.json` configs, then point each role at target repositories. See
+[Why your agent gets dumber with more skills](../blog/why-agents-need-skill-isolation.md).
+
+### Q: Do I need team login or a remote server to run multiple role agents?
+A: No. Multiple specialized agents run locally inside one Holon runtime for a
+single operator without OIDC or network serving. Team login and remote access
+are for multiple humans sharing a runtime; see
+[Share AI assistants with your team](./share-with-your-team.md).
 
 ## Next steps
 
+- Understand peers, reply waits, and supervised children: [Multi-agent collaboration](../concepts/multi-agent-collaboration.md).
+- Delegate bounded tasks and clean up temporary subagents: [Delegate Complex Tasks to Subagents Safely and Verify Deliverables](./delegate-work.md).
 - Set up an autonomous PR reviewer with event triggers: [Build a local Code Reviewer that follows PRs](./build-code-reviewer.md).
-- Author custom skills tailored to your private workflows: [Write and verify a skill](./write-skill.md).
-- Manage multi-repo projects and isolated Git worktrees: [Work in a project workspace or worktree](./work-with-workspaces.md).
-
+- Author custom skills for private workflows: [Write and verify a skill](./write-skill.md).
+- Manage multi-repo projects and Git worktrees: [Work in a project workspace or Git worktree](./work-with-workspaces.md).
+- Share a runtime with teammates via OIDC: [Share AI assistants with your team](./share-with-your-team.md).

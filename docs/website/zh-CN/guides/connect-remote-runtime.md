@@ -6,7 +6,9 @@ order: 160
 
 # 连接到远程 Holon 运行时
 
-将 Holon 部署在服务器或远程主机上，并从笔记本电脑、台式机或手机发起连接。无论是需要在移动设备上随时查验个人助手的任务简报，还是在公用服务器上为全组搭建一个长期待命的 AI 助手（详见[与团队共用 AI 助手](./share-with-your-team.md)），你都可以让运行时持续驻留后台，并通过安全网络连接。
+用笔记本电脑或手机连接正在运行的 Holon 服务器。先选择访问主机的网络方式，再用 CLI 连接配置验证访问，或用手机扫码配对。
+
+如果希望[关闭客户端后任务继续运行](./run-always-on-local-assistant.md)，或[在开机或登录后自动启动 Holon](./run-at-boot-systemd-launchd.md)，请先配置主机。多人共用服务器时，请[让同事用各自的账号登录](./share-with-your-team.md)，不要共用控制令牌。
 
 ## 不开路由器端口，用手机连回家里的 Agent
 
@@ -232,7 +234,7 @@ holon --profile lab agent invocation <INVOCATION_ID> --wait-ms 10000
 代表所请求的工作已经完成。如需显式指定 Agent 间发送方，请传
 `--from <ID>`；在远程配置下，`--from self`、`--new-subagent` 与
 `--reply-timeout-ms` 不带 `--from` 时都无效。完整远程目标规则见
-[CLI 参考](/zh-CN/reference/cli.md#连接配置文件与远程-cli)。
+[CLI 参考](../reference/cli.md#连接配置文件与远程-cli)。
 
 离线管理配置文件，用完后退出登录：
 
@@ -268,7 +270,7 @@ holon profile remove lab
   凭据的 HTTP 重定向，也绝不回退到本地 socket 或本地配置。单 Agent 远程
   命令必须显式指定目标；没有远程等价物的命令会在本地直接以退出码 `2`
   拒绝。详情见
-  [CLI 参考](/zh-CN/reference/cli.md#连接配置文件与远程-cli)。
+  [CLI 参考](../reference/cli.md#连接配置文件与远程-cli)。
 
 ## 发起远程连接
 
@@ -310,7 +312,7 @@ curl -H "Authorization: Bearer your-token" \
   https://your-server:8787/api/agents/list
 ```
 
-完整接口定义请参阅 [HTTP 控制平面参考](/zh-CN/reference/http-control-plane.md)。
+完整接口定义请参阅 [HTTP 控制平面参考](../reference/http-control-plane.md)。
 
 ## Token 管理
 
@@ -348,8 +350,8 @@ holon tui --connect https://home:8787 --token-profile home
 ### 移动端访问
 
 你可以使用原生移动客户端从手机或平板连接到远程运行时。通过二维码扫码配对或输入远程 HTTPS URL 与 Token 开启加密会话：
-- [使用 Android 客户端连接](/zh-CN/guides/connect-android-client.md) — 安装 APK 或源码构建
-- [使用 iOS 客户端连接](/zh-CN/guides/connect-ios-client.md) — 从 iPhone 或 iPad 连接
+- [使用 Android 客户端连接](./connect-android-client.md) — 安装 APK 或源码构建
+- [使用 iOS 客户端连接](./connect-ios-client.md) — 从 iPhone 或 iPad 连接
 
 ## 守护进程管理
 
@@ -391,16 +393,19 @@ holon daemon stop
 - **轮换 Token：** 使用新的 `--token-file` 重启守护进程即可轮换 Token。
 - **本地使用保持 `--access local`：** 仅在本地操作时保留默认的 local 模式，这是最安全的选项。
 - 控制平面严格遵守信任边界：只读接口（Agent 状态、事件、任务等）在远程访问时同样需要有效 Token。
-- **多用户团队部署：** 共享的多用户环境应切换为 OIDC 身份认证（`auth.mode = "oidc"`），以独立的 SSO 登录取代单一的共享控制 Token。详见[配置 OIDC 认证](/zh-CN/guides/configure-oidc-authentication.md)。
+- **多用户团队部署：** 共享的多用户环境应切换为 OIDC 身份认证（`auth.mode = "oidc"`），以独立的 SSO 登录取代单一的共享控制 Token。详见[配置 OIDC 认证](./configure-oidc-authentication.md)。
 
 远程认证仅用于控制进入运行时的权限，它不会对 Agent 命令实施强沙箱隔离，也不会隔离不同用户的文件系统。在包含敏感文件的主机上暴露服务前，请仔细阅读[安全与执行边界](../concepts/security-and-execution-boundaries.md)。
 
 ## 另见
 
-- [TUI 参考](/zh-CN/reference/tui.md) — 终端导航、斜杠命令与远程连接
-- [HTTP 控制平面](/zh-CN/reference/http-control-plane.md) — 面向程序化调用的完整 API 契约
-- [排查 Holon 任务故障](/zh-CN/guides/troubleshooting.md) — 网络连通性问题排查
-- [通过 HTTP 自动化执行](/zh-CN/guides/automate-over-http.md) — 使用代码调度与驱动 Holon
-- [使用 Android 客户端连接](/zh-CN/guides/connect-android-client.md) — 在移动设备上管理 Agent
-- [使用 iOS 客户端连接](/zh-CN/guides/connect-ios-client.md) — 从 iOS 设备查验任务
-- [配置 OIDC 认证](/zh-CN/guides/configure-oidc-authentication.md) — 单点登录与审计日志
+- [在自己的电脑上运行常驻 AI 助手](./run-always-on-local-assistant.md) — 关闭聊天窗口后在持久化 WorkItem 中持续工作
+- [重启后让常驻助手自己回来：systemd / launchd](./run-at-boot-systemd-launchd.md) — 开机（systemd）或登录（launchd）自动启动
+- [与团队共用 AI 助手](./share-with-your-team.md) — 共享服务器部署与团队登录
+- [TUI 参考](../reference/tui.md) — 终端导航、斜杠命令与远程连接
+- [HTTP 控制平面](../reference/http-control-plane.md) — 面向程序化调用的完整 API 契约
+- [排查 Holon 任务故障](./troubleshooting.md) — 网络连通性问题排查
+- [通过 HTTP 自动化执行](./automate-over-http.md) — 使用代码调度与驱动 Holon
+- [使用 Android 客户端连接](./connect-android-client.md) — 在移动设备上管理 Agent
+- [使用 iOS 客户端连接](./connect-ios-client.md) — 从 iOS 设备查验任务
+- [配置 OIDC 认证](./configure-oidc-authentication.md) — 单点登录与审计日志
