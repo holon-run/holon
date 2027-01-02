@@ -26,7 +26,7 @@ use std::{
     time::Duration,
 };
 use support::{spawn_server_with_config, TestConfig, TestConfigBuilder};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::{net::TcpListener, process::Command, time::timeout};
 
 const PROFILE: &str = "fixture-connector-profile";
@@ -961,6 +961,57 @@ fn read_catalog_file(path: &Path) -> Result<String> {
     let text = fs::read_to_string(path)?;
     check_no_credential_material(&text)?;
     Ok(text)
+}
+
+/// Reads one complete HTTP/1.1 request from `stream` before returning, so a
+/// mock that closes the connection immediately after this point always closes
+/// *after* the client has written the full request body.
+///
+/// Buffers until the header terminator (`\r\n\r\n`), parses `Content-Length`,
+/// then reads the remaining body bytes. Without this, a single `read` can race
+/// the client's write and close the socket mid-request, turning a post-send EOF
+/// contract into a pre-send `control_request_not_sent` failure.
+async fn read_full_http_request<S>(stream: &mut S) -> std::io::Result<Vec<u8>>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_header_terminator(&buf) {
+            break pos;
+        }
+    };
+
+    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let content_length = header_text
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let body_start = header_end + 4;
+    while buf.len() < body_start + content_length {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
+fn find_header_terminator(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
 fn check_no_credential_material(text: &str) -> Result<()> {
@@ -7593,8 +7644,7 @@ async fn connector_call_timeout_and_error_classification_cli_contract() -> Resul
     let server = tokio::spawn(async move {
         // Call A: hold after reading request until client times out and disconnects.
         let (mut s1, _) = listener.accept().await?;
-        let mut req = [0u8; 2048];
-        let _ = s1.read(&mut req).await?;
+        let _ = read_full_http_request(&mut s1).await?;
         let mut probe = [0u8; 16];
         let eof = timeout(Duration::from_secs(3), s1.read(&mut probe)).await;
         if matches!(eof, Ok(Ok(0)) | Ok(Err(_))) {
@@ -7602,14 +7652,15 @@ async fn connector_call_timeout_and_error_classification_cli_contract() -> Resul
         }
         drop(s1);
 
-        // Call B: read request and close immediately (EOF after write).
+        // Call B: read the complete request, then close before responding
+        // (post-send EOF: the client finished writing, then observed EOF).
         let (mut s2, _) = listener.accept().await?;
-        let _ = s2.read(&mut req).await?;
+        let _ = read_full_http_request(&mut s2).await?;
         drop(s2);
 
         // Call C: delay 10.5s (> 10s ordinary read-idle) then return 200 JSON.
         let (mut s3, _) = listener.accept().await?;
-        let _ = s3.read(&mut req).await?;
+        let _ = read_full_http_request(&mut s3).await?;
         tokio::time::sleep(Duration::from_millis(10_500)).await;
         let ok_body = r#"{"ok":true,"agent_id":"default","result":{"delivered":true}}"#;
         s3.write_all(
@@ -7624,7 +7675,7 @@ async fn connector_call_timeout_and_error_classification_cli_contract() -> Resul
 
         // Call D: return 504 server timeout error envelope.
         let (mut s4, _) = listener.accept().await?;
-        let _ = s4.read(&mut req).await?;
+        let _ = read_full_http_request(&mut s4).await?;
         let err_body = r#"{"ok":false,"error":"connector request timed out","code":"mcp_timeout"}"#;
         s4.write_all(
             format!(
